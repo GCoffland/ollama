@@ -2903,7 +2903,7 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	infos := make([]ml.DeviceInfo, len(s.gpus))
 	for i, gpu := range s.gpus {
 		infos[i] = gpu
-		used := s.vramByDevice[gpu.Name]
+		used := s.resolvedDeviceVRAMLocked(gpu, i)
 
 		// Our accounting: total minus what we allocated
 		var accountedFree uint64
@@ -3147,6 +3147,34 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	w.runner.vramByDevice = byDevice
 }
 
+func childBackendDeviceName(gpu ml.DeviceInfo, ordinal int) string {
+	switch {
+	case strings.EqualFold(gpu.Library, "ROCm"):
+		return fmt.Sprintf("ROCm%d", ordinal)
+	case strings.EqualFold(gpu.Library, "CUDA"):
+		return fmt.Sprintf("CUDA%d", ordinal)
+	case strings.EqualFold(gpu.Library, "Vulkan"):
+		return fmt.Sprintf("Vulkan%d", ordinal)
+	default:
+		return ""
+	}
+}
+
+func (s *llamaServerRunner) resolvedDeviceVRAMLocked(gpu ml.DeviceInfo, idx int) uint64 {
+	if used := s.vramByDevice[gpu.Name]; used > 0 {
+		return used
+	}
+	if childName := childBackendDeviceName(gpu, idx); childName != "" {
+		if used := s.vramByDevice[childName]; used > 0 {
+			return used
+		}
+	}
+	if len(s.gpus) == 1 && s.memGPU > 0 {
+		return s.memGPU
+	}
+	return 0
+}
+
 // VRAMByGPU returns the VRAM used by this runner on the specified device.
 // The values are parsed from llama-server's buffer size log output during model load
 // (model tensors + KV cache + compute buffers).
@@ -3157,9 +3185,9 @@ func (s *llamaServerRunner) VRAMByGPU(id ml.DeviceID) uint64 {
 	// Map DeviceID to the log device name used by llama-server.
 	// Discovery stores the device name (e.g., "CUDA0", "ROCm0", "MTL0") from
 	// --list-devices stdout, which matches the buffer log prefix.
-	for _, gpu := range s.gpus {
+	for i, gpu := range s.gpus {
 		if gpu.DeviceID == id {
-			return s.vramByDevice[gpu.Name]
+			return s.resolvedDeviceVRAMLocked(gpu, i)
 		}
 	}
 	return 0

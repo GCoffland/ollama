@@ -1,0 +1,672 @@
+package server
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"hash/fnv"
+	"net"
+	"slices"
+	"strings"
+
+	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/ml"
+)
+
+const (
+	RequestPriorityLow    = -1
+	RequestPriorityNormal = 0
+	RequestPriorityHigh   = 1
+
+	prefixHashChunkBytes = 64
+	maxPrefixChunks      = 256
+)
+
+type requestSchedMetaKey struct{}
+
+type requestSchedMeta struct {
+	priority        int
+	prefixHashes    []uint64
+	estimatedTokens int
+}
+
+// ParseRequestPriority parses X-Ollama-Priority ("high", "normal", "low").
+// Unrecognized or empty values default to RequestPriorityNormal.
+func ParseRequestPriority(raw string) int {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "high":
+		return RequestPriorityHigh
+	case "low":
+		return RequestPriorityLow
+	default:
+		return RequestPriorityNormal
+	}
+}
+
+// ComputePromptPrefixHashes computes chained rolling 64-byte block hashes over promptText
+// so prefix matching measures the longest contiguous shared prefix between requests.
+func ComputePromptPrefixHashes(promptText string) []uint64 {
+	promptText = strings.TrimSpace(promptText)
+	if promptText == "" {
+		return nil
+	}
+	nChunks := (len(promptText) + prefixHashChunkBytes - 1) / prefixHashChunkBytes
+	if nChunks > maxPrefixChunks {
+		nChunks = maxPrefixChunks
+	}
+	hashes := make([]uint64, 0, nChunks)
+	h := fnv.New64a()
+	for i := range nChunks {
+		start := i * prefixHashChunkBytes
+		end := min(start+prefixHashChunkBytes, len(promptText))
+		_, _ = h.Write([]byte(promptText[start:end]))
+		hashes = append(hashes, h.Sum64())
+	}
+	return hashes
+}
+
+// WithRequestSchedulingMeta attaches priority and prompt prefix locality metadata to ctx.
+func WithRequestSchedulingMeta(ctx context.Context, priority int, promptText string) context.Context {
+	estTokens := max(len(promptText)/4, 16)
+	meta := requestSchedMeta{
+		priority:        priority,
+		prefixHashes:    ComputePromptPrefixHashes(promptText),
+		estimatedTokens: estTokens,
+	}
+	return context.WithValue(ctx, requestSchedMetaKey{}, meta)
+}
+
+func schedulingMetaFromContext(ctx context.Context) requestSchedMeta {
+	if ctx == nil {
+		return requestSchedMeta{priority: RequestPriorityNormal}
+	}
+	if meta, ok := ctx.Value(requestSchedMetaKey{}).(requestSchedMeta); ok {
+		return meta
+	}
+	return requestSchedMeta{priority: RequestPriorityNormal}
+}
+
+// RuntimeAdminConfig represents live-reloadable scheduler parameters exposed via
+// SIGHUP and localhost-only GET/POST /api/admin/config.
+type RuntimeAdminConfig struct {
+	GPUOnly             *bool   `json:"gpu_only,omitempty"`
+	MaxReplicasPerModel *int    `json:"max_replicas_per_model,omitempty"`
+	KVVRAMBudget        *string `json:"kv_vram_budget,omitempty"`
+	SplitMode           *string `json:"split_mode,omitempty"`
+}
+
+func ValidateSplitMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return "auto", nil
+	}
+	switch mode {
+	case "auto", "tp", "layer":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid split_mode %q: must be one of \"auto\", \"tp\", or \"layer\"", raw)
+	}
+}
+
+func effectiveRunnerSplitMode(gpuIDs []ml.DeviceID, configuredMode string) string {
+	switch len(gpuIDs) {
+	case 0:
+		return "cpu"
+	case 1:
+		return "single"
+	default:
+		if strings.EqualFold(strings.TrimSpace(configuredMode), "layer") {
+			return "layer"
+		}
+		return "tp"
+	}
+}
+
+func (s *Scheduler) KVVRAMBudget() string {
+	s.cfgMu.RLock()
+	override := s.kvBudgetOverride
+	s.cfgMu.RUnlock()
+	if override != nil {
+		return *override
+	}
+	return strings.TrimSpace(envconfig.KvVRAMBudget())
+}
+
+func (s *Scheduler) SplitMode() string {
+	s.cfgMu.RLock()
+	override := s.splitModeOverride
+	s.cfgMu.RUnlock()
+	if override != nil && *override != "" {
+		return *override
+	}
+	if mode, err := ValidateSplitMode(envconfig.SplitMode()); err == nil {
+		return mode
+	}
+	return "auto"
+}
+
+func (s *Scheduler) CurrentAdminConfig() RuntimeAdminConfig {
+	gpuOnly := s.gpuOnlyEnabled()
+	s.cfgMu.RLock()
+	maxRep := 0
+	if s.maxReplicasOverride != nil {
+		maxRep = *s.maxReplicasOverride
+	} else {
+		maxRep = int(envconfig.MaxReplicasPerModel())
+	}
+	s.cfgMu.RUnlock()
+	kvBudget := s.KVVRAMBudget()
+	splitMode := s.SplitMode()
+	return RuntimeAdminConfig{
+		GPUOnly:             &gpuOnly,
+		MaxReplicasPerModel: &maxRep,
+		KVVRAMBudget:        &kvBudget,
+		SplitMode:           &splitMode,
+	}
+}
+
+func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminConfig, error) {
+	var validatedSplit *string
+	if update.SplitMode != nil {
+		mode, err := ValidateSplitMode(*update.SplitMode)
+		if err != nil {
+			return RuntimeAdminConfig{}, err
+		}
+		validatedSplit = &mode
+	}
+	if update.MaxReplicasPerModel != nil && *update.MaxReplicasPerModel < 0 {
+		return RuntimeAdminConfig{}, fmt.Errorf("max_replicas_per_model must be >= 0")
+	}
+
+	s.cfgMu.Lock()
+	if update.GPUOnly != nil {
+		v := *update.GPUOnly
+		s.gpuOnlyOverride = &v
+	}
+	if update.MaxReplicasPerModel != nil {
+		v := *update.MaxReplicasPerModel
+		s.maxReplicasOverride = &v
+	}
+	if update.KVVRAMBudget != nil {
+		v := strings.TrimSpace(*update.KVVRAMBudget)
+		s.kvBudgetOverride = &v
+	}
+	if validatedSplit != nil {
+		v := *validatedSplit
+		s.splitModeOverride = &v
+	}
+	s.cfgMu.Unlock()
+
+	s.notifySchedulerWake()
+	return s.CurrentAdminConfig(), nil
+}
+
+func (s *Scheduler) ReloadFromServerConfig() {
+	envconfig.ReloadServerConfig()
+	gpuOnly, maxRep, kvBudget, splitMode := envconfig.ServerRuntimeOverrides()
+	update := RuntimeAdminConfig{
+		GPUOnly:             gpuOnly,
+		MaxReplicasPerModel: maxRep,
+		KVVRAMBudget:        kvBudget,
+		SplitMode:           splitMode,
+	}
+	if _, err := s.ApplyAdminConfig(update); err != nil {
+		return
+	}
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// --- Priority Wait Queue ---
+
+type queuedWaiter struct {
+	req        *LlmRequest
+	stopCancel func() bool
+}
+
+func (s *Scheduler) notifySchedulerWake() {
+	if s.wakeSchedCh == nil {
+		return
+	}
+	select {
+	case s.wakeSchedCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Scheduler) QueuedRequestCount() int {
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
+	return len(s.waitQueue)
+}
+
+func (s *Scheduler) enqueueWaiter(req *LlmRequest) {
+	if req == nil || req.ctx.Err() != nil {
+		return
+	}
+	if req.enqueueSeq == 0 {
+		req.enqueueSeq = s.enqueueSeq.Add(1)
+	}
+
+	w := &queuedWaiter{req: req}
+	w.stopCancel = context.AfterFunc(req.ctx, func() {
+		if s.removeWaiter(req) {
+			select {
+			case req.errCh <- req.ctx.Err():
+			default:
+			}
+			s.notifySchedulerWake()
+		}
+	})
+
+	s.waitMu.Lock()
+	s.waitQueue = append(s.waitQueue, w)
+	slices.SortFunc(s.waitQueue, compareQueuedWaiters)
+	s.waitMu.Unlock()
+
+	// Re-check in case context cancelled right before registration
+	if req.ctx.Err() != nil {
+		if s.removeWaiter(req) {
+			select {
+			case req.errCh <- req.ctx.Err():
+			default:
+			}
+		}
+	}
+}
+
+func compareQueuedWaiters(a, b *queuedWaiter) int {
+	if a.req.priority != b.req.priority {
+		// Higher priority first
+		return cmp.Compare(b.req.priority, a.req.priority)
+	}
+	// FIFO within same priority
+	return cmp.Compare(a.req.enqueueSeq, b.req.enqueueSeq)
+}
+
+func (s *Scheduler) removeWaiter(target *LlmRequest) bool {
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
+	for i, w := range s.waitQueue {
+		if w.req == target {
+			if w.stopCancel != nil {
+				w.stopCancel()
+			}
+			s.waitQueue = slices.Delete(s.waitQueue, i, i+1)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scheduler) orderedWaitQueueSnapshot() []*LlmRequest {
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
+	out := make([]*LlmRequest, len(s.waitQueue))
+	for i, w := range s.waitQueue {
+		out[i] = w.req
+	}
+	return out
+}
+
+func (s *Scheduler) drainPendingToWaitQueue() {
+	for {
+		select {
+		case req := <-s.pendingReqCh:
+			s.enqueueWaiter(req)
+		default:
+			return
+		}
+	}
+}
+
+// --- Multi-Replica Pool Management ---
+
+func (s *Scheduler) allLoadedRunnersLocked() []*runnerRef {
+	var total int
+	for _, list := range s.loaded {
+		total += len(list)
+	}
+	out := make([]*runnerRef, 0, total)
+	for _, list := range s.loaded {
+		out = append(out, list...)
+	}
+	return out
+}
+
+func (s *Scheduler) totalLoadedRunnersLocked() int {
+	var total int
+	for _, list := range s.loaded {
+		total += len(list)
+	}
+	return total
+}
+
+func (s *Scheduler) LoadedReplicaCount(modelKey string) int {
+	s.loadedMu.Lock()
+	defer s.loadedMu.Unlock()
+	return len(s.loaded[modelKey])
+}
+
+func (s *Scheduler) addLoadedRunnerLocked(runner *runnerRef) {
+	s.nextReplicaSeq++
+	runner.replicaID = s.nextReplicaSeq
+	s.loaded[runner.modelKey] = append(s.loaded[runner.modelKey], runner)
+}
+
+func (s *Scheduler) removeLoadedRunnerLocked(target *runnerRef) bool {
+	list := s.loaded[target.modelKey]
+	for i, r := range list {
+		if r == target {
+			list = slices.Delete(list, i, i+1)
+			if len(list) == 0 {
+				delete(s.loaded, target.modelKey)
+			} else {
+				s.loaded[target.modelKey] = list
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scheduler) findLoadedRunnerLocked(target *runnerRef) *runnerRef {
+	for _, r := range s.loaded[target.modelKey] {
+		if r == target {
+			return r
+		}
+	}
+	return nil
+}
+
+func (s *Scheduler) occupiedGPUsForModelLocked(modelKey string) map[ml.DeviceID]bool {
+	used := make(map[ml.DeviceID]bool)
+	for _, r := range s.loaded[modelKey] {
+		for _, id := range r.gpus {
+			used[id] = true
+		}
+	}
+	return used
+}
+
+func (s *Scheduler) effectiveMaxReplicas(gpuCount int) int {
+	s.cfgMu.RLock()
+	override := s.maxReplicasOverride
+	s.cfgMu.RUnlock()
+	if override != nil && *override > 0 {
+		return *override
+	}
+	if envMax := int(envconfig.MaxReplicasPerModel()); envMax > 0 {
+		return envMax
+	}
+	if gpuCount <= 1 {
+		return 1
+	}
+	return gpuCount
+}
+
+func (runner *runnerRef) activeLoadLocked() uint {
+	return runner.refCount + runner.inFlightPending
+}
+
+func (runner *runnerRef) isIdleLocked() bool {
+	return !runner.loading && runner.refCount == 0 && runner.inFlightPending == 0
+}
+
+// tryAcquireIdleReplica checks if any currently loaded replica for modelKey is idle
+// and compatible with req. If found, it atomically claims it and dispatches req.
+func (s *Scheduler) tryAcquireIdleReplica(ctx context.Context, req *LlmRequest) bool {
+	key := schedulerModelKey(req.model)
+	s.loadedMu.Lock()
+	replicas := slices.Clone(s.loaded[key])
+	s.loadedMu.Unlock()
+
+	var candidates []*runnerRef
+	for _, r := range replicas {
+		r.refMu.Lock()
+		idle := r.isIdleLocked()
+		r.refMu.Unlock()
+		if !idle {
+			continue
+		}
+		if r.needsReload(ctx, req) {
+			continue
+		}
+		candidates = append(candidates, r)
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+
+	best := selectBestReplica(candidates, req, true)
+	if best == nil {
+		return false
+	}
+	return req.tryUseIdleRunner(best, s.finishedReqCh)
+}
+
+func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle bool) *runnerRef {
+	var best *runnerRef
+	bestPrefix := -1
+	bestFreeKV := -1
+	bestInFlight := int(^uint(0) >> 1)
+
+	for _, r := range candidates {
+		r.refMu.Lock()
+		inFlight := int(r.activeLoadLocked())
+		idle := r.isIdleLocked()
+		freeKV := r.freeKVTokensLocked()
+		slotOK := r.numParallel <= 0 || inFlight < r.numParallel
+		if r.kvLiveTelemetry {
+			needTokens := max(req.estimatedTokens, 16)
+			slotOK = freeKV >= needTokens
+		}
+		capOK := !r.loading && slotOK
+		prefixMatch := r.prefixMatchScoreLocked(req.prefixHashes)
+		r.refMu.Unlock()
+
+		if requireIdle && !idle {
+			continue
+		}
+		if !requireIdle && !capOK {
+			continue
+		}
+
+		better := false
+		if best == nil {
+			better = true
+		} else if prefixMatch != bestPrefix {
+			better = prefixMatch > bestPrefix
+		} else if freeKV != bestFreeKV {
+			better = freeKV > bestFreeKV
+		} else if inFlight != bestInFlight {
+			better = inFlight < bestInFlight
+		}
+		if better {
+			best = r
+			bestPrefix = prefixMatch
+			bestFreeKV = freeKV
+			bestInFlight = inFlight
+		}
+	}
+	return best
+}
+
+func (runner *runnerRef) prefixMatchScoreLocked(reqHashes []uint64) int {
+	if len(reqHashes) == 0 || len(runner.prefixSet) == 0 {
+		return 0
+	}
+	matched := 0
+	for _, h := range reqHashes {
+		if runner.prefixSet[h] {
+			matched++
+		} else {
+			break
+		}
+	}
+	return matched
+}
+
+func (runner *runnerRef) recordPrefixHashesLocked(hashes []uint64) {
+	if len(hashes) == 0 {
+		return
+	}
+	if runner.prefixSet == nil {
+		runner.prefixSet = make(map[uint64]bool, 256)
+	}
+	const maxPrefixEntries = 512
+	for _, h := range hashes {
+		if runner.prefixSet[h] {
+			continue
+		}
+		if len(runner.prefixOrder) >= maxPrefixEntries {
+			evict := runner.prefixOrder[0]
+			runner.prefixOrder = runner.prefixOrder[1:]
+			delete(runner.prefixSet, evict)
+		}
+		runner.prefixSet[h] = true
+		runner.prefixOrder = append(runner.prefixOrder, h)
+	}
+}
+
+func (runner *runnerRef) totalKVTokensLocked() int {
+	if runner.kvTotalTokens > 0 {
+		return runner.kvTotalTokens
+	}
+	if runner.Options != nil && runner.Options.NumCtx > 0 {
+		return runner.Options.NumCtx * max(runner.numParallel, 1)
+	}
+	return 0
+}
+
+func (runner *runnerRef) freeKVTokensLocked() int {
+	total := runner.totalKVTokensLocked()
+	if total <= 0 {
+		return 0
+	}
+	if runner.kvUsedTokens > 0 || runner.kvLiveTelemetry {
+		if runner.kvUsedTokens >= total {
+			return 0
+		}
+		return total - runner.kvUsedTokens
+	}
+	perSlot := total / max(runner.numParallel, 1)
+	used := int(runner.activeLoadLocked()) * perSlot
+	if used >= total {
+		return 0
+	}
+	return total - used
+}
+
+// filterUnusedGPUsForReplica returns GPUs that do not already host a replica of modelKey.
+func filterUnusedGPUsForReplica(gpus []ml.DeviceInfo, occupied map[ml.DeviceID]bool) []ml.DeviceInfo {
+	if len(occupied) == 0 {
+		return gpus
+	}
+	out := make([]ml.DeviceInfo, 0, len(gpus))
+	for _, g := range gpus {
+		if strings.EqualFold(g.Library, "cpu") {
+			continue
+		}
+		if !occupied[g.DeviceID] {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// canSpawnSingleGPUReplica checks if the model can fit on a single GPU not already occupied
+// by this model (either immediately in free VRAM or after evicting idle runners on another GPU).
+func (s *Scheduler) canSpawnSingleGPUReplica(req *LlmRequest, systemInfo ml.SystemInfo, freeGPUs []ml.DeviceInfo, rawGPUs []ml.DeviceInfo, occupied map[ml.DeviceID]bool) (canFitNow bool, canFitAfterIdleEvict bool) {
+	if req.model.IsMLX() || req.opts.NumGPU == 0 {
+		return false, false
+	}
+	f, err := llm.LoadModel(req.model.ModelPath, 1024, req.model.ModelShardPaths...)
+	if err != nil {
+		return false, false
+	}
+	numParallel := max(int(s.numParallelSetting()), 1)
+	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+	predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+	if len(req.model.ProjectorPaths) > 0 && req.model.ProjectorPaths[0] != req.model.ModelPath {
+		predicted += modelFileSize(req.model.ProjectorPaths...)
+	}
+	gpuOnly := s.gpuOnlyEnabled()
+
+	unusedFree := filterUnusedGPUsForReplica(freeGPUs, occupied)
+	for _, g := range unusedFree {
+		if singleGPUFitsModel(systemInfo, g, predicted, gpuOnly) {
+			return true, false
+		}
+	}
+
+	s.loadedMu.Lock()
+	idleVRAMByGPU := make(map[ml.DeviceID]uint64)
+	for key, list := range s.loaded {
+		if key == schedulerModelKey(req.model) {
+			continue
+		}
+		for _, r := range list {
+			if r.refMu.TryLock() {
+				if r.isIdleLocked() {
+					for devID, res := range r.reservedVRAM {
+						v := res
+						if r.llama != nil {
+							if actual := r.llama.VRAMByGPU(devID); actual > v {
+								v = actual
+							}
+						}
+						idleVRAMByGPU[devID] += v
+					}
+					if r.llama != nil {
+						for _, g := range rawGPUs {
+							if v := r.llama.VRAMByGPU(g.DeviceID); v > r.reservedVRAM[g.DeviceID] {
+								idleVRAMByGPU[g.DeviceID] += v - r.reservedVRAM[g.DeviceID]
+							}
+						}
+					}
+				}
+				r.refMu.Unlock()
+			}
+		}
+	}
+	s.loadedMu.Unlock()
+
+	for _, g := range unusedFree {
+		reclaim := idleVRAMByGPU[g.DeviceID]
+		if reclaim == 0 {
+			continue
+		}
+		cand := g
+		cand.FreeMemory = min(cand.TotalMemory, cand.FreeMemory+reclaim)
+		if singleGPUFitsModel(systemInfo, cand, predicted, gpuOnly) {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func singleGPUFitsModel(systemInfo ml.SystemInfo, gpu ml.DeviceInfo, predicted uint64, gpuOnly bool) bool {
+	if gpuOnly {
+		free, total, count := usableGPUVRAM(systemInfo, []ml.DeviceInfo{gpu})
+		return count == 1 && predicted <= total && predicted <= free
+	}
+	avail := availableMemoryForGPU(systemInfo, gpu)
+	return predicted > 0 && predicted <= avail*80/100
+}
+
+func (s *Scheduler) numParallelSetting() uint {
+	return envconfig.NumParallel()
+}
