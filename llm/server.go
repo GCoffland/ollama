@@ -81,6 +81,7 @@ type LlamaServerConfig struct {
 	DisableJinja         bool
 	ContextShift         bool
 	EnableMTP            bool
+	GPUOnly              bool
 	ManifestDigest       string
 	DraftModelPath       string
 	DraftModelShardPaths []string

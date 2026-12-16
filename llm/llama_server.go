@@ -47,6 +47,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/ml"
 )
@@ -460,15 +461,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	params = appendBatchArgs(params, launch.opts, launch.embedding, launch.numParallel)
 
-	// GPU layer offloading — only pass if user explicitly set it (non-default).
-	// Default behavior: let llama-server auto-detect via -ngl auto.
-	if launch.opts.NumGPU > 0 {
-		params = append(params, "-ngl", strconv.Itoa(launch.opts.NumGPU))
-	} else if launch.opts.NumGPU == 0 {
-		// Explicit 0 means CPU only
-		params = append(params, "-ngl", "0")
-	}
-	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
+	params = appendGPUOffloadArgs(params, launch)
 
 	// Thread count — only pass if user explicitly set it.
 	// Default behavior: let llama-server auto-detect.
@@ -727,6 +720,23 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 	return params
 }
 
+func appendGPUOffloadArgs(params []string, launch llamaServerLaunchConfig) []string {
+	if launch.opts.NumGPU > 0 {
+		params = append(params, "-ngl", strconv.Itoa(launch.opts.NumGPU))
+		if launch.config.GPUOnly {
+			params = append(params, "--fit", "off")
+		}
+		return params
+	}
+	if launch.opts.NumGPU == 0 {
+		return append(params, "-ngl", "0")
+	}
+	if launch.config.GPUOnly {
+		return append(params, "-ngl", "all", "--fit", "off")
+	}
+	return params
+}
+
 func appendMainGPUArgs(params []string, opts api.Options) []string {
 	if opts.MainGPU == nil {
 		return params
@@ -750,7 +760,7 @@ func appendMMProjArgs(params []string, launch llamaServerLaunchConfig) []string 
 }
 
 func (launch llamaServerLaunchConfig) mmprojOffloadDisabled() (bool, string) {
-	if launch.requiresMMProjGPUOffload() {
+	if launch.config.GPUOnly || launch.requiresMMProjGPUOffload() {
 		return false, ""
 	}
 	if launch.forceNoMMProjOffload {
@@ -1166,6 +1176,11 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 		slog.Debug("split GGUF alias cleanup deferred until runner shutdown", "error", err)
 	}
 
+	if err := s.verifyGPUOnlyLoad(); err != nil {
+		_ = s.stopProcess()
+		return nil, err
+	}
+
 	// Verify that buffer size parsing captured GPU allocations.
 	// If parsing failed (e.g., llama-server log format changed), warn so the
 	// issue is visible in logs when users report problems.
@@ -1209,7 +1224,41 @@ func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, erro
 	return true, nil
 }
 
+func (s *llamaServerRunner) verifyGPUOnlyLoad() error {
+	if !s.launch.config.GPUOnly {
+		return nil
+	}
+	s.memoryMu.RLock()
+	totalLayers := s.totalLayers
+	gpuLayers := s.gpuLayers
+	overflow := s.gpuLayerOverflow
+	memTotal := s.memTotal
+	memGPU := s.memGPU
+	s.memoryMu.RUnlock()
+
+	if overflow > 0 || (totalLayers > 0 && gpuLayers < totalLayers) {
+		var freeVRAM uint64
+		for _, g := range s.gpus {
+			freeVRAM += g.FreeMemory
+		}
+		return api.StatusError{
+			StatusCode: http.StatusInsufficientStorage,
+			ErrorMessage: fmt.Sprintf(
+				"OLLAMA_GPU_ONLY: partial CPU offload detected (%d/%d layers on GPU, %d overflowing; required VRAM: %s, allocated GPU VRAM: %s, available GPU VRAM: %s)",
+				gpuLayers, totalLayers, overflow,
+				format.HumanBytes2(memTotal),
+				format.HumanBytes2(memGPU),
+				format.HumanBytes2(freeVRAM),
+			),
+		}
+	}
+	return nil
+}
+
 func (s *llamaServerRunner) shouldRetryMMProjCPUOffload(err error) bool {
+	if s.launch.config.GPUOnly {
+		return false
+	}
 	if err == nil || s.mmprojOffloadOOMRetried || !IsOutOfMemory(err) || len(s.launch.projectors) == 0 {
 		return false
 	}

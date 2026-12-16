@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"os"
 	"reflect"
 	"runtime"
@@ -67,6 +68,9 @@ type Scheduler struct {
 	// loadedMu protects loaded and activeLoading
 	loadedMu sync.Mutex
 
+	cfgMu           sync.RWMutex
+	gpuOnlyOverride *bool
+
 	// activeLoading is the model that we are currently working on loading,
 	// including by evicting one or more other models. We can only load
 	// one model at a time but new requests to models that already loaded can
@@ -119,6 +123,68 @@ func (s *Scheduler) loadedModelsForName(name model.Name, requestedRunner string)
 var defaultModelsPerGPU = 3
 
 var ErrMaxQueue = errors.New("server busy, please try again.  maximum pending requests exceeded")
+
+func (s *Scheduler) gpuOnlyEnabled() bool {
+	s.cfgMu.RLock()
+	override := s.gpuOnlyOverride
+	s.cfgMu.RUnlock()
+	if override != nil {
+		return *override
+	}
+	return envconfig.GpuOnly()
+}
+
+func (s *Scheduler) SetGPUOnly(enabled bool) {
+	s.cfgMu.Lock()
+	v := enabled
+	s.gpuOnlyOverride = &v
+	s.cfgMu.Unlock()
+}
+
+func usableGPUVRAM(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (freeVRAM, totalVRAM uint64, gpuCount int) {
+	overhead := envconfig.GpuOverhead()
+	for _, gpu := range gpus {
+		if strings.EqualFold(gpu.Library, "cpu") {
+			continue
+		}
+		gpuCount++
+		reserve := overhead + gpu.MinimumMemory()
+		devFree := availableMemoryForGPU(systemInfo, gpu)
+		if devFree > reserve {
+			freeVRAM += devFree - reserve
+		}
+		if gpu.TotalMemory > reserve {
+			totalVRAM += gpu.TotalMemory - reserve
+		}
+	}
+	return freeVRAM, totalVRAM, gpuCount
+}
+
+func newGPUOnlyVRAMError(statusCode int, reason string, required, available, total uint64) error {
+	return api.StatusError{
+		StatusCode: statusCode,
+		ErrorMessage: fmt.Sprintf(
+			"OLLAMA_GPU_ONLY: %s (required VRAM: %s [%d B], available GPU VRAM: %s [%d B], total usable GPU VRAM: %s [%d B])",
+			reason,
+			format.HumanBytes2(required), required,
+			format.HumanBytes2(available), available,
+			format.HumanBytes2(total), total,
+		),
+	}
+}
+
+func (s *Scheduler) hasIdleLoadedRunnerLocked() bool {
+	for _, r := range s.loaded {
+		if r.refMu.TryLock() {
+			idle := r.refCount == 0 && !r.loading
+			r.refMu.Unlock()
+			if idle {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func InitScheduler(ctx context.Context) *Scheduler {
 	maxQueue := envconfig.MaxQueue()
@@ -596,6 +662,29 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 			predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+			if len(req.model.ProjectorPaths) > 0 && req.model.ProjectorPaths[0] != req.model.ModelPath {
+				predicted += modelFileSize(req.model.ProjectorPaths...)
+			}
+			gpuOnly := s.gpuOnlyEnabled()
+			if gpuOnly {
+				allFree, allTotal, allCount := usableGPUVRAM(systemInfo, gpus)
+				if req.opts.NumGPU == 0 {
+					req.errCh <- newGPUOnlyVRAMError(http.StatusInsufficientStorage, "CPU-only execution (num_gpu=0) is disabled", predicted, allFree, allTotal)
+					s.loadedMu.Unlock()
+					return false
+				}
+				if explicitPartialGPUOffload(req.opts, f) {
+					req.errCh <- newGPUOnlyVRAMError(http.StatusInsufficientStorage, fmt.Sprintf("partial GPU offload (num_gpu=%d < %d layers) is disabled", req.opts.NumGPU, f.KV().BlockCount()+1), predicted, allFree, allTotal)
+					s.loadedMu.Unlock()
+					return false
+				}
+				if allCount == 0 {
+					req.errCh <- newGPUOnlyVRAMError(http.StatusInsufficientStorage, "no GPU devices available", predicted, 0, 0)
+					s.loadedMu.Unlock()
+					return false
+				}
+			}
+
 			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, predicted, req.opts)
 			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
@@ -604,6 +693,79 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
 			predictedForLoad := predicted + batchMemory
+
+			if gpuOnly {
+				placementGpus := gpusForPlacement(loadGpus, launchOpts)
+				placeFree, placeTotal, placeCount := usableGPUVRAM(systemInfo, placementGpus)
+				if len(placementGpus) == 1 && len(gpus) > 1 && req.opts.MainGPU == nil && predictedForLoad > placeTotal {
+					groups := ml.ByLibrary(gpus)
+					if len(groups) > 0 {
+						loadGpus = bestGPUGroupByAvailableMemory(systemInfo, groups)
+						launchOpts = req.opts
+						launchOpts.NumBatch = req.opts.NumBatch
+						placementGpus = gpusForPlacement(loadGpus, launchOpts)
+						placeFree, placeTotal, placeCount = usableGPUVRAM(systemInfo, placementGpus)
+					}
+				}
+				if placeCount == 0 {
+					req.errCh <- newGPUOnlyVRAMError(http.StatusInsufficientStorage, "no usable GPU devices in placement", predictedForLoad, 0, 0)
+					s.loadedMu.Unlock()
+					return false
+				}
+				for req.numCtxAuto && predictedForLoad > placeTotal {
+					nextCtx, ok := nextLowerAutoNumCtx(effectiveModelContext(req.opts.NumCtx, f))
+					if !ok || nextCtx >= req.opts.NumCtx {
+						break
+					}
+					req.opts.NumCtx = nextCtx
+					launchOpts.NumCtx = nextCtx
+					predictedCtx = effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+					predicted = llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+					if len(req.model.ProjectorPaths) > 0 && req.model.ProjectorPaths[0] != req.model.ModelPath {
+						predicted += modelFileSize(req.model.ProjectorPaths...)
+					}
+					req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, flashAttention, loadGpus)
+					launchOpts.NumBatch = req.opts.NumBatch
+					launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
+					predictedForLoad = predicted + batchMemory
+				}
+				if predictedForLoad > placeTotal {
+					req.errCh <- newGPUOnlyVRAMError(http.StatusInsufficientStorage, "model and minimum KV/compute buffers exceed total GPU VRAM capacity", predictedForLoad, placeFree, placeTotal)
+					s.loadedMu.Unlock()
+					return false
+				}
+				if predictedForLoad > placeFree {
+					if requireFull && len(s.loaded) > 0 && s.hasIdleLoadedRunnerLocked() {
+						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM, evicting idle runner before loading",
+							"required", format.HumanBytes2(predictedForLoad),
+							"available", format.HumanBytes2(placeFree))
+						s.loadedMu.Unlock()
+						return true
+					}
+					for req.numCtxAuto && predictedForLoad > placeFree {
+						nextCtx, ok := nextLowerAutoNumCtx(effectiveModelContext(req.opts.NumCtx, f))
+						if !ok || nextCtx >= req.opts.NumCtx {
+							break
+						}
+						req.opts.NumCtx = nextCtx
+						launchOpts.NumCtx = nextCtx
+						predictedCtx = effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+						predicted = llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+						if len(req.model.ProjectorPaths) > 0 && req.model.ProjectorPaths[0] != req.model.ModelPath {
+							predicted += modelFileSize(req.model.ProjectorPaths...)
+						}
+						req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, flashAttention, loadGpus)
+						launchOpts.NumBatch = req.opts.NumBatch
+						launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
+						predictedForLoad = predicted + batchMemory
+					}
+					if predictedForLoad > placeFree {
+						req.errCh <- newGPUOnlyVRAMError(http.StatusServiceUnavailable, "insufficient currently available GPU VRAM without CPU offloading", predictedForLoad, placeFree, placeTotal)
+						s.loadedMu.Unlock()
+						return false
+					}
+				}
+			}
 
 			// Pre-flight check: estimate whether the model fits in remaining memory.
 			// llama-server auto-detects layers based on available VRAM, so if
@@ -637,6 +799,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
+			config.GPUOnly = gpuOnly
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp

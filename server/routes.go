@@ -3708,6 +3708,13 @@ func handleScheduleError(c *gin.Context, name string, err error) {
 // scheduleError keeps native and OpenAI-compatible endpoints consistent while
 // allowing each to use its own error response format.
 func scheduleError(name string, err error) (int, string) {
+	var statusErr api.StatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode > 0 {
+		if statusErr.ErrorMessage != "" {
+			return statusErr.StatusCode, statusErr.ErrorMessage
+		}
+		return statusErr.StatusCode, statusErr.Error()
+	}
 	switch {
 	case errors.Is(err, errCapabilities), errors.Is(err, errRequired), errors.Is(err, manifest.ErrNoCompatibleManifest):
 		return http.StatusBadRequest, err.Error()
