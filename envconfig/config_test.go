@@ -437,3 +437,29 @@ func TestNoCloud(t *testing.T) {
 		})
 	}
 }
+
+func TestGpuOnlyConfig(t *testing.T) {
+	cases := map[string]bool{
+		"":      false,
+		"false": false,
+		"0":     false,
+		"true":  true,
+		"1":     true,
+	}
+	for raw, want := range cases {
+		t.Run("raw="+raw, func(t *testing.T) {
+			t.Setenv("OLLAMA_GPU_ONLY", raw)
+			if got := GpuOnly(); got != want {
+				t.Fatalf("GpuOnly() with %q = %v, want %v", raw, got, want)
+			}
+			m := AsMap()
+			entry, ok := m["OLLAMA_GPU_ONLY"]
+			if !ok {
+				t.Fatalf("AsMap() missing OLLAMA_GPU_ONLY")
+			}
+			if entry.Value != want {
+				t.Fatalf("AsMap()[OLLAMA_GPU_ONLY].Value = %v, want %v", entry.Value, want)
+			}
+		})
+	}
+}

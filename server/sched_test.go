@@ -2521,3 +2521,275 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
 }
+
+func TestSchedGPUOnlyRejectsCPUAndOversizedModel(t *testing.T) {
+	createSizedModel := func(t *testing.T, blocks uint32, trainCtx uint32) *Model {
+		t.Helper()
+		p, _ := createBinFile(t, gguftest.KV{
+			"general.architecture":          "llama",
+			"llama.context_length":          trainCtx,
+			"llama.embedding_length":        uint32(4096),
+			"llama.block_count":             blocks,
+			"llama.attention.head_count":    uint32(32),
+			"llama.attention.head_count_kv": uint32(32),
+			"tokenizer.ggml.tokens":         []string{" "},
+			"tokenizer.ggml.scores":         []float32{0},
+			"tokenizer.ggml.token_type":     []int32{0},
+		}, []*gguftest.Tensor{
+			{Name: "blk.0.attn.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+			{Name: "output.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		})
+		return &Model{
+			Name:      "gpu-only-test",
+			ShortName: "gpu-only-test",
+			ModelPath: p,
+			Config:    model.ConfigV2{Capabilities: []string{"completion"}},
+		}
+	}
+
+	t.Run("zero GPUs fails with 507 when OLLAMA_GPU_ONLY=true", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		m := createSizedModel(t, 4, 4096)
+		spawned := false
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			spawned = true
+			return &mockLlm{modelPath: model}, nil
+		}
+
+		opts := api.DefaultOptions()
+		opts.NumCtx = 2048
+		req := &LlmRequest{
+			ctx:       ctx,
+			model:     m,
+			opts:      opts,
+			successCh: make(chan *runnerRef, 1),
+			errCh:     make(chan error, 1),
+		}
+		needEvict := s.load(req, ml.SystemInfo{TotalMemory: 64 * format.GibiByte, FreeMemory: 64 * format.GibiByte}, nil, false)
+		require.False(t, needEvict)
+		require.False(t, spawned, "must not spawn llama-server when no GPUs exist in GPU-only mode")
+
+		err := <-req.errCh
+		require.Error(t, err)
+		status, msg := scheduleError("gpu-only-test", err)
+		require.Equal(t, 507, status)
+		require.Contains(t, msg, "OLLAMA_GPU_ONLY")
+		require.Contains(t, msg, "required")
+		require.Contains(t, msg, "available")
+	})
+
+	t.Run("explicit num_gpu=0 and partial num_gpu fail with 507", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		m := createSizedModel(t, 8, 4096)
+		gpus := []ml.DeviceInfo{{
+			DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
+			Name:        "ROCm0",
+			TotalMemory: 32 * format.GibiByte,
+			FreeMemory:  32 * format.GibiByte,
+		}}
+
+		for _, numGPU := range []int{0, 4} {
+			opts := api.DefaultOptions()
+			opts.NumCtx = 2048
+			opts.NumGPU = numGPU
+			req := &LlmRequest{
+				ctx:       ctx,
+				model:     m,
+				opts:      opts,
+				successCh: make(chan *runnerRef, 1),
+				errCh:     make(chan error, 1),
+			}
+			s.load(req, ml.SystemInfo{}, gpus, false)
+			err := <-req.errCh
+			status, msg := scheduleError("gpu-only-test", err)
+			require.Equal(t, 507, status)
+			require.Contains(t, msg, "OLLAMA_GPU_ONLY")
+		}
+	})
+
+	t.Run("oversized model exceeding total GPU VRAM fails with 507 without spawning", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		// 32 layers * 32 kv heads * 128 head_dim * 65536 ctx * 4 bytes (K+V f16) = 32 GiB KV cache
+		m := createSizedModel(t, 32, 65536)
+		spawned := false
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			spawned = true
+			return &mockLlm{modelPath: model}, nil
+		}
+
+		gpus := []ml.DeviceInfo{{
+			DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
+			Name:        "ROCm0",
+			TotalMemory: 16 * format.GibiByte,
+			FreeMemory:  16 * format.GibiByte,
+		}}
+
+		opts := api.DefaultOptions()
+		opts.NumCtx = 65536
+		req := &LlmRequest{
+			ctx:       ctx,
+			model:     m,
+			opts:      opts,
+			successCh: make(chan *runnerRef, 1),
+			errCh:     make(chan error, 1),
+		}
+		needEvict := s.load(req, ml.SystemInfo{TotalMemory: 128 * format.GibiByte, FreeMemory: 128 * format.GibiByte}, gpus, false)
+		require.False(t, needEvict)
+		require.False(t, spawned)
+
+		err := <-req.errCh
+		status, msg := scheduleError("gpu-only-test", err)
+		require.Equal(t, 507, status)
+		require.Contains(t, msg, "required")
+		require.Contains(t, msg, "available")
+	})
+}
+
+func TestSchedGPUOnlyIdleEvictionAndContention503(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_ONLY", "true")
+
+	createModel := func(t *testing.T, name string, blocks uint32, trainCtx uint32) *Model {
+		t.Helper()
+		p, _ := createBinFile(t, gguftest.KV{
+			"general.architecture":          "llama",
+			"llama.context_length":          trainCtx,
+			"llama.embedding_length":        uint32(4096),
+			"llama.block_count":             blocks,
+			"llama.attention.head_count":    uint32(32),
+			"llama.attention.head_count_kv": uint32(32),
+			"tokenizer.ggml.tokens":         []string{" "},
+			"tokenizer.ggml.scores":         []float32{0},
+			"tokenizer.ggml.token_type":     []int32{0},
+		}, []*gguftest.Tensor{
+			{Name: "blk.0.attn.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+			{Name: "output.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		})
+		return &Model{
+			Name:      name,
+			ShortName: name,
+			ModelPath: p,
+			Config:    model.ConfigV2{Capabilities: []string{"completion"}},
+		}
+	}
+
+	t.Run("evicts idle runner when needed so incoming GPU-only model fits 100% in VRAM", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+		gpuID := ml.DeviceID{ID: "0", Library: "ROCm"}
+
+		s.getSystemInfoFn = func() ml.SystemInfo {
+			return ml.SystemInfo{TotalMemory: 64 * format.GibiByte, FreeMemory: 64 * format.GibiByte}
+		}
+		s.getGpuFn = func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+			return []ml.DeviceInfo{{
+				DeviceID:    gpuID,
+				Name:        "ROCm0",
+				TotalMemory: 32 * format.GibiByte,
+				FreeMemory:  32 * format.GibiByte,
+			}}
+		}
+
+		// Each model with 20 blocks @ 32768 ctx requires ~10 GiB KV cache; with 20 GiB already used by modelA, modelB needs eviction.
+		modelA := createModel(t, "modelA", 20, 32768)
+		modelB := createModel(t, "modelB", 20, 32768)
+
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			require.True(t, cfg.GPUOnly)
+			return &mockLlm{
+				modelPath: modelPath,
+				totalSize: 22 * format.GibiByte,
+				vramSize:  22 * format.GibiByte,
+				vramByGPU: map[ml.DeviceID]uint64{gpuID: 22 * format.GibiByte},
+			}, nil
+		}
+
+		s.Run(ctx)
+
+		reqCtxA, doneA := context.WithCancel(ctx)
+		optsA := api.DefaultOptions()
+		optsA.NumCtx = 32768
+		keepAlive := &api.Duration{Duration: 5 * time.Minute}
+		runChA, errChA := s.getRunner(reqCtxA, modelA, optsA, keepAlive, false, false, nil)
+		select {
+		case rA := <-runChA:
+			require.NotNil(t, rA)
+		case err := <-errChA:
+			require.NoError(t, err)
+		}
+		// Finish request A so modelA becomes idle (refCount == 0) while still resident in VRAM
+		doneA()
+		require.Eventually(t, func() bool {
+			s.loadedMu.Lock()
+			r := s.loaded[modelA.ModelPath]
+			s.loadedMu.Unlock()
+			if r == nil {
+				return false
+			}
+			r.refMu.Lock()
+			defer r.refMu.Unlock()
+			return r.refCount == 0
+		}, time.Second, 5*time.Millisecond)
+
+		reqCtxB, doneB := context.WithCancel(ctx)
+		defer doneB()
+		optsB := api.DefaultOptions()
+		optsB.NumCtx = 32768
+		runChB, errChB := s.getRunner(reqCtxB, modelB, optsB, keepAlive, false, false, nil)
+		select {
+		case rB := <-runChB:
+			require.NotNil(t, rB)
+			require.Equal(t, modelB.ModelPath, rB.modelPath)
+		case err := <-errChB:
+			require.NoError(t, err)
+		}
+	})
+
+	t.Run("returns 503 with VRAM details when total VRAM fits model but external usage leaves insufficient free VRAM", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		// 16 blocks @ 32768 ctx = 8 GiB required; total GPU = 32 GiB, free GPU = 4 GiB
+		m := createModel(t, "contended-model", 16, 32768)
+		gpus := []ml.DeviceInfo{{
+			DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
+			Name:        "ROCm0",
+			TotalMemory: 32 * format.GibiByte,
+			FreeMemory:  4 * format.GibiByte,
+		}}
+
+		opts := api.DefaultOptions()
+		opts.NumCtx = 32768
+		req := &LlmRequest{
+			ctx:       ctx,
+			model:     m,
+			opts:      opts,
+			successCh: make(chan *runnerRef, 1),
+			errCh:     make(chan error, 1),
+		}
+		needEvict := s.load(req, ml.SystemInfo{TotalMemory: 64 * format.GibiByte, FreeMemory: 64 * format.GibiByte}, gpus, false)
+		require.False(t, needEvict)
+
+		err := <-req.errCh
+		status, msg := scheduleError("contended-model", err)
+		require.Equal(t, 503, status)
+		require.Contains(t, msg, "OLLAMA_GPU_ONLY")
+		require.Contains(t, msg, "required VRAM")
+		require.Contains(t, msg, "available GPU VRAM")
+	})
+}
