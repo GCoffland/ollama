@@ -48,12 +48,20 @@ foreach(_patch_entry IN LISTS _patch_entries)
         continue()
     endif()
 
-    # Otherwise, apply forward.
+    # Otherwise, apply forward (falling back to 3-way merge across upstream bumps).
     execute_process(
         COMMAND ${CMAKE_COMMAND} -E env ${_git_apply_env}
             ${GIT_EXECUTABLE} apply --whitespace=nowarn "${PATCH_FILE}"
         RESULT_VARIABLE _apply_result
     )
+    if(NOT _apply_result EQUAL 0)
+        message(STATUS "${PATCH_LABEL}: direct apply failed for ${_patch_rel}, attempting 3-way merge...")
+        execute_process(
+            COMMAND ${CMAKE_COMMAND} -E env ${_git_apply_env}
+                ${GIT_EXECUTABLE} apply --3way --whitespace=nowarn "${PATCH_FILE}"
+            RESULT_VARIABLE _apply_result
+        )
+    endif()
     if(NOT _apply_result EQUAL 0)
         message(FATAL_ERROR
             "${PATCH_LABEL}: failed to apply ${_patch_rel}\n"
