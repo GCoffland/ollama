@@ -82,6 +82,8 @@ type LlamaServerConfig struct {
 	ContextShift         bool
 	EnableMTP            bool
 	GPUOnly              bool
+	SplitMode            string
+	KVVRAMBudget         string
 	ManifestDigest       string
 	DraftModelPath       string
 	DraftModelShardPaths []string

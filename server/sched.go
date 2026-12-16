@@ -56,6 +56,13 @@ type LlmRequest struct {
 	useMMapAuto bool
 
 	shift *bool
+
+	assignedRunner  *runnerRef
+	spawningReplica bool
+	prefixHashes    []uint64
+	estimatedTokens int
+	priority        int
+	enqueueSeq      uint64
 }
 
 type Scheduler struct {
@@ -64,19 +71,29 @@ type Scheduler struct {
 	expiredCh     chan *runnerRef
 	unloadedCh    chan any
 	cachePruneCh  chan struct{}
+	wakeSchedCh   chan struct{}
 
-	// loadedMu protects loaded and activeLoading
-	loadedMu sync.Mutex
+	waitMu              sync.Mutex
+	waitQueue           []*queuedWaiter
+	enqueueSeq          atomic.Uint64
+	completedLoopActive atomic.Bool
 
-	cfgMu           sync.RWMutex
-	gpuOnlyOverride *bool
+	// loadedMu protects loaded, nextReplicaSeq, and activeLoading
+	loadedMu       sync.Mutex
+	nextReplicaSeq int
+
+	cfgMu               sync.RWMutex
+	gpuOnlyOverride     *bool
+	maxReplicasOverride *int
+	kvBudgetOverride    *string
+	splitModeOverride   *string
 
 	// activeLoading is the model that we are currently working on loading,
 	// including by evicting one or more other models. We can only load
 	// one model at a time but new requests to models that already loaded can
 	// happen in parallel
 	activeLoading llm.LlamaServer
-	loaded        map[string]*runnerRef
+	loaded        map[string][]*runnerRef
 
 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
 	newServerFn     func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error)
@@ -90,16 +107,14 @@ type Scheduler struct {
 // loadedMu even if a runner unloads in the meantime.
 func (s *Scheduler) loadedModelsForName(name model.Name, requestedRunner string) []*Model {
 	s.loadedMu.Lock()
-	runners := make([]*runnerRef, 0, len(s.loaded))
-	for _, runner := range s.loaded {
-		runners = append(runners, runner)
-	}
+	runners := s.allLoadedRunnersLocked()
 	s.loadedMu.Unlock()
 
 	var models []*Model
+	seen := make(map[*Model]bool, len(runners))
 	for _, runner := range runners {
 		m := runner.model.Load()
-		if m == nil || !model.ParseName(m.Name).EqualFold(name) {
+		if m == nil || seen[m] || !model.ParseName(m.Name).EqualFold(name) {
 			continue
 		}
 		if requestedRunner == "" {
@@ -112,6 +127,7 @@ func (s *Scheduler) loadedModelsForName(name model.Name, requestedRunner string)
 		} else if m.Runner != requestedRunner && m.runnerSelection != requestedRunner {
 			continue
 		}
+		seen[m] = true
 		models = append(models, m)
 	}
 	return models
@@ -174,9 +190,9 @@ func newGPUOnlyVRAMError(statusCode int, reason string, required, available, tot
 }
 
 func (s *Scheduler) hasIdleLoadedRunnerLocked() bool {
-	for _, r := range s.loaded {
+	for _, r := range s.allLoadedRunnersLocked() {
 		if r.refMu.TryLock() {
-			idle := r.refCount == 0 && !r.loading
+			idle := r.isIdleLocked()
 			r.refMu.Unlock()
 			if idle {
 				return true
@@ -194,7 +210,8 @@ func InitScheduler(ctx context.Context) *Scheduler {
 		expiredCh:       make(chan *runnerRef, maxQueue),
 		unloadedCh:      make(chan any, maxQueue),
 		cachePruneCh:    make(chan struct{}, 1),
-		loaded:          make(map[string]*runnerRef),
+		wakeSchedCh:     make(chan struct{}, 1),
+		loaded:          make(map[string][]*runnerRef),
 		newServerFn:     llm.NewLlamaServer,
 		getGpuFn:        discover.GPUDevices,
 		getSystemInfoFn: discover.GetSystemInfo,
@@ -299,6 +316,7 @@ func minimumRunnerContextLength(m *Model) int {
 
 func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
 	opts.NumCtx = max(opts.NumCtx, minimumRunnerContextLength(m))
+	meta := schedulingMetaFromContext(c)
 
 	req := &LlmRequest{
 		ctx:             c,
@@ -310,20 +328,20 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 		numCtxAuto:      numCtxAuto,
 		numBatchAuto:    numBatchAuto,
 		shift:           shift,
+		priority:        meta.priority,
+		prefixHashes:    meta.prefixHashes,
+		estimatedTokens: meta.estimatedTokens,
+		enqueueSeq:      s.enqueueSeq.Add(1),
 	}
 
-	key := schedulerModelKey(req.model)
-	s.loadedMu.Lock()
-	runner := s.loaded[key]
-	s.loadedMu.Unlock()
-	if runner != nil && !runner.needsReload(c, req) {
-		req.useLoadedRunner(runner, s.finishedReqCh)
-	} else {
-		select {
-		case s.pendingReqCh <- req:
-		default:
-			req.errCh <- ErrMaxQueue
-		}
+	if s.tryAcquireIdleReplica(c, req) {
+		return req.successCh, req.errCh
+	}
+
+	select {
+	case s.pendingReqCh <- req:
+	default:
+		req.errCh <- ErrMaxQueue
 	}
 	return req.successCh, req.errCh
 }
@@ -331,6 +349,7 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 // Returns immediately, spawns go routines for the scheduler which will shutdown when ctx is done
 func (s *Scheduler) Run(ctx context.Context) {
 	slog.Debug("starting llm scheduler")
+	s.completedLoopActive.Store(true)
 	go mlxrunner.RunCacheCleanup(ctx, s.cachePruneCh)
 	go func() {
 		s.processPending(ctx)
@@ -353,145 +372,296 @@ func (s *Scheduler) processPending(ctx context.Context) {
 	maxRunners := envconfig.MaxRunners()
 
 	for {
+		if ctx.Err() != nil {
+			slog.Debug("shutting down scheduler pending loop")
+			return
+		}
+		s.drainPendingToWaitQueue()
+
+		if s.dispatchHighestPriorityRunnable(ctx, &maxRunners) {
+			continue
+		}
+
 		select {
 		case <-ctx.Done():
 			slog.Debug("shutting down scheduler pending loop")
 			return
-		case pending := <-s.pendingReqCh:
-			// Block other requests until we get this pending request running
-			pending.schedAttempts++
+		case req := <-s.pendingReqCh:
+			s.enqueueWaiter(req)
+		case <-s.wakeSchedCh:
+		case <-s.unloadedCh:
+			slog.Debug("received unload event while waiting for runnable requests")
+		}
+	}
+}
 
-			if pending.ctx.Err() != nil {
-				slog.Debug("pending request cancelled or timed out, skipping scheduling")
+func (s *Scheduler) dispatchHighestPriorityRunnable(ctx context.Context, maxRunners *uint) bool {
+	candidates := s.orderedWaitQueueSnapshot()
+	blockedModels := make(map[string]bool)
+	for _, pending := range candidates {
+		if pending.ctx.Err() != nil {
+			s.removeWaiter(pending)
+			continue
+		}
+
+		pendingKey := schedulerModelKey(pending.model)
+		if blockedModels[pendingKey] {
+			// Strict priority per model: never let a lower-priority request for the same model
+			// leapfrog an already-checked higher-priority request during the same scan pass.
+			continue
+		}
+		s.loadedMu.Lock()
+		replicas := slices.Clone(s.loaded[pendingKey])
+		allRunners := s.allLoadedRunnersLocked()
+		loadedCount := len(allRunners)
+		occupiedGPUs := s.occupiedGPUsForModelLocked(pendingKey)
+		runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(allRunners))
+		for _, r := range allRunners {
+			runnersSnapshot = append(runnersSnapshot, r)
+		}
+		s.loadedMu.Unlock()
+
+		var compatibleReplicas []*runnerRef
+		for _, r := range replicas {
+			if r.reloadReason(ctx, pending) == "" {
+				compatibleReplicas = append(compatibleReplicas, r)
+			}
+		}
+
+		// Step 1 & 2: Idle compatible replica holding longest matching prefix, else any idle replica.
+		if idleBest := selectBestReplica(compatibleReplicas, pending, true); idleBest != nil {
+			if !s.removeWaiter(pending) {
 				continue
 			}
-			logutil.Trace("processing incoming request", "model", pending.model.ModelPath)
+			if pending.tryUseIdleRunner(idleBest, s.finishedReqCh) {
+				pending.schedAttempts++
+				logutil.Trace("dispatched queued request to idle replica", "model", pendingKey, "replica", idleBest.replicaID)
+				return true
+			}
+			// Replica became busy concurrently; re-park preserving enqueueSeq.
+			s.enqueueWaiter(pending)
+			continue
+		}
 
-			for {
-				var runnerToExpire *runnerRef
-				pendingKey := schedulerModelKey(pending.model)
-				s.loadedMu.Lock()
-				runner := s.loaded[pendingKey]
-				loadedCount := len(s.loaded)
-				runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(s.loaded))
-				for _, r := range s.loaded {
-					runnersSnapshot = append(runnersSnapshot, r)
+		// If compatible replicas exist (all busy), check Step 3 (scale-out) and Step 4 (parallel batch) before popping;
+		// if neither is possible (Step 5: all replicas' KV/slots full), leave request parked in priority queue!
+		if len(compatibleReplicas) > 0 {
+			var rawGPUs []ml.DeviceInfo
+			if pending.opts.NumGPU != 0 {
+				rawGPUs = s.getGpuFn(ctx, runnersSnapshot)
+			}
+			gpus := slices.Clone(rawGPUs)
+			systemInfo := s.getSystemInfoFn()
+			if *maxRunners <= 0 {
+				gpuCountForLimit := len(rawGPUs)
+				if pending.opts.NumGPU == 0 {
+					gpuCountForLimit = len(s.getGpuFn(ctx, runnersSnapshot))
 				}
-				s.loadedMu.Unlock()
+				*maxRunners = uint(defaultModelsPerGPU * max(gpuCountForLimit, 1))
+			}
+			s.updateFreeSpace(gpus)
 
-				if runner != nil {
-					if reason := runner.reloadReason(ctx, pending); reason != "" {
-						slog.Info("reloading model", "reason", reason, "runner", runner)
-						runnerToExpire = runner
-					} else {
-						// Runner is usable, return it
-						logutil.Trace("using existing loaded runner", "model", pendingKey)
-						pending.useLoadedRunner(runner, s.finishedReqCh)
-						break
-					}
-				} else if maxRunners > 0 && loadedCount >= int(maxRunners) {
-					slog.Debug("max runners achieved, unloading one to make room", "runner_count", loadedCount)
-					runnerToExpire = s.findRunnerToUnload()
-				} else {
-					// Either no models are loaded or below envconfig.MaxRunners
-					// Get a refreshed GPU list
-					var gpus []ml.DeviceInfo
-					if pending.opts.NumGPU == 0 {
-						gpus = []ml.DeviceInfo{}
-					} else {
-						logutil.Trace("refreshing GPU list", "model", pending.model.ModelPath)
-						gpus = s.getGpuFn(ctx, runnersSnapshot)
-					}
-					logutil.Trace("refreshing system information", "model", pending.model.ModelPath)
-					systemInfo := s.getSystemInfoFn()
-					if maxRunners <= 0 {
-						// No user specified MaxRunners, so figure out what automatic setting to use for the next load attempt
-						if pending.opts.NumGPU == 0 {
-							// Need to get actual GPU list to set the correct default max models
-							logutil.Trace("refreshing GPU list", "model", pending.model.ModelPath)
-							g := s.getGpuFn(ctx, runnersSnapshot)
-							maxRunners = uint(defaultModelsPerGPU * max(len(g), 1))
-						} else {
-							maxRunners = uint(defaultModelsPerGPU * max(len(gpus), 1))
-						}
-						slog.Debug("updating default concurrency", "OLLAMA_MAX_LOADED_MODELS", maxRunners, "gpu_count", len(gpus))
-					}
-
-					// Update free memory from currently loaded models
-					logutil.Trace("updating free space", "gpu_count", len(gpus), "model", pending.model.ModelPath)
-					s.updateFreeSpace(gpus)
-
-					if loadedCount == 0 {
-						// No models loaded. Load the model but prefer the best fit.
-						slog.Debug("loading first model", "model", pending.model.ModelPath)
-						if s.loadFn(pending, systemInfo, gpus, false) {
-							slog.Debug("first model load requested retry", "model", pending.model.ModelPath)
-							continue
-						}
-						break
-					}
-
-					// More than one loaded model, so we have to see if the
-					// new one fits
-					logutil.Trace("loading additional model", "model", pending.model.ModelPath)
-					needEvict := s.loadFn(pending, systemInfo, gpus, true)
-					if !needEvict {
-						slog.Debug("new model fits with existing models, loading")
-						break
-					}
-
-					// OOM retry path: load() crashed post-spawn and we still
-					// have other models resident. Evict all of them, wait for
-					// every unload, then loop back to retry the load once.
-					// load() has already set oomRetryAttempted so a second
-					// crash falls through to the fail-fast path.
-					if pending.oomRetryAttempted {
-						if !s.evictAllAndWait(ctx, pendingKey) {
-							return
-						}
-						continue
-					}
-
-					runnerToExpire = s.findRunnerToUnload()
-				}
-
-				if runnerToExpire == nil {
-					// While we were performing load calculations, the loaded runner(s) unloaded in parallel
-					// so findRunnerToUnload returned no runners.  We'll try again and the loadedCount should be zero
-					slog.Debug("runner to expire was nil, retrying")
-					continue
-				}
-				// Trigger an expiration to unload once it's done
-				runnerToExpire.refMu.Lock()
-				slog.Debug("resetting model to expire immediately to make room", "runner", runnerToExpire, "refCount", runnerToExpire.refCount)
-				if runnerToExpire.expireTimer != nil {
-					runnerToExpire.expireTimer.Stop()
-					runnerToExpire.expireTimer = nil
-				}
-				runnerToExpire.sessionDuration = 0
-				if runnerToExpire.refCount <= 0 {
-					s.expiredCh <- runnerToExpire
-				}
-				runnerToExpire.refMu.Unlock()
-				// Wait for the unload to happen
-				slog.Debug("waiting for pending requests to complete and unload to occur", "runner", runnerToExpire)
-				select {
-				case <-ctx.Done():
-					slog.Debug("shutting down scheduler pending loop")
-					return
-				case <-s.unloadedCh:
-					slog.Debug("unload completed", "runner", runnerToExpire)
-					continue
+			canScale := false
+			if len(compatibleReplicas) < s.effectiveMaxReplicas(len(gpus)) {
+				fitNow, fitAfterEvict := s.canSpawnSingleGPUReplica(pending, systemInfo, gpus, rawGPUs, occupiedGPUs)
+				if fitNow && (*maxRunners == 0 || loadedCount < int(*maxRunners)) {
+					canScale = true
+				} else if (fitNow || fitAfterEvict) && s.findIdleRunnerExcludingModel(pendingKey) != nil {
+					canScale = true
 				}
 			}
+
+			if !canScale {
+				batchBest := selectBestReplica(compatibleReplicas, pending, false)
+				if batchBest == nil {
+					if !s.completedLoopActive.Load() {
+						batchBest = compatibleReplicas[0]
+					} else {
+						// Step 5: All compatible replicas' slots / KV pools are full -> keep parked in priority queue!
+						blockedModels[pendingKey] = true
+						continue
+					}
+				}
+				if !s.removeWaiter(pending) {
+					continue
+				}
+				pending.schedAttempts++
+				logutil.Trace("batching queued request onto busy replica", "model", pendingKey, "replica", batchBest.replicaID)
+				pending.useLoadedRunner(batchBest, s.finishedReqCh)
+				return true
+			}
+		}
+
+		// Pop and run full load / reload / scale-out state machine for this request
+		if !s.removeWaiter(pending) {
+			continue
+		}
+		if !s.executePendingLoadOrDispatch(ctx, pending, maxRunners) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Scheduler) executePendingLoadOrDispatch(ctx context.Context, pending *LlmRequest, maxRunners *uint) bool {
+	pending.schedAttempts++
+	if pending.ctx.Err() != nil {
+		slog.Debug("pending request cancelled or timed out, skipping scheduling")
+		return true
+	}
+	logutil.Trace("processing incoming request", "model", pending.model.ModelPath)
+
+	for {
+		var runnerToExpire *runnerRef
+		pendingKey := schedulerModelKey(pending.model)
+		pending.spawningReplica = false
+
+		s.loadedMu.Lock()
+		replicas := slices.Clone(s.loaded[pendingKey])
+		allRunners := s.allLoadedRunnersLocked()
+		loadedCount := len(allRunners)
+		occupiedGPUs := s.occupiedGPUsForModelLocked(pendingKey)
+		runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(allRunners))
+		for _, r := range allRunners {
+			runnersSnapshot = append(runnersSnapshot, r)
+		}
+		s.loadedMu.Unlock()
+
+		var compatibleReplicas []*runnerRef
+		var incompatibleIdle *runnerRef
+		var incompatibleAny *runnerRef
+		for _, r := range replicas {
+			if reason := r.reloadReason(ctx, pending); reason != "" {
+				slog.Info("replica incompatible with incoming request", "reason", reason, "runner", r)
+				if incompatibleAny == nil {
+					incompatibleAny = r
+				}
+				r.refMu.Lock()
+				if r.isIdleLocked() && incompatibleIdle == nil {
+					incompatibleIdle = r
+				}
+				r.refMu.Unlock()
+			} else {
+				compatibleReplicas = append(compatibleReplicas, r)
+			}
+		}
+
+		if idleBest := selectBestReplica(compatibleReplicas, pending, true); idleBest != nil {
+			if pending.tryUseIdleRunner(idleBest, s.finishedReqCh) {
+				logutil.Trace("dispatched to idle replica", "model", pendingKey, "replica", idleBest.replicaID)
+				return true
+			}
+		}
+
+		if len(compatibleReplicas) == 0 && len(replicas) > 0 {
+			if incompatibleIdle != nil {
+				runnerToExpire = incompatibleIdle
+			} else {
+				runnerToExpire = incompatibleAny
+			}
+		} else {
+			var rawGPUs []ml.DeviceInfo
+			if pending.opts.NumGPU != 0 {
+				rawGPUs = s.getGpuFn(ctx, runnersSnapshot)
+			}
+			gpus := slices.Clone(rawGPUs)
+			systemInfo := s.getSystemInfoFn()
+			if *maxRunners <= 0 {
+				gpuCountForLimit := len(rawGPUs)
+				if pending.opts.NumGPU == 0 {
+					gpuCountForLimit = len(s.getGpuFn(ctx, runnersSnapshot))
+				}
+				*maxRunners = uint(defaultModelsPerGPU * max(gpuCountForLimit, 1))
+				slog.Debug("updating default concurrency", "OLLAMA_MAX_LOADED_MODELS", *maxRunners, "gpu_count", len(gpus))
+			}
+			s.updateFreeSpace(gpus)
+
+			wantSpawnReplica := false
+			evictOtherModelForReplica := false
+			if len(compatibleReplicas) > 0 {
+				maxReplicas := s.effectiveMaxReplicas(len(gpus))
+				if len(compatibleReplicas) < maxReplicas {
+					fitNow, fitAfterEvict := s.canSpawnSingleGPUReplica(pending, systemInfo, gpus, rawGPUs, occupiedGPUs)
+					if fitNow && (*maxRunners == 0 || loadedCount < int(*maxRunners)) {
+						wantSpawnReplica = true
+						pending.spawningReplica = true
+						gpus = filterUnusedGPUsForReplica(gpus, occupiedGPUs)
+					} else if (fitNow || fitAfterEvict) && s.findIdleRunnerExcludingModel(pendingKey) != nil {
+						evictOtherModelForReplica = true
+					}
+				}
+			}
+
+			if len(compatibleReplicas) > 0 && !wantSpawnReplica && !evictOtherModelForReplica {
+				if batchBest := selectBestReplica(compatibleReplicas, pending, false); batchBest != nil {
+					logutil.Trace("batching onto busy replica", "model", pendingKey, "replica", batchBest.replicaID)
+					pending.useLoadedRunner(batchBest, s.finishedReqCh)
+					return true
+				}
+				// Re-park in priority queue if capacity disappeared mid-flight
+				s.enqueueWaiter(pending)
+				return true
+			}
+
+			if evictOtherModelForReplica {
+				runnerToExpire = s.findIdleRunnerExcludingModel(pendingKey)
+			} else if *maxRunners > 0 && loadedCount >= int(*maxRunners) {
+				slog.Debug("max runners achieved, unloading one to make room", "runner_count", loadedCount)
+				runnerToExpire = s.findRunnerToUnload()
+			} else if loadedCount == 0 {
+				slog.Debug("loading first model", "model", pending.model.ModelPath)
+				if s.loadFn(pending, systemInfo, gpus, false) {
+					slog.Debug("first model load requested retry", "model", pending.model.ModelPath)
+					continue
+				}
+				return true
+			} else {
+				logutil.Trace("loading additional model/replica", "model", pending.model.ModelPath)
+				needEvict := s.loadFn(pending, systemInfo, gpus, true)
+				if !needEvict {
+					slog.Debug("new model/replica fits with existing models, loading")
+					return true
+				}
+				if pending.oomRetryAttempted {
+					if !s.evictAllAndWait(ctx, pendingKey) {
+						return false
+					}
+					continue
+				}
+				runnerToExpire = s.findRunnerToUnload()
+			}
+		}
+
+		if runnerToExpire == nil {
+			slog.Debug("runner to expire was nil, retrying")
+			continue
+		}
+		runnerToExpire.refMu.Lock()
+		slog.Debug("resetting model to expire immediately to make room", "runner", runnerToExpire, "refCount", runnerToExpire.refCount)
+		if runnerToExpire.expireTimer != nil {
+			runnerToExpire.expireTimer.Stop()
+			runnerToExpire.expireTimer = nil
+		}
+		runnerToExpire.sessionDuration = 0
+		if runnerToExpire.refCount <= 0 && runnerToExpire.inFlightPending == 0 {
+			s.expiredCh <- runnerToExpire
+		}
+		runnerToExpire.refMu.Unlock()
+		slog.Debug("waiting for pending requests to complete and unload to occur", "runner", runnerToExpire)
+		select {
+		case <-ctx.Done():
+			slog.Debug("shutting down scheduler pending loop")
+			return false
 		case <-s.unloadedCh:
-			// An unload request when there are no pending request can be ignored
-			slog.Debug("ignoring unload event with no pending requests")
+			slog.Debug("unload completed", "runner", runnerToExpire)
+			continue
 		}
 	}
 }
 
 func (s *Scheduler) processCompleted(ctx context.Context) {
+	s.completedLoopActive.Store(true)
 	// Process completed requests, expired timers, and unloading models
 	for {
 		select {
@@ -500,16 +670,23 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 			return
 		case finished := <-s.finishedReqCh:
 			finishedKey := schedulerModelKey(finished.model)
-			s.loadedMu.Lock()
-			runner := s.loaded[finishedKey]
-			s.loadedMu.Unlock()
+			runner := finished.assignedRunner
+			if runner == nil {
+				s.loadedMu.Lock()
+				if list := s.loaded[finishedKey]; len(list) > 0 {
+					runner = list[0]
+				}
+				s.loadedMu.Unlock()
+			}
 			if runner == nil {
 				slog.Error("finished request signal received after model unloaded", "modelPath", finishedKey)
 				continue
 			}
 			runner.refMu.Lock()
-			runner.refCount--
-			if runner.refCount <= 0 {
+			if runner.refCount > 0 {
+				runner.refCount--
+			}
+			if runner.refCount <= 0 && runner.inFlightPending == 0 {
 				if runner.sessionDuration <= 0 {
 					slog.Debug("runner with zero duration has gone idle, expiring to unload", "runner", runner)
 					if runner.expireTimer != nil {
@@ -538,10 +715,11 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 			}
 			slog.Debug("after processing request finished event", "runner", runner, "refCount", runner.refCount)
 			runner.refMu.Unlock()
+			s.notifySchedulerWake()
 		case runner := <-s.expiredCh:
 			slog.Debug("runner expired event received", "runner", runner)
 			runner.refMu.Lock()
-			if runner.refCount > 0 {
+			if runner.refCount > 0 || runner.inFlightPending > 0 {
 				slog.Debug("expired event with positive ref count, retrying", "runner", runner, "refCount", runner.refCount)
 				go func(runner *runnerRef) {
 					// We can't unload yet, but want to as soon as the current request completes
@@ -555,31 +733,23 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 
 			s.loadedMu.Lock()
 			slog.Debug("got lock to unload expired event", "runner", runner)
-			runnerToUnload := s.loaded[runner.modelKey]
+			runnerToUnload := s.findLoadedRunnerLocked(runner)
 			if runnerToUnload == nil {
-				// If runnerToUnload is nil, we already processed an event and
-				// unloaded it. This double unload can happen if the initial
-				// request is canceled and we're trying to load another model
-				// that requires this one to be evicted, or the settings change
-				// and require a reload
-				s.loadedMu.Unlock()
-				runner.refMu.Unlock()
-				slog.Debug("duplicate expired event, ignoring", "runner", runner)
-			} else if runner.pid != runnerToUnload.pid {
-				// If the pids do not match, we likely had multiple load
-				// failures for the same model in quick succession due to
-				// request context canceled and are draining the queue of
-				// events. Ensure the orphaned runner is properly shut down, but
-				// do not delete the mismatched loaded runner, or wait for VRAM
-				// convergence.
-				slog.Debug("orphaned runner shutting down", "orphan", runner, "loaded", runnerToUnload)
-				s.loadedMu.Unlock()
-				runner.unload()
-				runner.refMu.Unlock()
+				if runner.unloaded {
+					s.loadedMu.Unlock()
+					runner.refMu.Unlock()
+					slog.Debug("duplicate expired event, ignoring", "runner", runner)
+				} else {
+					slog.Debug("orphaned runner shutting down", "orphan", runner)
+					s.loadedMu.Unlock()
+					runner.unload()
+					runner.refMu.Unlock()
+				}
 			} else {
 				slog.Debug("starting background wait for VRAM recovery", "runner", runner)
-				runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(s.loaded))
-				for _, r := range s.loaded {
+				allRunners := s.allLoadedRunnersLocked()
+				runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(allRunners))
+				for _, r := range allRunners {
 					runnersSnapshot = append(runnersSnapshot, r)
 				}
 				s.loadedMu.Unlock()
@@ -588,9 +758,7 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				// blocking requests for other loaded models during shutdown.
 				runner.unload()
 				s.loadedMu.Lock()
-				if s.loaded[runner.modelKey] == runner {
-					delete(s.loaded, runner.modelKey)
-				}
+				s.removeLoadedRunnerLocked(runner)
 				s.loadedMu.Unlock()
 				slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
 				<-finished
@@ -598,9 +766,37 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				slog.Debug("sending an unloaded event", "runner", runner)
 				s.pruneCache()
 				s.unloadedCh <- struct{}{}
+				s.notifySchedulerWake()
 			}
 		}
 	}
+}
+
+func (pending *LlmRequest) tryUseIdleRunner(runner *runnerRef, finished chan *LlmRequest) bool {
+	runner.refMu.Lock()
+	if !runner.isIdleLocked() || runner.unloaded || runner.model.Load() == nil {
+		runner.refMu.Unlock()
+		return false
+	}
+	runner.refCount++
+	runner.recordPrefixHashesLocked(pending.prefixHashes)
+	if runner.expireTimer != nil {
+		runner.expireTimer.Stop()
+		runner.expireTimer = nil
+	}
+	if pending.sessionDuration != nil {
+		runner.sessionDuration = pending.sessionDuration.Duration
+	}
+	pending.assignedRunner = runner
+	runner.refMu.Unlock()
+
+	pending.successCh <- runner
+	go func() {
+		<-pending.ctx.Done()
+		slog.Debug("context for request finished", "runner", runner)
+		finished <- pending
+	}()
+	return true
 }
 
 // Complete the pending request and send the runner back to the requester
@@ -610,6 +806,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 	runner.refMu.Lock()
 	defer runner.refMu.Unlock()
 	runner.refCount++
+	runner.recordPrefixHashesLocked(pending.prefixHashes)
 	if runner.expireTimer != nil {
 		runner.expireTimer.Stop()
 		runner.expireTimer = nil
@@ -617,6 +814,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 	if pending.sessionDuration != nil {
 		runner.sessionDuration = pending.sessionDuration.Duration
 	}
+	pending.assignedRunner = runner
 	pending.successCh <- runner
 	go func() {
 		<-pending.ctx.Done()
@@ -800,6 +998,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
 			config.GPUOnly = gpuOnly
+			config.SplitMode = s.SplitMode()
+			config.KVVRAMBudget = s.KVVRAMBudget()
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -869,7 +1069,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		s.activeLoading = nil
 
 		s.loadedMu.Lock()
-		loadedCount := len(s.loaded)
+		loadedCount := s.totalLoadedRunnersLocked()
 		s.loadedMu.Unlock()
 		otherLoaded := loadedCount > 0
 		if !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
@@ -926,6 +1126,14 @@ iGPUScan:
 		// the model even when the manifest metadata says ggml.
 		runnerName = manifest.RunnerLlamaCPP
 	}
+	reservedVRAM := make(map[ml.DeviceID]uint64, len(gpuIDs))
+	for _, devID := range gpuIDs {
+		if actual := llama.VRAMByGPU(devID); actual > 0 {
+			reservedVRAM[devID] = actual
+		} else if vramSize > 0 && len(gpuIDs) > 0 {
+			reservedVRAM[devID] = vramSize / uint64(len(gpuIDs))
+		}
+	}
 	runner := &runnerRef{
 		modelPath:       req.model.ModelPath,
 		modelKey:        schedulerModelKey(req.model),
@@ -933,11 +1141,14 @@ iGPUScan:
 		Options:         &req.opts,
 		sessionDuration: sessionDuration,
 		gpus:            gpuIDs,
+		reservedVRAM:    reservedVRAM,
+		splitMode:       effectiveRunnerSplitMode(gpuIDs, s.SplitMode()),
 		discreteGPUs:    discreteGPUs,
 		runner:          runnerName,
 		totalSize:       totalSize,
 		vramSize:        vramSize,
 		loading:         true,
+		inFlightPending: 1,
 		pid:             llama.Pid(),
 		numCtxAuto:      req.numCtxAuto,
 		numBatchAuto:    req.numBatchAuto,
@@ -947,28 +1158,39 @@ iGPUScan:
 	}
 	runner.model.Store(req.model)
 	runner.numParallel = numParallel
+	runner.recordPrefixHashesLocked(req.prefixHashes)
 	runner.refMu.Lock() // hold lock until running or aborted
 
+	var staleRunners []*runnerRef
 	s.loadedMu.Lock()
-	oldRunner := s.loaded[runner.modelKey]
+	if !req.spawningReplica {
+		for _, existing := range s.loaded[runner.modelKey] {
+			if slices.Equal(existing.gpus, runner.gpus) {
+				staleRunners = append(staleRunners, existing)
+			}
+		}
+		for _, stale := range staleRunners {
+			s.removeLoadedRunnerLocked(stale)
+		}
+	}
+	s.activeLoading = nil
+	s.addLoadedRunnerLocked(runner)
+	slog.Info("loaded runners", "models", len(s.loaded), "replicas", s.totalLoadedRunnersLocked())
 	s.loadedMu.Unlock()
-	if oldRunner != nil {
-		// Shouldn't happen, but safeguard against leaking a runner.
-		// Never wait for refMu or Close while holding loadedMu.
-		slog.Warn("model was still loaded", "old_runner", oldRunner, "new_runner", runner)
+
+	for _, oldRunner := range staleRunners {
+		slog.Warn("model replica on same GPU was still loaded", "old_runner", oldRunner, "new_runner", runner)
 		oldRunner.refMu.Lock()
 		oldRunner.unload()
 		oldRunner.refMu.Unlock()
 	}
-	s.loadedMu.Lock()
-	s.activeLoading = nil
-	s.loaded[runner.modelKey] = runner
-	slog.Info("loaded runners", "count", len(s.loaded))
-	s.loadedMu.Unlock()
 
+	req.assignedRunner = runner
 	go func() {
 		defer runner.refMu.Unlock()
 		if err = llama.WaitUntilRunning(req.ctx); err != nil {
+			runner.inFlightPending = 0
+			runner.loading = false
 			slog.Error("error loading llama server", "error", err)
 			req.errCh <- err
 			slog.Debug("triggering expiration for failed load", "runner", runner)
@@ -979,6 +1201,7 @@ iGPUScan:
 		if runner.pid < 0 {
 			runner.pid = llama.Pid()
 		}
+		runner.inFlightPending = 0
 		runner.refCount++
 		runner.loading = false
 		go func() {
@@ -1496,7 +1719,8 @@ func modelFileSize(paths ...string) uint64 {
 
 func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
 	var total uint64
-	for _, r := range s.loaded {
+	seenKeys := make(map[string]bool, len(s.loaded))
+	for _, r := range s.allLoadedRunnersLocked() {
 		if !runnerUsesMmap(r) {
 			continue
 		}
@@ -1508,6 +1732,14 @@ func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
 			// MLX host-backed tables are sparsely accessed. Neither their
 			// mapped size nor GPU allocation estimates llama.cpp mmap pressure.
 			continue
+		}
+		// File-backed mmap pages of the same model are shared in the OS page cache across replicas.
+		key := schedulerModelKey(m)
+		if key != "" && seenKeys[key] {
+			continue
+		}
+		if key != "" {
+			seenKeys[key] = true
 		}
 		if size := modelFileSize(m.modelPaths()...); size > 0 {
 			total += size
@@ -1531,21 +1763,28 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 	}
 	predMap := map[ml.DeviceID]uint64{} // Sum up the total predicted usage per GPU for all runners
 	s.loadedMu.Lock()
-	runners := make([]*runnerRef, 0, len(s.loaded))
-	for _, r := range s.loaded {
-		runners = append(runners, r)
-	}
+	runners := s.allLoadedRunnersLocked()
 	s.loadedMu.Unlock()
 	for _, r := range runners {
-		r.refMu.Lock()
-		if r.llama != nil {
-			for _, gpu := range allGpus {
-				predMap[gpu.DeviceID] += r.llama.VRAMByGPU(gpu.DeviceID)
+		if r.refMu.TryLock() {
+			if r.llama != nil {
+				for _, gpu := range allGpus {
+					used := r.llama.VRAMByGPU(gpu.DeviceID)
+					if res := r.reservedVRAM[gpu.DeviceID]; res > used {
+						used = res
+					}
+					predMap[gpu.DeviceID] += used
+				}
+			} else {
+				slog.Warn("unexpected nil runner reference, memory prediction may be incorrect")
 			}
+			r.refMu.Unlock()
 		} else {
-			slog.Warn("unexpected nil runner reference, memory prediction may be incorrect")
+			// Runner is mid-startup holding refMu; rely on immutable reservedVRAM snapshot.
+			for _, gpu := range allGpus {
+				predMap[gpu.DeviceID] += r.reservedVRAM[gpu.DeviceID]
+			}
 		}
-		r.refMu.Unlock()
 	}
 
 	// Now that we've summed up all the GPU usage predictions across all the loaded runners, update the gpu list
@@ -1569,17 +1808,29 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 
 // TODO consolidate sched_types.go
 type runnerRef struct {
-	refMu    sync.Mutex
-	refCount uint // prevent unloading if > 0
+	refMu           sync.Mutex
+	refCount        uint // prevent unloading if > 0
+	inFlightPending uint // reserved during initial WaitUntilRunning
+	unloaded        bool
 
+	replicaID    int
 	llama        llm.LlamaServer
 	pid          int
-	loading      bool          // True only during initial load, then false forever
-	gpus         []ml.DeviceID // Recorded at time of provisioning
-	discreteGPUs bool          // True if all devices are discrete GPUs - used to skip VRAM recovery check for iGPUs
+	loading      bool                    // True only during initial load, then false forever
+	gpus         []ml.DeviceID           // Recorded at time of provisioning
+	reservedVRAM map[ml.DeviceID]uint64  // Immutable post-provision per-GPU VRAM reservation
+	discreteGPUs bool                    // True if all devices are discrete GPUs - used to skip VRAM recovery check for iGPUs
 	runner       string
 	vramSize     uint64
 	totalSize    uint64
+	splitMode    string
+
+	// Prefix locality & KV page/token accounting
+	prefixSet       map[uint64]bool
+	prefixOrder     []uint64
+	kvTotalTokens   int
+	kvUsedTokens    int
+	kvLiveTelemetry bool
 
 	sessionDuration time.Duration
 	expireTimer     *time.Timer
@@ -1600,6 +1851,10 @@ type runnerRef struct {
 
 // The refMu must already be held when calling unload
 func (runner *runnerRef) unload() {
+	if runner.unloaded {
+		return
+	}
+	runner.unloaded = true
 	if runner.expireTimer != nil {
 		runner.expireTimer.Stop()
 		runner.expireTimer = nil
@@ -1839,12 +2094,12 @@ func (a ByDurationAndName) Less(i, j int) bool {
 // can exit the scheduling loop. Used by the OOM retry path in processPending.
 func (s *Scheduler) evictAllAndWait(ctx context.Context, keepKey string) bool {
 	s.loadedMu.Lock()
-	runnersToExpire := make([]*runnerRef, 0, len(s.loaded))
-	for key, r := range s.loaded {
+	var runnersToExpire []*runnerRef
+	for key, list := range s.loaded {
 		if key == keepKey {
 			continue
 		}
-		runnersToExpire = append(runnersToExpire, r)
+		runnersToExpire = append(runnersToExpire, list...)
 	}
 	s.loadedMu.Unlock()
 
@@ -1860,7 +2115,7 @@ func (s *Scheduler) evictAllAndWait(ctx context.Context, keepKey string) bool {
 			runner.expireTimer = nil
 		}
 		runner.sessionDuration = 0
-		if runner.refCount <= 0 {
+		if runner.refCount <= 0 && runner.inFlightPending == 0 {
 			s.expiredCh <- runner
 		}
 		runner.refMu.Unlock()
@@ -1885,10 +2140,7 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 	}
 
 	s.loadedMu.Lock()
-	runners := make([]*runnerRef, 0, len(s.loaded))
-	for _, runner := range s.loaded {
-		runners = append(runners, runner)
-	}
+	runners := s.allLoadedRunnersLocked()
 	s.loadedMu.Unlock()
 
 	if len(runners) == 0 {
@@ -1903,20 +2155,42 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 			runner.expireTimer = nil
 		}
 		runner.sessionDuration = 0
-		if runner.refCount <= 0 {
+		if runner.refCount <= 0 && runner.inFlightPending == 0 {
 			s.expiredCh <- runner
 		}
 		runner.refMu.Unlock()
 	}
 }
 
+func (s *Scheduler) findIdleRunnerExcludingModel(excludeKey string) *runnerRef {
+	s.loadedMu.Lock()
+	var runnerList []*runnerRef
+	for key, list := range s.loaded {
+		if key == excludeKey {
+			continue
+		}
+		runnerList = append(runnerList, list...)
+	}
+	s.loadedMu.Unlock()
+	if len(runnerList) == 0 {
+		return nil
+	}
+	sort.Sort(ByDurationAndName(runnerList))
+	for _, runner := range runnerList {
+		runner.refMu.Lock()
+		idle := runner.isIdleLocked()
+		runner.refMu.Unlock()
+		if idle {
+			return runner
+		}
+	}
+	return nil
+}
+
 // findRunnerToUnload finds a runner to unload to make room for a new model
 func (s *Scheduler) findRunnerToUnload() *runnerRef {
 	s.loadedMu.Lock()
-	runnerList := make([]*runnerRef, 0, len(s.loaded))
-	for _, r := range s.loaded {
-		runnerList = append(runnerList, r)
-	}
+	runnerList := s.allLoadedRunnersLocked()
 	s.loadedMu.Unlock()
 	if len(runnerList) == 0 {
 		slog.Debug("no loaded runner to unload")
@@ -1930,9 +2204,9 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 	// First try to find a runner that's already idle
 	for _, runner := range runnerList {
 		runner.refMu.Lock()
-		rc := runner.refCount
+		idle := runner.isIdleLocked()
 		runner.refMu.Unlock()
-		if rc == 0 {
+		if idle {
 			slog.Debug("found an idle runner to unload", "runner", runner)
 			return runner
 		}
@@ -1944,15 +2218,16 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 
 func (s *Scheduler) unloadAllRunners() {
 	s.loadedMu.Lock()
-	runners := make([]llm.LlamaServer, 0, len(s.loaded)+1)
+	all := s.allLoadedRunnersLocked()
+	runners := make([]llm.LlamaServer, 0, len(all)+1)
 	if s.activeLoading != nil {
 		slog.Debug("shutting down currently loading runner")
 		runners = append(runners, s.activeLoading)
 		s.activeLoading = nil
 	}
-	for model, runner := range s.loaded {
+	for _, runner := range all {
 		if runner.llama != nil {
-			slog.Debug("shutting down runner", "model", model)
+			slog.Debug("shutting down runner", "model", runner.modelKey)
 			runners = append(runners, runner.llama)
 		}
 	}
@@ -1970,10 +2245,10 @@ func (s *Scheduler) expireRunner(model *Model) {
 	var runners []*runnerRef
 
 	s.loadedMu.Lock()
-	if runner, ok := s.loaded[modelKey]; ok {
-		runners = append(runners, runner)
+	if list, ok := s.loaded[modelKey]; ok {
+		runners = append(runners, list...)
 	} else if model != nil && model.Name != "" {
-		for _, runner := range s.loaded {
+		for _, runner := range s.allLoadedRunnersLocked() {
 			if m := runner.model.Load(); m != nil && m.Name == model.Name {
 				runners = append(runners, runner)
 			}
@@ -1989,7 +2264,7 @@ func (s *Scheduler) expireRunner(model *Model) {
 			runner.expireTimer = nil
 		}
 		runner.sessionDuration = 0
-		if runner.refCount <= 0 {
+		if runner.refCount <= 0 && runner.inFlightPending == 0 {
 			s.expiredCh <- runner
 		}
 		runner.refMu.Unlock()
@@ -2005,16 +2280,20 @@ type loadedModel struct {
 	sizeVRAM      int64
 	contextLength int
 	expiresAt     time.Time
+	replicaID     int
+	gpus          []string
+	inFlight      int
+	kvTotalTokens int
+	kvUsedTokens  int
+	kvFreeTokens  int
+	splitMode     string
 }
 
 // loadedModels returns a snapshot of the currently loaded models for status
 // reporting without exposing the scheduler's internal runner bookkeeping.
 func (s *Scheduler) loadedModels() []loadedModel {
 	s.loadedMu.Lock()
-	runners := make([]*runnerRef, 0, len(s.loaded))
-	for _, r := range s.loaded {
-		runners = append(runners, r)
-	}
+	runners := s.allLoadedRunnersLocked()
 	s.loadedMu.Unlock()
 
 	// refMu must not be acquired while holding loadedMu: the expiration path
@@ -2028,12 +2307,32 @@ func (s *Scheduler) loadedModels() []loadedModel {
 			r.refMu.Unlock()
 			continue
 		}
+		gpus := make([]string, 0, len(r.gpus))
+		for _, g := range r.gpus {
+			if g.Library != "" && g.ID != "" {
+				gpus = append(gpus, g.Library+":"+g.ID)
+			} else if g.ID != "" {
+				gpus = append(gpus, g.ID)
+			} else if g.Library != "" {
+				gpus = append(gpus, g.Library)
+			}
+		}
+		kvTotal := r.totalKVTokensLocked()
+		kvFree := r.freeKVTokensLocked()
+		kvUsed := max(kvTotal-kvFree, 0)
 		lm := loadedModel{
-			model:     m,
-			runner:    r.runner,
-			size:      int64(r.totalSize),
-			sizeVRAM:  int64(r.vramSize),
-			expiresAt: r.expiresAt,
+			model:         m,
+			runner:        r.runner,
+			size:          int64(r.totalSize),
+			sizeVRAM:      int64(r.vramSize),
+			expiresAt:     r.expiresAt,
+			replicaID:     r.replicaID,
+			gpus:          gpus,
+			inFlight:      int(r.activeLoadLocked()),
+			kvTotalTokens: kvTotal,
+			kvUsedTokens:  kvUsed,
+			kvFreeTokens:  kvFree,
+			splitMode:     r.splitMode,
 		}
 		if r.llama != nil {
 			lm.contextLength = r.llama.ContextLength()

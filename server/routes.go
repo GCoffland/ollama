@@ -2467,6 +2467,8 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 
 	// Inference
 	r.GET("/api/ps", s.PsHandler)
+	r.GET("/api/admin/config", s.GetAdminConfigHandler)
+	r.POST("/api/admin/config", s.UpdateAdminConfigHandler)
 	r.POST("/api/generate", s.withInferenceRequestLogging("/api/generate", s.GenerateHandler)...)
 	r.POST("/api/chat", s.withInferenceRequestLogging("/api/chat", s.ChatHandler)...)
 	r.POST("/api/embed", s.EmbedHandler)
@@ -2572,6 +2574,8 @@ func Serve(ln net.Listener) error {
 	schedCtx, schedDone := context.WithCancel(ctx)
 	sched := InitScheduler(schedCtx)
 	s.sched = sched
+	s.ReloadRuntimeConfig()
+	registerReloadSignal(ctx, s.ReloadRuntimeConfig)
 	s.modelCaches.Start(ctx)
 
 	slog.Info(fmt.Sprintf("Listening on %s (version %s)", ln.Addr(), version.Version))
@@ -2893,6 +2897,11 @@ func (s *Server) PsHandler(c *gin.Context) {
 			contextLength = 0
 		}
 
+		var kvUtil float64
+		if v.kvTotalTokens > 0 {
+			kvUtil = float64(v.kvUsedTokens) / float64(v.kvTotalTokens)
+		}
+
 		mr := api.ProcessModelResponse{
 			Model:         displayName,
 			Name:          displayName,
@@ -2903,17 +2912,68 @@ func (s *Server) PsHandler(c *gin.Context) {
 			ExpiresAt:     v.expiresAt,
 			ContextLength: contextLength,
 			Runner:        runner,
+			ReplicaID:     v.replicaID,
+			GPUs:          v.gpus,
+			InFlight:      v.inFlight,
+			KVTotalTokens: v.kvTotalTokens,
+			KVUsedTokens:  v.kvUsedTokens,
+			KVFreeTokens:  v.kvFreeTokens,
+			KVUtilization: kvUtil,
+			SplitMode:     v.splitMode,
 		}
 
 		models = append(models, mr)
 	}
 
 	slices.SortStableFunc(models, func(i, j api.ProcessModelResponse) int {
-		// longest duration remaining listed first
-		return cmp.Compare(j.ExpiresAt.Unix(), i.ExpiresAt.Unix())
+		// longest duration remaining listed first, then replica ID ascending
+		if c := cmp.Compare(j.ExpiresAt.Unix(), i.ExpiresAt.Unix()); c != 0 {
+			return c
+		}
+		return cmp.Compare(i.ReplicaID, j.ReplicaID)
 	})
 
 	c.JSON(http.StatusOK, api.ProcessResponse{Models: models})
+}
+
+func (s *Server) ReloadRuntimeConfig() {
+	if s.sched != nil {
+		s.sched.ReloadFromServerConfig()
+	}
+}
+
+func (s *Server) GetAdminConfigHandler(c *gin.Context) {
+	if !isLoopbackRemoteAddr(c.Request.RemoteAddr) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin config endpoint is restricted to localhost"})
+		return
+	}
+	if s.sched == nil {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "scheduler not initialized"})
+		return
+	}
+	c.JSON(http.StatusOK, s.sched.CurrentAdminConfig())
+}
+
+func (s *Server) UpdateAdminConfigHandler(c *gin.Context) {
+	if !isLoopbackRemoteAddr(c.Request.RemoteAddr) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin config endpoint is restricted to localhost"})
+		return
+	}
+	if s.sched == nil {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "scheduler not initialized"})
+		return
+	}
+	var req RuntimeAdminConfig
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	updated, err := s.sched.ApplyAdminConfig(req)
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, updated)
 }
 
 func toolCallId() string {
@@ -3299,7 +3359,22 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 	}
 
-	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, req.Options, req.KeepAlive, req.Shift)
+	var chatPrefixBuilder strings.Builder
+	for _, msg := range req.Messages {
+		chatPrefixBuilder.WriteString(msg.Role)
+		chatPrefixBuilder.WriteByte(':')
+		chatPrefixBuilder.WriteString(msg.Content)
+		chatPrefixBuilder.WriteByte('\n')
+		if chatPrefixBuilder.Len() >= prefixHashChunkBytes*maxPrefixChunks {
+			break
+		}
+	}
+	chatSchedCtx := WithRequestSchedulingMeta(
+		c.Request.Context(),
+		ParseRequestPriority(c.GetHeader("X-Ollama-Priority")),
+		chatPrefixBuilder.String(),
+	)
+	r, m, opts, err := s.scheduleRunnerForModel(chatSchedCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q does not support chat", req.Model)})
 		return

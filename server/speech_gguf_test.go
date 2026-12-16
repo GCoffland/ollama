@@ -50,7 +50,7 @@ func TestSpeechHandlerPassesSpeechPrompter(t *testing.T) {
 				finishedReqCh:   make(chan *LlmRequest, 1),
 				expiredCh:       make(chan *runnerRef, 1),
 				unloadedCh:      make(chan any, 1),
-				loaded:          make(map[string]*runnerRef),
+				loaded:          make(map[string][]*runnerRef),
 				newServerFn:     newMockServer(&runner.mockRunner),
 				getGpuFn:        getGpuFn,
 				getSystemInfoFn: getSystemInfoFn,
