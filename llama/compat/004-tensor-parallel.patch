@@ -1,0 +1,582 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 03d1c26e0..228698fa4 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -190,7 +190,11 @@ static bool ggml_cuda_fusion_disabled() {
+ }
+ 
+ static bool ggml_cuda_p2p_enabled() {
+-    static const bool enabled = ggml_cuda_env_set("GGML_CUDA_P2P");
++#if defined(GGML_CUDA_NO_PEER_COPY)
++    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_P2P", 0) != 0;
++#else
++    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_P2P", 1) != 0;
++#endif
+     return enabled;
+ }
+ 
+@@ -517,10 +521,15 @@ static ggml_cuda_device_info ggml_cuda_init() {
+                 if (id == id_other) {
+                     continue;
+                 }
+-                int can_access_peer;
++                int can_access_peer = 0;
+                 CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id, id_other));
+                 if (can_access_peer) {
+-                    CUDA_CHECK(cudaDeviceEnablePeerAccess(id_other, 0));
++                    cudaError_t peer_err = cudaDeviceEnablePeerAccess(id_other, 0);
++                    if (peer_err == cudaErrorPeerAccessAlreadyEnabled) {
++                        (void) cudaGetLastError();
++                    } else {
++                        CUDA_CHECK(peer_err);
++                    }
+                 }
+             }
+         }
+@@ -1409,19 +1418,249 @@ struct ggml_backend_cuda_comm_context {
+     std::vector<ncclComm_t>     comms;
+ #endif // GGML_USE_NCCL
+ 
++    // Direct GPU-to-GPU P2P AllReduce state (2..GGML_CUDA_MAX_DEVICES ranks, zero Host-RAM bounce)
++    bool                        p2p_initialized = false;
++    bool                        p2p_has_prev    = false;
++    void *                      p2p_buf[GGML_CUDA_MAX_DEVICES]       = {};
++    size_t                      p2p_buf_bytes[GGML_CUDA_MAX_DEVICES] = {};
++    cudaEvent_t                 p2p_ready[GGML_CUDA_MAX_DEVICES]     = {};
++    cudaEvent_t                 p2p_done[GGML_CUDA_MAX_DEVICES]      = {};
++
+     ~ggml_backend_cuda_comm_context() {
+ #ifdef GGML_USE_NCCL
+         for (ncclComm_t comm : comms) {
+             NCCL_CHECK(ncclCommDestroy(comm));
+         }
+ #endif // GGML_USE_NCCL
++        if (p2p_initialized) {
++            for (size_t i = 0; i < dev_ids.size() && i < GGML_CUDA_MAX_DEVICES; ++i) {
++                ggml_cuda_set_device(dev_ids[i]);
++                if (p2p_ready[i] != nullptr) {
++                    (void) cudaEventDestroy(p2p_ready[i]);
++                }
++                if (p2p_done[i] != nullptr) {
++                    (void) cudaEventDestroy(p2p_done[i]);
++                }
++                if (p2p_buf[i] != nullptr) {
++                    (void) cudaFree(p2p_buf[i]);
++                }
++            }
++        }
+         ggml_cuda_ar_pipeline_free(ar_pipeline);
+     }
+ };
+ 
++template <typename T>
++struct ggml_cuda_p2p_ptrs {
++    const T * ptr[GGML_CUDA_MAX_DEVICES];
++};
++
++template <typename T>
++static __global__ void ggml_cuda_p2p_sum_kernel(
++        T * __restrict__ dst,
++        ggml_cuda_p2p_ptrs<T> srcs,
++        int n_ranks,
++        int64_t ne) {
++    const int64_t idx    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
++
++    for (int64_t i = idx; i < ne; i += stride) {
++        float acc = 0.0f;
++        // Fixed canonical rank order [0 .. n_ranks-1] guarantees bit-exact IEEE-754 sums across all ranks.
++        for (int r = 0; r < n_ranks; ++r) {
++            acc += ggml_cuda_cast<float>(srcs.ptr[r][i]);
++        }
++        dst[i] = ggml_cuda_cast<T>(acc);
++    }
++}
++
++static __global__ void ggml_cuda_p2p_sum_f32x4_kernel(
++        float4 * __restrict__ dst,
++        ggml_cuda_p2p_ptrs<float4> srcs,
++        int n_ranks,
++        int64_t ne4) {
++    const int64_t idx    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
++
++    for (int64_t i = idx; i < ne4; i += stride) {
++        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        for (int r = 0; r < n_ranks; ++r) {
++            const float4 v = srcs.ptr[r][i];
++            acc.x += v.x;
++            acc.y += v.y;
++            acc.z += v.z;
++            acc.w += v.w;
++        }
++        dst[i] = acc;
++    }
++}
++
++static bool ggml_backend_cuda_comm_allreduce_p2p(
++        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
++    if (!comm_ctx->p2p_initialized) {
++        return false;
++    }
++
++    const size_t n_backends = comm_ctx->backends.size();
++    if (n_backends < 2 || n_backends > GGML_CUDA_MAX_DEVICES || tensors[0] == nullptr) {
++        return false;
++    }
++
++    const int64_t   ne     = ggml_nelements(tensors[0]);
++    const ggml_type type   = tensors[0]->type;
++    const size_t    nbytes = ggml_nbytes(tensors[0]);
++
++    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
++        return false;
++    }
++    if (ne == 0) {
++        return true;
++    }
++
++    for (size_t i = 0; i < n_backends; ++i) {
++        if (tensors[i] == nullptr ||
++            ggml_nelements(tensors[i]) != ne ||
++            tensors[i]->type != type ||
++            !ggml_is_contiguously_allocated(tensors[i])) {
++            return false;
++        }
++    }
++
++    // Grow per-device local HBM staging buffers if needed (synchronizing streams first if resizing).
++    bool need_grow = false;
++    for (size_t i = 0; i < n_backends; ++i) {
++        if (comm_ctx->p2p_buf_bytes[i] < nbytes) {
++            need_grow = true;
++            break;
++        }
++    }
++    if (need_grow) {
++        const size_t alloc_bytes = std::max<size_t>(nbytes, 4ULL * 1024ULL * 1024ULL);
++        for (size_t i = 0; i < n_backends; ++i) {
++            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[i]->context);
++            ggml_cuda_set_device(cuda_ctx->device);
++            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++        }
++        for (size_t i = 0; i < n_backends; ++i) {
++            if (comm_ctx->p2p_buf_bytes[i] >= alloc_bytes) {
++                continue;
++            }
++            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[i]->context);
++            ggml_cuda_set_device(cuda_ctx->device);
++            if (comm_ctx->p2p_buf[i] != nullptr) {
++                CUDA_CHECK(cudaFree(comm_ctx->p2p_buf[i]));
++                comm_ctx->p2p_buf[i] = nullptr;
++                comm_ctx->p2p_buf_bytes[i] = 0;
++            }
++            if (ggml_cuda_device_malloc(&comm_ctx->p2p_buf[i], alloc_bytes, cuda_ctx->device) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return false;
++            }
++            comm_ctx->p2p_buf_bytes[i] = alloc_bytes;
++        }
++        comm_ctx->p2p_has_prev = false;
++    }
++
++    // Stage 1: Each GPU copies its input contribution into its own local HBM staging buffer
++    // (pure local HBM->HBM copy, zero PCIe/host traffic) and records p2p_ready[i].
++    for (size_t i = 0; i < n_backends; ++i) {
++        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[i]->context);
++        ggml_cuda_set_device(cuda_ctx->device);
++        cudaStream_t stream = cuda_ctx->stream();
++
++        if (comm_ctx->p2p_has_prev) {
++            for (size_t j = 0; j < n_backends; ++j) {
++                CUDA_CHECK(cudaStreamWaitEvent(stream, comm_ctx->p2p_done[j], 0));
++            }
++        }
++
++        if (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) {
++            CUDA_CHECK(cudaMemcpyAsync(comm_ctx->p2p_buf[i], tensors[i]->data, nbytes, cudaMemcpyDeviceToDevice, stream));
++        } else {
++            CUDA_CHECK(cudaMemsetAsync(comm_ctx->p2p_buf[i], 0, nbytes, stream));
++        }
++        CUDA_CHECK(cudaEventRecord(comm_ctx->p2p_ready[i], stream));
++    }
++
++    // Stage 2: Each GPU waits for all peers' p2p_ready[j] events and gathers + sums directly
++    // across GPU P2P BAR / xGMI / NVLink (or same-GPU HBM for virtual ranks) into tensors[i]->data.
++    constexpr int block_size = 256;
++    bool aligned_f32x4 = (type == GGML_TYPE_F32) && ((ne % 4) == 0);
++    if (aligned_f32x4) {
++        for (size_t i = 0; i < n_backends; ++i) {
++            if ((((uintptr_t) tensors[i]->data) & 0xF) != 0 || (((uintptr_t) comm_ctx->p2p_buf[i]) & 0xF) != 0) {
++                aligned_f32x4 = false;
++                break;
++            }
++        }
++    }
++
++    for (size_t i = 0; i < n_backends; ++i) {
++        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[i]->context);
++        ggml_cuda_set_device(cuda_ctx->device);
++        cudaStream_t stream = cuda_ctx->stream();
++
++        for (size_t j = 0; j < n_backends; ++j) {
++            if (j != i) {
++                CUDA_CHECK(cudaStreamWaitEvent(stream, comm_ctx->p2p_ready[j], 0));
++            }
++        }
++
++        if (aligned_f32x4) {
++            const int64_t ne4 = ne / 4;
++            const int n_blocks = (int) std::min<int64_t>((ne4 + block_size - 1) / block_size, 1024);
++            ggml_cuda_p2p_ptrs<float4> ptrs = {};
++            for (size_t r = 0; r < n_backends; ++r) {
++                ptrs.ptr[r] = reinterpret_cast<const float4 *>(comm_ctx->p2p_buf[r]);
++            }
++            ggml_cuda_p2p_sum_f32x4_kernel<<<n_blocks, block_size, 0, stream>>>(
++                reinterpret_cast<float4 *>(tensors[i]->data), ptrs, (int) n_backends, ne4);
++        } else {
++            const int n_blocks = (int) std::min<int64_t>((ne + block_size - 1) / block_size, 1024);
++            switch (type) {
++                case GGML_TYPE_F32: {
++                    ggml_cuda_p2p_ptrs<float> ptrs = {};
++                    for (size_t r = 0; r < n_backends; ++r) {
++                        ptrs.ptr[r] = reinterpret_cast<const float *>(comm_ctx->p2p_buf[r]);
++                    }
++                    ggml_cuda_p2p_sum_kernel<float><<<n_blocks, block_size, 0, stream>>>(
++                        reinterpret_cast<float *>(tensors[i]->data), ptrs, (int) n_backends, ne);
++                    break;
++                }
++                case GGML_TYPE_F16: {
++                    ggml_cuda_p2p_ptrs<half> ptrs = {};
++                    for (size_t r = 0; r < n_backends; ++r) {
++                        ptrs.ptr[r] = reinterpret_cast<const half *>(comm_ctx->p2p_buf[r]);
++                    }
++                    ggml_cuda_p2p_sum_kernel<half><<<n_blocks, block_size, 0, stream>>>(
++                        reinterpret_cast<half *>(tensors[i]->data), ptrs, (int) n_backends, ne);
++                    break;
++                }
++                case GGML_TYPE_BF16: {
++                    ggml_cuda_p2p_ptrs<nv_bfloat16> ptrs = {};
++                    for (size_t r = 0; r < n_backends; ++r) {
++                        ptrs.ptr[r] = reinterpret_cast<const nv_bfloat16 *>(comm_ctx->p2p_buf[r]);
++                    }
++                    ggml_cuda_p2p_sum_kernel<nv_bfloat16><<<n_blocks, block_size, 0, stream>>>(
++                        reinterpret_cast<nv_bfloat16 *>(tensors[i]->data), ptrs, (int) n_backends, ne);
++                    break;
++                }
++                default:
++                    return false;
++            }
++        }
++        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(cudaEventRecord(comm_ctx->p2p_done[i], stream));
++    }
++
++    comm_ctx->p2p_has_prev = true;
++    return true;
++}
++
+ #ifdef GGML_USE_NCCL
+-// AllReduce via NCCL. Reduces as FP32 for small tensors and BF16 for large
+-// tensors (bandwidth-bound), then converts back to FP32.
++// AllReduce via NCCL/RCCL. Supports F32, F16, and BF16 tensors directly.
++// On CDNA1 (gfx908) or when GGML_CUDA_ALLREDUCE_FP32=1, reduces F32 tensors directly in ncclFloat
++// to avoid software BF16 conversion overhead and mantissa truncation.
+ static bool ggml_backend_cuda_comm_allreduce_nccl(
+         ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+     const int64_t ne = ggml_nelements(tensors[0]);
+@@ -1431,18 +1670,48 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
+         return true;
+     }
+ 
++    const ggml_type type = tensors[0]->type;
++    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
++        return false;
++    }
++
+     const size_t n_backends = comm_ctx->backends.size();
+     const size_t n_ranks    = comm_ctx->n_ranks();
+ 
++    bool any_cdna1 = false;
+     for (size_t i = 0; i < n_backends; ++i) {
+         GGML_ASSERT(tensors[i] != nullptr);
+         GGML_ASSERT(ggml_nelements(tensors[i]) == ne);
++        GGML_ASSERT(tensors[i]->type == type);
+         GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
++        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
++        if (GGML_CUDA_CC_IS_CDNA1(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++            any_cdna1 = true;
++        }
++    }
++
++    if (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) {
++        const ncclDataType_t nccl_dtype = (type == GGML_TYPE_F16) ? ncclHalf : ncclBfloat16;
++        for (size_t i = 0; i < n_backends; ++i) {
++            if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++                ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
++                ggml_cuda_set_device(cuda_ctx->device);
++                CUDA_CHECK(cudaMemsetAsync(tensors[i]->data, 0, ggml_nbytes(tensors[i]), cuda_ctx->stream()));
++            }
++        }
++        NCCL_CHECK(ncclGroupStart());
++        for (size_t i = 0; i < n_backends; ++i) {
++            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
++            NCCL_CHECK(ncclAllReduce(tensors[i]->data, tensors[i]->data, ne, nccl_dtype, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
++        }
++        NCCL_CHECK(ncclGroupEnd());
++        return true;
+     }
+ 
+-    // For small tensors, simply reduce them as FP32.
+-    // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
+-    if ((n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
++    static const bool force_fp32 = ggml_cuda_env_flag("GGML_CUDA_ALLREDUCE_FP32");
++
++    // For small/medium tensors, or on CDNA1 (gfx908) / GGML_CUDA_ALLREDUCE_FP32=1, reduce directly as FP32.
++    if (force_fp32 || any_cdna1 || (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
+         for (size_t i = 0; i < n_backends; ++i) {
+             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                 ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+@@ -1559,6 +1828,11 @@ static bool ggml_backend_cuda_comm_try_allreduce_nccl(
+ }
+ #endif // GGML_USE_NCCL
+ 
++static bool ggml_backend_cuda_comm_try_allreduce_p2p(
++        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
++    return ggml_backend_cuda_comm_allreduce_p2p(comm_ctx, tensors);
++}
++
+ static bool ggml_backend_cuda_comm_try_allreduce_internal(
+         ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+     return ggml_backend_cuda_comm_allreduce_internal(comm_ctx, tensors);
+@@ -1577,35 +1851,96 @@ static void ggml_backend_cuda_comm_free(void * comm_ctx_v) {
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// Init -- chained nccl -> internal -> none.  Each step tries to bring up its
+-// resource; on failure it warns and recurses into the next step.
++// Init -- chained nccl -> p2p -> internal -> none.  Each step tries to bring
++// up its resource; on failure it warns and recurses into the next step.
+ // ---------------------------------------------------------------------------
+ static void ggml_backend_cuda_comm_init_none(ggml_backend_cuda_comm_context * ret) {
+     ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_butterfly;
+ }
+ 
+ static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context * ret) {
+-    ret->ar_pipeline = ggml_cuda_ar_pipeline_init(ret->dev_ids.data(), ret->dev_ids.size());
+-    if (ret->ar_pipeline) {
+-        ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_internal;
+-        return;
++    if (ret->dev_ids.size() == 2) {
++        ret->ar_pipeline = ggml_cuda_ar_pipeline_init(ret->dev_ids.data(), ret->dev_ids.size());
++        if (ret->ar_pipeline) {
++            ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_internal;
++            return;
++        }
++        (void) cudaGetLastError();
+     }
+ 
+-    // Clear sticky CUDA error from the failed init.
+-    (void) cudaGetLastError();
+-    GGML_LOG_WARN("internal AllReduce init failed (n_devices != 2?); "
+-                  "falling back to meta-backend butterfly\n");
++    GGML_LOG_WARN("internal AllReduce unavailable (n_devices=%zu); "
++                  "falling back to meta-backend P2P butterfly\n", ret->dev_ids.size());
+     ggml_backend_cuda_comm_init_none(ret);
+ }
+ 
++static void ggml_backend_cuda_comm_init_p2p(ggml_backend_cuda_comm_context * ret) {
++#if !defined(GGML_CUDA_NO_PEER_COPY)
++    const size_t n = ret->dev_ids.size();
++    if (n >= 2 && n <= GGML_CUDA_MAX_DEVICES) {
++        bool all_peers_accessible = true;
++        for (size_t i = 0; i < n && all_peers_accessible; ++i) {
++            const int phys_i = ggml_cuda_get_physical_device(ret->dev_ids[i]);
++            for (size_t j = 0; j < n; ++j) {
++                const int phys_j = ggml_cuda_get_physical_device(ret->dev_ids[j]);
++                if (phys_i == phys_j) {
++                    continue;
++                }
++                if (!ggml_cuda_p2p_enabled()) {
++                    all_peers_accessible = false;
++                    break;
++                }
++                int can_access = 0;
++                if (cudaDeviceCanAccessPeer(&can_access, phys_i, phys_j) != cudaSuccess || !can_access) {
++                    (void) cudaGetLastError();
++                    all_peers_accessible = false;
++                    break;
++                }
++            }
++        }
++
++        if (all_peers_accessible) {
++            bool events_ok = true;
++            for (size_t i = 0; i < n; ++i) {
++                ggml_cuda_set_device(ret->dev_ids[i]);
++                if (cudaEventCreateWithFlags(&ret->p2p_ready[i], cudaEventDisableTiming) != cudaSuccess ||
++                    cudaEventCreateWithFlags(&ret->p2p_done[i],  cudaEventDisableTiming) != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    events_ok = false;
++                    break;
++                }
++            }
++            if (events_ok) {
++                ret->p2p_initialized = true;
++                ret->try_allreduce   = ggml_backend_cuda_comm_try_allreduce_p2p;
++                GGML_LOG_INFO("%s: initialized direct GPU-to-GPU P2P AllReduce across %zu ranks (zero Host-RAM bounce)\n",
++                              __func__, n);
++                return;
++            }
++            for (size_t i = 0; i < n; ++i) {
++                ggml_cuda_set_device(ret->dev_ids[i]);
++                if (ret->p2p_ready[i] != nullptr) {
++                    (void) cudaEventDestroy(ret->p2p_ready[i]);
++                    ret->p2p_ready[i] = nullptr;
++                }
++                if (ret->p2p_done[i] != nullptr) {
++                    (void) cudaEventDestroy(ret->p2p_done[i]);
++                    ret->p2p_done[i] = nullptr;
++                }
++            }
++        }
++    }
++#endif // !defined(GGML_CUDA_NO_PEER_COPY)
++
++    ggml_backend_cuda_comm_init_internal(ret);
++}
++
+ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * ret) {
+ #ifdef GGML_USE_NCCL
+     // Disabling NCCL path when CUDA virtual devices are in use since NCCL requires one distinct physical GPU per rank.
+     const ggml_cuda_device_info & info = ggml_cuda_info();
+     if (info.device_count > info.physical_device_count) {
+-        GGML_LOG_WARN("NCCL disabled: virtual devices in use; "
+-                      "falling back to internal AllReduce\n");
+-        ggml_backend_cuda_comm_init_internal(ret);
++        GGML_LOG_INFO("NCCL/RCCL skipped for virtual multi-GPU ranks; using direct GPU-to-GPU P2P AllReduce\n");
++        ggml_backend_cuda_comm_init_p2p(ret);
+         return;
+     }
+ 
+@@ -1614,23 +1949,24 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
+     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
+     if (rc == ncclSuccess) {
+         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
++        GGML_LOG_INFO("%s: initialized native NCCL/RCCL AllReduce communicator across %zu GPUs\n", __func__, n);
+         return;
+     }
+ 
+     ret->comms.clear();
+-    GGML_LOG_WARN("NCCL init failed (%s); falling back to internal AllReduce\n",
++    GGML_LOG_WARN("NCCL/RCCL init failed (%s); falling back to direct GPU-to-GPU P2P AllReduce\n",
+                   ncclGetErrorString(rc));
+ #else // GGML_USE_NCCL
+ #ifndef GGML_USE_HIP
+-    GGML_LOG_WARN("NCCL not compiled in; falling back to internal AllReduce.  "
++    GGML_LOG_WARN("NCCL not compiled in; falling back to direct P2P / internal AllReduce.  "
+                   "Recompile with -DGGML_CUDA_NCCL=ON for best multi-GPU performance.\n");
+ #endif // !GGML_USE_HIP
+ #endif // GGML_USE_NCCL
+ 
+-    ggml_backend_cuda_comm_init_internal(ret);
++    ggml_backend_cuda_comm_init_p2p(ret);
+ }
+ 
+-// Top-level init.  Picks one of the three init paths based on
++// Top-level init.  Picks one of the four init paths based on
+ // GGML_CUDA_ALLREDUCE (or the platform default) and lets the chain handle
+ // any fallback.  Unrecognised env values warn and fall through to the
+ // platform default.
+@@ -1650,23 +1986,25 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
+ 
+     const char * env = getenv("GGML_CUDA_ALLREDUCE");
+     if (!env) {
+-        // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
++        // Platform default: Linux uses NCCL/RCCL -> direct P2P -> internal -> butterfly
+ #if defined(__linux__)
+         ggml_backend_cuda_comm_init_nccl(ret);
+ #else
+-        ggml_backend_cuda_comm_init_internal(ret);
++        ggml_backend_cuda_comm_init_p2p(ret);
+ #endif // defined(__linux__)
+     } else {
+         std::string env_str(env);
+-        if (env_str == "nccl") {
++        if (env_str == "nccl" || env_str == "rccl") {
+             ggml_backend_cuda_comm_init_nccl(ret);
++        } else if (env_str == "p2p") {
++            ggml_backend_cuda_comm_init_p2p(ret);
+         } else if (env_str == "internal") {
+             ggml_backend_cuda_comm_init_internal(ret);
+         } else if (env_str == "none") {
+             ggml_backend_cuda_comm_init_none(ret);
+         } else {
+             GGML_LOG_WARN("unknown GGML_CUDA_ALLREDUCE value: %s\n", env);
+-            ggml_backend_cuda_comm_init_none(ret);
++            ggml_backend_cuda_comm_init_nccl(ret);
+         }
+     }
+ 
+diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
+index cdb000f11..09954cce7 100644
+--- a/ggml/src/ggml-hip/CMakeLists.txt
++++ b/ggml/src/ggml-hip/CMakeLists.txt
+@@ -48,7 +48,10 @@ find_package(hipblas REQUIRED)
+ find_package(rocblas REQUIRED)
+ 
+ if (GGML_HIP_RCCL)
+-    find_package(rccl REQUIRED)
++    find_package(rccl QUIET)
++    if (NOT rccl_FOUND)
++        message(STATUS "Warning: RCCL not found, falling back to direct P2P / internal AllReduce for ROCm Tensor Parallelism")
++    endif()
+ endif()
+ 
+ if (${hip_VERSION} VERSION_LESS 6.2)
+@@ -105,7 +108,7 @@ if (NOT GGML_HIP_MMQ_MFMA)
+     add_compile_definitions(GGML_HIP_NO_MMQ_MFMA)
+ endif()
+ 
+-if (GGML_HIP_RCCL)
++if (GGML_HIP_RCCL AND rccl_FOUND)
+     add_compile_definitions(GGML_USE_NCCL) # RCCL has the same interface as NCCL.
+ endif()
+ 
+@@ -133,7 +136,7 @@ if (GGML_STATIC)
+     message(FATAL_ERROR "Static linking not supported for HIP/ROCm")
+ endif()
+ 
+-if (GGML_HIP_RCCL)
++if (GGML_HIP_RCCL AND rccl_FOUND)
+     target_link_libraries(ggml-hip PRIVATE ggml-base roc::rccl)
+ endif()
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 57d3a0316..603311597 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -967,7 +967,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+                 blck_size_perf *= 2;
+             }
+ 
+-            const int64_t granularity_q    = std::lcm(n_embd_q, blck_size_perf);
++            int64_t granularity_q = std::lcm(n_embd_q, blck_size_perf);
++            // Align KV head shards to 32-element GGML quantization blocks (q8_0, q4_0, q4_1, iq4_nl)
++            // whenever total K/V GQA dims are multiples of 32 so quantized KV caches shard cleanly across TP ranks.
++            if (hparams.n_embd_k_gqa(il) > 0 && hparams.n_embd_v_gqa(il) > 0 &&
++                hparams.n_embd_k_gqa(il) % 32 == 0 && hparams.n_embd_v_gqa(il) % 32 == 0) {
++                const int64_t head_k = hparams.n_embd_head_k(il);
++                const int64_t head_v = hparams.n_embd_head_v(il);
++                const int64_t heads_per_k_qblock = std::lcm<int64_t>(head_k, 32) / head_k;
++                const int64_t heads_per_v_qblock = std::lcm<int64_t>(head_v, 32) / head_v;
++                const int64_t kv_heads_step      = std::lcm(heads_per_k_qblock, heads_per_v_qblock);
++                const int64_t quant_q_gran       = (int64_t) n_gqa * kv_heads_step * head_k;
++                if (quant_q_gran <= (int64_t) (hparams.n_head(il) * head_k) &&
++                    ((hparams.n_head(il) * head_k) % std::lcm(granularity_q, quant_q_gran) == 0)) {
++                    granularity_q = std::lcm(granularity_q, quant_q_gran);
++                }
++            }
+             const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
+             if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
+                 GGML_ASSERT(segments.size() == 1);

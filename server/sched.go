@@ -857,6 +857,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
+	var resolvedSplitMode string
 
 	if llama == nil {
 		var err error
@@ -1014,10 +1015,26 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, kvParallelScale)
 
+			placementGpus := gpusForPlacement(loadGpus, launchOpts)
+			availPlacementVRAM, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
+			fullGPUOffload := gpuOnly || (launchOpts.NumGPU != 0 && !explicitPartialGPUOffload(launchOpts, f) && (availPlacementVRAM == 0 || predicted <= availPlacementVRAM))
+			resolvedSplitMode = llm.ResolveMultiGPUSplitMode(
+				s.SplitMode(),
+				f.KV().Architecture(),
+				f.KV().Bool("prism.hadamard"),
+				placementGpus,
+				!completion,
+				fullGPUOffload,
+			)
+
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
 			config.GPUOnly = gpuOnly
-			config.SplitMode = s.SplitMode()
+			if resolvedSplitMode == "tp" || resolvedSplitMode == "layer" {
+				config.SplitMode = resolvedSplitMode
+			} else {
+				config.SplitMode = s.SplitMode()
+			}
 			config.KVVRAMBudget = s.KVVRAMBudget()
 			config.KVPoolTokens = predictedCtx
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
@@ -1154,6 +1171,12 @@ iGPUScan:
 			reservedVRAM[devID] = vramSize / uint64(len(gpuIDs))
 		}
 	}
+	runnerSplitMode := effectiveRunnerSplitMode(gpuIDs, s.SplitMode())
+	if resolvedSplitMode != "" && len(gpuIDs) > 1 {
+		runnerSplitMode = resolvedSplitMode
+	} else if resolvedSplitMode == "tp" {
+		runnerSplitMode = "tp"
+	}
 	runner := &runnerRef{
 		modelPath:       req.model.ModelPath,
 		modelKey:        schedulerModelKey(req.model),
@@ -1162,7 +1185,7 @@ iGPUScan:
 		sessionDuration: sessionDuration,
 		gpus:            gpuIDs,
 		reservedVRAM:    reservedVRAM,
-		splitMode:       effectiveRunnerSplitMode(gpuIDs, s.SplitMode()),
+		splitMode:       runnerSplitMode,
 		discreteGPUs:    discreteGPUs,
 		runner:          runnerName,
 		totalSize:       totalSize,

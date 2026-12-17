@@ -89,7 +89,8 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
         -DAMDGPU_TARGETS="${HIP_ARCH}" \
         -DGGML_HIP_GRAPHS=ON \
         -DGGML_HIP_MMQ_MFMA=ON \
-        -DGGML_HIP_NO_VMM=ON
+        -DGGML_HIP_NO_VMM=ON \
+        -DGGML_HIP_RCCL=ON
 
     cmake --build "${BUILD_DIR}" -j "${JOBS}"
 
@@ -146,6 +147,8 @@ if [[ "${BUNDLE_ROCM}" -eq 1 ]]; then
         "libhsa-runtime64.so*" \
         "libhipblas.so*" \
         "librocblas.so*" \
+        "librccl.so*" \
+        "librocm_smi64.so*" \
         "librocprofiler-register.so*" \
         "libdrm.so*" \
         "libdrm_amdgpu.so*" \

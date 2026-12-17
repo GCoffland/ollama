@@ -71,6 +71,10 @@ function(ollama_append_cache_flags name)
 endfunction()
 
 if(GGML_CUDA)
+    if(NOT WIN32)
+        ollama_set_cache_default(GGML_CUDA_NCCL BOOL ON
+            "Enable NCCL collectives for CUDA Tensor Parallelism")
+    endif()
     if(OLLAMA_RUNNER_DIR STREQUAL "cuda_v12")
         ollama_set_cache_default(CMAKE_CUDA_ARCHITECTURES STRING
             "native"
@@ -92,6 +96,10 @@ endif()
 if(GGML_HIP AND OLLAMA_RUNNER_DIR MATCHES "^rocm_v")
     ollama_set_cache_default(CMAKE_HIP_FLAGS STRING
         "-parallel-jobs=4" "HIP compiler flags")
+    if(NOT WIN32)
+        ollama_set_cache_default(GGML_HIP_RCCL BOOL ON
+            "Enable RCCL collectives for ROCm Tensor Parallelism")
+    endif()
     if(WIN32)
         # Windows ROCm split-load needs peer copies disabled for correctness.
         ollama_set_cache_default(GGML_CUDA_NO_PEER_COPY BOOL ON
@@ -530,7 +538,7 @@ if(OLLAMA_RUNNER_DIR)
             install(TARGETS ggml-cuda
                 RUNTIME_DEPENDENCIES
                     DIRECTORIES ${_cuda_redist_dir} ${CUDAToolkit_BIN_DIR} ${CUDAToolkit_LIBRARY_DIR}
-                    PRE_INCLUDE_REGEXES cublas cublasLt cudart
+                    PRE_INCLUDE_REGEXES cublas cublasLt cudart nccl
                     PRE_EXCLUDE_REGEXES ".*"
                 RUNTIME DESTINATION "${_base_dest}/${OLLAMA_RUNNER_DIR}" COMPONENT llama-server
                 LIBRARY DESTINATION "${_base_dest}/${OLLAMA_RUNNER_DIR}" COMPONENT llama-server
@@ -546,7 +554,7 @@ if(OLLAMA_RUNNER_DIR)
             )
             install(RUNTIME_DEPENDENCY_SET rocm_deps
                 DIRECTORIES ${HIP_BIN_INSTALL_DIR} ${HIP_LIB_INSTALL_DIR}
-                PRE_INCLUDE_REGEXES hipblas rocblas amdhip64 rocsolver amd_comgr hsa-runtime64 rocsparse tinfo rocprofiler-register roctx64 rocroller drm drm_amdgpu numa elf
+                PRE_INCLUDE_REGEXES hipblas rocblas rccl rocm_smi64 amdhip64 rocsolver amd_comgr hsa-runtime64 rocsparse tinfo rocprofiler-register roctx64 rocroller drm drm_amdgpu numa elf
                 PRE_EXCLUDE_REGEXES ".*"
                 POST_EXCLUDE_REGEXES "system32"
                 RUNTIME DESTINATION "${_base_dest}/${OLLAMA_RUNNER_DIR}" COMPONENT llama-server

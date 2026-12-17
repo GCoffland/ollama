@@ -204,6 +204,7 @@ type llamaServerLaunchConfig struct {
 	projectors           []string
 	mmprojMemory         uint64
 	modelLayers          uint64
+	hasHadamard          bool
 	adapters             []string
 	opts                 api.Options
 	numParallel          int
@@ -659,7 +660,7 @@ func buildLlamaServerCLIParams(launch llamaServerLaunchConfig, port int) []strin
 		params = append(params, "-t", strconv.Itoa(launch.opts.NumThread))
 	}
 
-	params = appendMainGPUArgs(params, launch.opts)
+	params = appendSplitModeArgs(params, launch)
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
 	return params
@@ -960,6 +961,204 @@ func appendMainGPUArgs(params []string, opts api.Options) []string {
 	return append(params, "--split-mode", "none", "--main-gpu", strconv.Itoa(*opts.MainGPU))
 }
 
+var unsupportedTensorParallelArches = map[string]bool{
+	"apertus":        true,
+	"clover_moe":     true,
+	"zaya1":          true,
+	"grok":           true,
+	"mpt":            true,
+	"bloom":          true,
+	"jais":           true,
+	"refact":         true,
+	"plamo2":         true,
+	"minicpm3":       true,
+	"gemma3n":        true,
+	"mamba":          true,
+	"mamba2":         true,
+	"jamba":          true,
+	"falcon_h1":      true,
+	"inkling2":       true,
+	"inkling2_loop":  true,
+	"olmo2":          true,
+	"olmoe":          true,
+	"deepseek2":      true,
+	"deepseek32":     true,
+	"hy_v4":          true,
+	"hy_v4_flash":    true,
+	"dots3note":      true,
+	"xing4_0":        true,
+	"glm_dsa":        true,
+	"bitnet":         true,
+	"t5":             true,
+	"cohere_asr_v2":  true,
+	"nemotron_h":     true,
+	"nemotron_h_moe": true,
+	"granite_hybrid": true,
+	"minimax_01":     true,
+	"minimax_m2":     true,
+	"minimax_m3":     true,
+	"mistral4":       true,
+	"mistral_large4": true,
+	"mellum":         true,
+	"flint":          true,
+	"laguna":         true,
+	"kimi_linear":    true,
+	"bailingmoe3":    true,
+	"kimi_k3":        true,
+	"kimi_k31":       true,
+	"raon1_mini":     true,
+	"qwen3tts":       true,
+	"limite":         true,
+}
+
+// SupportsTensorParallelArch reports whether llama.cpp's meta-backend Tensor Parallelism
+// (--split-mode tensor) supports the given GGUF architecture.
+func SupportsTensorParallelArch(arch string, hasHadamard bool) bool {
+	if hasHadamard {
+		return false
+	}
+	a := strings.ToLower(strings.TrimSpace(arch))
+	if a == "" || a == "unknown" {
+		return true
+	}
+	return !unsupportedTensorParallelArches[a]
+}
+
+func virtualCUDADevicesCount() int {
+	raw := strings.TrimSpace(os.Getenv("GGML_CUDA_DEVICES"))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 2 {
+		return 0
+	}
+	return n
+}
+
+func nonCPUGPUs(gpus []ml.DeviceInfo) []ml.DeviceInfo {
+	var out []ml.DeviceInfo
+	for _, g := range gpus {
+		if !strings.EqualFold(g.Library, "cpu") {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// AreGPUsTensorParallelCapable checks whether a multi-GPU set supports native Tensor Parallelism.
+// When requireP2P is true ("auto" mode), also requires discrete homogeneous GPUs without explicit P2P disablement
+// and reasonably balanced VRAM capacities (maxTotal <= 2 * minTotal).
+func AreGPUsTensorParallelCapable(gpus []ml.DeviceInfo, requireP2P bool) bool {
+	devs := nonCPUGPUs(gpus)
+	if len(devs) == 0 {
+		return false
+	}
+	if len(devs) == 1 {
+		if virtualCUDADevicesCount() < 2 {
+			return false
+		}
+		lib := strings.ToLower(devs[0].Library)
+		return lib == "rocm" || lib == "cuda"
+	}
+
+	baseLib := strings.ToLower(strings.TrimSpace(devs[0].Library))
+	if baseLib != "rocm" && baseLib != "cuda" && baseLib != "vulkan" {
+		return false
+	}
+
+	var minTotal, maxTotal uint64
+	for _, g := range devs {
+		if !strings.EqualFold(g.Library, baseLib) {
+			return false
+		}
+		if requireP2P {
+			if g.Integrated {
+				return false
+			}
+			if g.P2PCapable != nil && !*g.P2PCapable {
+				return false
+			}
+			if g.TotalMemory > 0 {
+				if minTotal == 0 || g.TotalMemory < minTotal {
+					minTotal = g.TotalMemory
+				}
+				if g.TotalMemory > maxTotal {
+					maxTotal = g.TotalMemory
+				}
+			}
+		}
+	}
+	if requireP2P && minTotal > 0 && maxTotal > minTotal*2 {
+		return false
+	}
+	return true
+}
+
+// ResolveMultiGPUSplitMode selects "cpu", "single", "tp" (--split-mode tensor), or "layer" (--split-mode layer).
+func ResolveMultiGPUSplitMode(configuredMode, modelArch string, hasHadamard bool, gpus []ml.DeviceInfo, embedding, fullOffload bool) string {
+	devs := nonCPUGPUs(gpus)
+	if len(devs) == 0 {
+		return "cpu"
+	}
+	mode := strings.ToLower(strings.TrimSpace(configuredMode))
+	if len(devs) == 1 && !(mode == "tp" && virtualCUDADevicesCount() >= 2) {
+		return "single"
+	}
+	if !fullOffload || embedding || !SupportsTensorParallelArch(modelArch, hasHadamard) || LlamaServerFlashAttention(devs) == ml.FlashAttentionDisabled {
+		return "layer"
+	}
+	switch mode {
+	case "layer":
+		return "layer"
+	case "tp":
+		if AreGPUsTensorParallelCapable(devs, false) {
+			return "tp"
+		}
+		return "layer"
+	default: // "auto" or ""
+		if AreGPUsTensorParallelCapable(devs, true) {
+			return "tp"
+		}
+		return "layer"
+	}
+}
+
+func ensureCLIArgValue(params []string, flag, value string) []string {
+	idx := slices.Index(params, flag)
+	if idx >= 0 && idx+1 < len(params) {
+		params[idx+1] = value
+		return params
+	}
+	return append(params, flag, value)
+}
+
+func appendSplitModeArgs(params []string, launch llamaServerLaunchConfig) []string {
+	if launch.opts.MainGPU != nil {
+		return appendMainGPUArgs(params, launch.opts)
+	}
+	if launch.opts.NumGPU == 0 {
+		return params
+	}
+	fullOffload := launch.config.GPUOnly || launch.opts.NumGPU < 0 || (launch.modelLayers > 0 && uint64(launch.opts.NumGPU) >= launch.modelLayers)
+	resolved := ResolveMultiGPUSplitMode(launch.config.SplitMode, launch.modelArch, launch.hasHadamard, launch.gpus, launch.embedding, fullOffload)
+	switch resolved {
+	case "tp":
+		params = ensureCLIArgValue(params, "-fa", "on")
+		if !slices.Contains(params, "-ngl") {
+			params = append(params, "-ngl", "all")
+		}
+		if !slices.Contains(params, "--fit") {
+			params = append(params, "--fit", "off")
+		}
+		return append(params, "--split-mode", "tensor")
+	case "layer":
+		return append(params, "--split-mode", "layer")
+	default:
+		return params
+	}
+}
+
 func appendMMProjArgs(params []string, launch llamaServerLaunchConfig) []string {
 	if len(launch.projectors) == 0 {
 		return params
@@ -1255,6 +1454,7 @@ func NewLlamaServerRunner(
 		projectors:   slices.Clone(splitModel.projectors),
 		mmprojMemory: mmprojMemory,
 		modelLayers:  f.KV().BlockCount() + 1,
+		hasHadamard:  f.KV().Bool("prism.hadamard"),
 		adapters:     slices.Clone(adapters),
 		opts:         opts,
 		numParallel:  numParallel,
@@ -3255,11 +3455,37 @@ var (
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
 )
 
+func parseMetaBackendDevices(name string) ([]string, bool) {
+	if !strings.HasPrefix(name, "Meta(") || !strings.HasSuffix(name, ")") {
+		return nil, false
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(name, "Meta("), ")")
+	if inner == "" {
+		return nil, false
+	}
+	parts := strings.Split(inner, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out, len(out) > 0
+}
+
 // isGPUBuffer returns true if the backend buffer name represents GPU memory.
-// CPU, BLAS, and host-pinned buffers (*_Host) are not GPU memory.
-// Device-mapped buffers (e.g., MTL0_Mapped) ARE GPU memory — they're model
-// weights in device-accessible memory. Only CPU_Mapped is CPU memory.
+// CPU, BLAS, and host-pinned buffers (*_Host, Meta(*_Host,...)) are not GPU memory.
+// Device-mapped buffers (e.g., MTL0_Mapped) and Meta(ROCm0,ROCm1) TP buffers ARE GPU memory.
 func isGPUBuffer(name string) bool {
+	if members, ok := parseMetaBackendDevices(name); ok {
+		for _, m := range members {
+			if isGPUBuffer(m) {
+				return true
+			}
+		}
+		return false
+	}
 	if name == "CPU" || name == "BLAS" || strings.HasPrefix(name, "CPU_") {
 		return false
 	}
@@ -3352,7 +3578,27 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 		}
 		if isGPUBuffer(key.backend) {
 			gpu += buffer.bytes
-			byDevice[deviceName(key.backend)] += buffer.bytes
+			if members, ok := parseMetaBackendDevices(key.backend); ok {
+				var gpuMembers []string
+				for _, m := range members {
+					if isGPUBuffer(m) {
+						gpuMembers = append(gpuMembers, deviceName(m))
+					}
+				}
+				if len(gpuMembers) > 0 {
+					share := buffer.bytes / uint64(len(gpuMembers))
+					rem := buffer.bytes % uint64(len(gpuMembers))
+					for i, dev := range gpuMembers {
+						add := share
+						if i == 0 {
+							add += rem
+						}
+						byDevice[dev] += add
+					}
+				}
+			} else {
+				byDevice[deviceName(key.backend)] += buffer.bytes
+			}
 		}
 	}
 
