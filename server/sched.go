@@ -82,11 +82,14 @@ type Scheduler struct {
 	loadedMu       sync.Mutex
 	nextReplicaSeq int
 
-	cfgMu               sync.RWMutex
-	gpuOnlyOverride     *bool
-	maxReplicasOverride *int
-	kvBudgetOverride    *string
-	splitModeOverride   *string
+	cfgMu                    sync.RWMutex
+	gpuOnlyOverride          *bool
+	maxReplicasOverride      *int
+	kvBudgetOverride         *string
+	splitModeOverride        *string
+	hostKVCacheBytesOverride *uint64
+	hostKVCacheDir           string
+	ownsHostKVCacheDir       bool
 
 	// activeLoading is the model that we are currently working on loading,
 	// including by evicting one or more other models. We can only load
@@ -204,20 +207,29 @@ func (s *Scheduler) hasIdleLoadedRunnerLocked() bool {
 
 func InitScheduler(ctx context.Context) *Scheduler {
 	maxQueue := envconfig.MaxQueue()
+	hostDir, ownsDir := initHostKVCacheStoreDir()
 	sched := &Scheduler{
-		pendingReqCh:    make(chan *LlmRequest, maxQueue),
-		finishedReqCh:   make(chan *LlmRequest, maxQueue),
-		expiredCh:       make(chan *runnerRef, maxQueue),
-		unloadedCh:      make(chan any, maxQueue),
-		cachePruneCh:    make(chan struct{}, 1),
-		wakeSchedCh:     make(chan struct{}, 1),
-		loaded:          make(map[string][]*runnerRef),
-		newServerFn:     llm.NewLlamaServer,
-		getGpuFn:        discover.GPUDevices,
-		getSystemInfoFn: discover.GetSystemInfo,
-		waitForRecovery: 5 * time.Second,
+		pendingReqCh:       make(chan *LlmRequest, maxQueue),
+		finishedReqCh:      make(chan *LlmRequest, maxQueue),
+		expiredCh:          make(chan *runnerRef, maxQueue),
+		unloadedCh:         make(chan any, maxQueue),
+		cachePruneCh:       make(chan struct{}, 1),
+		wakeSchedCh:        make(chan struct{}, 1),
+		loaded:             make(map[string][]*runnerRef),
+		hostKVCacheDir:     hostDir,
+		ownsHostKVCacheDir: ownsDir,
+		newServerFn:        llm.NewLlamaServer,
+		getGpuFn:           discover.GPUDevices,
+		getSystemInfoFn:    discover.GetSystemInfo,
+		waitForRecovery:    5 * time.Second,
 	}
 	sched.loadFn = sched.load
+	if ownsDir && hostDir != "" && ctx != nil {
+		go func(dir string) {
+			<-ctx.Done()
+			_ = os.RemoveAll(dir)
+		}(hostDir)
+	}
 	return sched
 }
 
@@ -1037,6 +1049,13 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 			config.KVVRAMBudget = s.KVVRAMBudget()
 			config.KVPoolTokens = predictedCtx
+			hostBytes, hostSet := s.HostKVCacheBytes()
+			config.HostKVCacheBytes = hostBytes
+			config.HostKVCacheSet = hostSet
+			config.HostKVCacheDir = s.HostKVCacheDir()
+			if config.ManifestDigest == "" && req.model.ManifestDigest != "" {
+				config.ManifestDigest = req.model.ManifestDigest
+			}
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -1884,6 +1903,8 @@ type runnerRef struct {
 	kvFreeTokens        int
 	kvRadixCachedTokens int
 	kvRadixHitTokens    uint64
+	kvL2HitTokens       uint64
+	kvL2CachedBytes     uint64
 	kvLiveTelemetry     bool
 
 	sessionDuration time.Duration
@@ -2342,6 +2363,8 @@ type loadedModel struct {
 	kvFreeTokens      int
 	radixCachedTokens int
 	radixHitTokens    uint64
+	l2HitTokens       uint64
+	l2CachedBytes     uint64
 	splitMode         string
 }
 
@@ -2394,6 +2417,8 @@ func (s *Scheduler) loadedModels() []loadedModel {
 			kvFreeTokens:      kvFree,
 			radixCachedTokens: r.kvRadixCachedTokens,
 			radixHitTokens:    r.kvRadixHitTokens,
+			l2HitTokens:       r.kvL2HitTokens,
+			l2CachedBytes:     r.kvL2CachedBytes,
 			splitMode:         r.splitMode,
 		}
 		if r.llama != nil {

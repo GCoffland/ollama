@@ -85,6 +85,9 @@ type LlamaServerConfig struct {
 	SplitMode            string
 	KVVRAMBudget         string
 	KVPoolTokens         int
+	HostKVCacheBytes     uint64
+	HostKVCacheSet       bool
+	HostKVCacheDir       string
 	ManifestDigest       string
 	DraftModelPath       string
 	DraftModelShardPaths []string
@@ -103,6 +106,10 @@ type KVPagedStats struct {
 	RadixCachedPages     int    `json:"radix_cached_pages"`
 	RadixHitTokens       uint64 `json:"radix_hit_tokens"`
 	RecurrentCheckpoints int    `json:"recurrent_checkpoints"`
+	L2Enabled            bool   `json:"l2_enabled"`
+	L2HitTokens          uint64 `json:"l2_hit_tokens"`
+	L2WriteBlocks        uint64 `json:"l2_write_blocks"`
+	L2CachedBytes        uint64 `json:"l2_cached_bytes"`
 	TotalTokens          int    `json:"total_tokens"`
 	FreeTokens           int    `json:"free_tokens"`
 	UsedTokens           int    `json:"used_tokens"`

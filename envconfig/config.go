@@ -242,6 +242,8 @@ var (
 	KvVRAMBudget = String("OLLAMA_KV_VRAM_BUDGET")
 	// SplitMode selects multi-GPU execution strategy ("auto", "tp", "layer").
 	SplitMode = String("OLLAMA_SPLIT_MODE")
+	// HostKVCacheGB bounds the shared Host-RAM L2 KV-cache & recurrent-checkpoint offload store in GiB (0 disables).
+	HostKVCacheGB = String("OLLAMA_HOST_KV_CACHE_GB")
 	// ContextLength sets the default context length
 	ContextLength = Uint("OLLAMA_CONTEXT_LENGTH", 0)
 	// Auth enables authentication between the Ollama client and server
@@ -359,6 +361,7 @@ func AsMap() map[string]EnvVar {
 		"OLLAMA_MAX_REPLICAS_PER_MODEL": {"OLLAMA_MAX_REPLICAS_PER_MODEL", MaxReplicasPerModel(), "Maximum dynamic replicas per model across GPUs (0 = auto)"},
 		"OLLAMA_KV_VRAM_BUDGET":         {"OLLAMA_KV_VRAM_BUDGET", KvVRAMBudget(), "Per-runner GPU KV cache VRAM budget (e.g. 12GiB or 0.85)"},
 		"OLLAMA_SPLIT_MODE":             {"OLLAMA_SPLIT_MODE", SplitMode(), "Multi-GPU split mode: auto, tp, or layer"},
+		"OLLAMA_HOST_KV_CACHE_GB":       {"OLLAMA_HOST_KV_CACHE_GB", HostKVCacheGB(), "Bounded Host-RAM L2 KV-cache offload budget in GiB (0 disables)"},
 		"OLLAMA_CONTEXT_LENGTH":       {"OLLAMA_CONTEXT_LENGTH", ContextLength(), "Context length to use unless otherwise specified (default: 4k/32k/256k based on VRAM)"},
 		"OLLAMA_CREATE_REMOTE":        {"OLLAMA_CREATE_REMOTE", CreateRemote(), "Force model creation through the server API even when the server is local"},
 		"OLLAMA_EDITOR":               {"OLLAMA_EDITOR", Editor(), "Path to editor for interactive prompt editing (Ctrl+G)"},
@@ -405,11 +408,12 @@ func Var(key string) string {
 
 // serverConfigData holds the parsed fields from ~/.ollama/server.json.
 type serverConfigData struct {
-	DisableOllamaCloud  bool    `json:"disable_ollama_cloud,omitempty"`
-	GPUOnly             *bool   `json:"gpu_only,omitempty"`
-	MaxReplicasPerModel *int    `json:"max_replicas_per_model,omitempty"`
-	KVVRAMBudget        *string `json:"kv_vram_budget,omitempty"`
-	SplitMode           *string `json:"split_mode,omitempty"`
+	DisableOllamaCloud  bool     `json:"disable_ollama_cloud,omitempty"`
+	GPUOnly             *bool    `json:"gpu_only,omitempty"`
+	MaxReplicasPerModel *int     `json:"max_replicas_per_model,omitempty"`
+	KVVRAMBudget        *string  `json:"kv_vram_budget,omitempty"`
+	SplitMode           *string  `json:"split_mode,omitempty"`
+	HostKVCacheGB       *float64 `json:"host_kv_cache_gb,omitempty"`
 }
 
 var (
@@ -466,10 +470,10 @@ func ReloadServerConfig() {
 }
 
 // ServerRuntimeOverrides returns optional scheduler runtime fields configured in ~/.ollama/server.json.
-func ServerRuntimeOverrides() (gpuOnly *bool, maxReplicas *int, kvBudget *string, splitMode *string) {
+func ServerRuntimeOverrides() (gpuOnly *bool, maxReplicas *int, kvBudget *string, splitMode *string, hostKVCacheGB *float64) {
 	loadServerConfig()
 	cfg := cachedServerConfig()
-	return cfg.GPUOnly, cfg.MaxReplicasPerModel, cfg.KVVRAMBudget, cfg.SplitMode
+	return cfg.GPUOnly, cfg.MaxReplicasPerModel, cfg.KVVRAMBudget, cfg.SplitMode, cfg.HostKVCacheGB
 }
 
 // NoCloud returns true if Ollama cloud features are disabled,

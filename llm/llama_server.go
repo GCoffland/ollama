@@ -27,6 +27,7 @@ import (
 	"image/png"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand"
 	"net"
 	"net/http"
@@ -1213,20 +1214,66 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 	return false, ""
 }
 
+// ParseHostKVCacheBytes parses OLLAMA_HOST_KV_CACHE_GB (float GiB, e.g. "16", "0.5", "0")
+// into an exact byte budget. Empty or "0" returns 0 (disabled).
+func ParseHostKVCacheBytes(rawGB string) (uint64, error) {
+	s := strings.TrimSpace(rawGB)
+	if s == "" {
+		return 0, nil
+	}
+	// Strip optional trailing "GB" / "GiB" suffix if a user supplied one.
+	lower := strings.ToLower(s)
+	for _, suf := range []string{"gib", "gb", "g"} {
+		if strings.HasSuffix(lower, suf) {
+			s = strings.TrimSpace(s[:len(s)-len(suf)])
+			break
+		}
+	}
+	gb, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(gb) || math.IsInf(gb, 0) || gb < 0 {
+		return 0, fmt.Errorf("invalid host_kv_cache_gb %q: must be a non-negative number of GiB", rawGB)
+	}
+	if gb == 0 {
+		return 0, nil
+	}
+	return uint64(gb * float64(format.GibiByte)), nil
+}
+
+func (launch llamaServerLaunchConfig) applyHostKVCacheEnvs(base map[string]string) map[string]string {
+	needHostBytes := launch.config.HostKVCacheSet || launch.config.HostKVCacheBytes > 0
+	needHostDir := strings.TrimSpace(launch.config.HostKVCacheDir) != ""
+	needDigest := strings.TrimSpace(launch.config.ManifestDigest) != ""
+	if !needHostBytes && !needHostDir && !needDigest {
+		return base
+	}
+	envs := cloneStringMap(base)
+	if needHostBytes {
+		envs["OLLAMA_HOST_KV_CACHE_BYTES"] = strconv.FormatUint(launch.config.HostKVCacheBytes, 10)
+	}
+	if needHostDir {
+		envs["OLLAMA_HOST_KV_CACHE_DIR"] = strings.TrimSpace(launch.config.HostKVCacheDir)
+	}
+	if needDigest {
+		envs["OLLAMA_MODEL_DIGEST"] = strings.TrimSpace(launch.config.ManifestDigest)
+	}
+	return envs
+}
+
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
+	baseEnvs := launch.applyHostKVCacheEnvs(launch.extraEnvs)
 	pad, ok := launch.mmprojFitTargetMiB()
 	if !ok {
-		return launch.extraEnvs
+		return baseEnvs
 	}
 
-	if existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
+	if existing, ok := baseEnvs[llamaArgFitTargetEnv]; ok {
 		existingTarget, err := strconv.ParseUint(existing, 10, 64)
 		if err != nil {
 			slog.Warn("invalid llama-server fit target", "env", llamaArgFitTargetEnv, "value", existing, "error", err)
-			return launch.extraEnvs
+			return baseEnvs
 		}
 
-		envs := cloneStringMap(launch.extraEnvs)
+		envs := cloneStringMap(baseEnvs)
 		envs[llamaArgFitTargetEnv] = strconv.FormatUint(existingTarget+pad, 10)
 		return envs
 	}
@@ -1234,10 +1281,10 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
 		// Preserve an inherited user override. SetupLlamaServerCommandEnv
 		// will pass it through unless extraEnvs overrides it.
-		return launch.extraEnvs
+		return baseEnvs
 	}
 
-	envs := cloneStringMap(launch.extraEnvs)
+	envs := cloneStringMap(baseEnvs)
 	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
 	return envs
 }
