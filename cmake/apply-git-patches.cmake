@@ -24,6 +24,13 @@ get_filename_component(_patch_workdir "." ABSOLUTE)
 get_filename_component(_git_ceiling "${_patch_workdir}" DIRECTORY)
 set(_git_apply_env GIT_CEILING_DIRECTORIES=${_git_ceiling})
 
+if(IS_DIRECTORY "${_patch_workdir}/.git")
+    set(_patch_stamp_dir "${_patch_workdir}/.git/ollama-patches")
+else()
+    set(_patch_stamp_dir "${_patch_workdir}/.ollama-patches")
+endif()
+file(MAKE_DIRECTORY "${_patch_stamp_dir}")
+
 file(GLOB_RECURSE _patches "${PATCH_DIR}/*.patch")
 set(_patch_entries)
 foreach(PATCH_FILE IN LISTS _patches)
@@ -35,8 +42,20 @@ list(SORT _patch_entries)
 foreach(_patch_entry IN LISTS _patch_entries)
     string(REGEX REPLACE "^[^|]*\\|" "" PATCH_FILE "${_patch_entry}")
     file(RELATIVE_PATH _patch_rel "${PATCH_DIR}" "${PATCH_FILE}")
+    string(REGEX REPLACE "[^A-Za-z0-9._-]" "_" _stamp_key "${_patch_rel}")
+    set(_stamp_file "${_patch_stamp_dir}/${_stamp_key}.sha256")
+    file(SHA256 "${PATCH_FILE}" _patch_sha)
 
-    # If the patch can be REVERSED cleanly, it's already applied. Skip.
+    if(EXISTS "${_stamp_file}")
+        file(READ "${_stamp_file}" _recorded_sha)
+        string(STRIP "${_recorded_sha}" _recorded_sha)
+        if("${_recorded_sha}" STREQUAL "${_patch_sha}")
+            message(STATUS "${PATCH_LABEL}: ${_patch_rel} already applied, skipping")
+            continue()
+        endif()
+    endif()
+
+    # If the patch can be REVERSED cleanly, it's already applied. Record stamp and skip.
     execute_process(
         COMMAND ${CMAKE_COMMAND} -E env ${_git_apply_env}
             ${GIT_EXECUTABLE} apply --reverse --check "${PATCH_FILE}"
@@ -44,6 +63,7 @@ foreach(_patch_entry IN LISTS _patch_entries)
         OUTPUT_QUIET ERROR_QUIET
     )
     if(_reverse_check EQUAL 0)
+        file(WRITE "${_stamp_file}" "${_patch_sha}\n")
         message(STATUS "${PATCH_LABEL}: ${_patch_rel} already applied, skipping")
         continue()
     endif()
@@ -70,5 +90,6 @@ foreach(_patch_entry IN LISTS _patch_entries)
             "regenerate the patch against the pinned source before retrying.")
     endif()
 
+    file(WRITE "${_stamp_file}" "${_patch_sha}\n")
     message(STATUS "${PATCH_LABEL}: applied ${_patch_rel}")
 endforeach()

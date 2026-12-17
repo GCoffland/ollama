@@ -1101,11 +1101,13 @@ type ProcessModelResponse struct {
 	ReplicaID     int          `json:"replica_id,omitempty"`
 	GPUs          []string     `json:"gpus,omitempty"`
 	InFlight      int          `json:"in_flight"`
-	KVTotalTokens int          `json:"kv_total_tokens,omitempty"`
-	KVUsedTokens  int          `json:"kv_used_tokens,omitempty"`
-	KVFreeTokens  int          `json:"kv_free_tokens,omitempty"`
-	KVUtilization float64      `json:"kv_utilization"`
-	SplitMode     string       `json:"split_mode,omitempty"`
+	KVTotalTokens     int     `json:"kv_total_tokens,omitempty"`
+	KVUsedTokens      int     `json:"kv_used_tokens,omitempty"`
+	KVFreeTokens      int     `json:"kv_free_tokens,omitempty"`
+	KVUtilization     float64 `json:"kv_utilization"`
+	RadixCachedTokens int     `json:"radix_cached_tokens,omitempty"`
+	RadixHitTokens    uint64  `json:"radix_hit_tokens,omitempty"`
+	SplitMode         string  `json:"split_mode,omitempty"`
 }
 
 type TokenResponse struct {
