@@ -207,6 +207,7 @@ type llamaServerLaunchConfig struct {
 	adapters             []string
 	opts                 api.Options
 	numParallel          int
+	kvPoolTokens         int
 	kvCacheType          string
 	embedding            bool
 	decision             bool
@@ -215,6 +216,174 @@ type llamaServerLaunchConfig struct {
 	gpuLibs              []string
 	extraEnvs            map[string]string
 	forceNoMMProjOffload bool
+}
+
+const PagedKVBlockSize = 16
+
+// AlignPagedKVTokens rounds token capacity up to the 16-token physical page size.
+func AlignPagedKVTokens(tokens int) int {
+	if tokens <= PagedKVBlockSize {
+		return PagedKVBlockSize
+	}
+	rem := tokens % PagedKVBlockSize
+	if rem == 0 {
+		return tokens
+	}
+	return tokens + (PagedKVBlockSize - rem)
+}
+
+// ParseKVVRAMBudgetBytes parses OLLAMA_KV_VRAM_BUDGET / admin kv_vram_budget:
+//   - human bytes ("4GiB", "512MiB", "1073741824")
+//   - fraction in (0, 1] of assigned GPUs' free VRAM ("0.5", "0.85")
+//   - percentage in (0%, 100%] of assigned GPUs' free VRAM ("50%")
+func ParseKVVRAMBudgetBytes(raw string, gpus []ml.DeviceInfo) (uint64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+
+	var totalFree uint64
+	for _, g := range gpus {
+		if strings.EqualFold(g.Library, "cpu") {
+			continue
+		}
+		mem := g.FreeMemory
+		if mem == 0 || (g.TotalMemory > 0 && g.TotalMemory < mem) {
+			mem = g.TotalMemory
+		}
+		totalFree += mem
+	}
+
+	if strings.HasSuffix(s, "%") {
+		pct, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "%")), 64)
+		if err != nil || pct <= 0 || pct > 100 || totalFree == 0 {
+			return 0, false
+		}
+		return uint64(float64(totalFree) * (pct / 100.0)), true
+	}
+
+	// Fractional budget in (0.0, 1.0]
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		if f > 0 && f <= 1.0 {
+			if totalFree == 0 {
+				return 0, false
+			}
+			return uint64(float64(totalFree) * f), true
+		}
+		if f > 1.0 && !strings.ContainsAny(s, ".eE") {
+			if n, err := strconv.ParseUint(s, 10, 64); err == nil && n > 0 {
+				return n, true
+			}
+		}
+		return 0, false
+	}
+
+	// Human byte string (KiB/KB, MiB/MB, GiB/GB, TiB/TB)
+	lower := strings.ToLower(s)
+	type suffixUnit struct {
+		suf  string
+		mult uint64
+	}
+	units := []suffixUnit{
+		{"tib", 1024 * format.GibiByte},
+		{"tb", 1000 * format.GigaByte},
+		{"gib", format.GibiByte},
+		{"gb", format.GigaByte},
+		{"mib", format.MebiByte},
+		{"mb", format.MegaByte},
+		{"kib", format.KibiByte},
+		{"kb", format.KiloByte},
+		{"b", 1},
+	}
+	for _, u := range units {
+		if strings.HasSuffix(lower, u.suf) {
+			numPart := strings.TrimSpace(lower[:len(lower)-len(u.suf)])
+			val, err := strconv.ParseFloat(numPart, 64)
+			if err != nil || val <= 0 {
+				return 0, false
+			}
+			return uint64(val * float64(u.mult)), true
+		}
+	}
+
+	return 0, false
+}
+
+// ComputePagedKVTokensFromBudget converts a GPU KV byte budget into a 16-token aligned
+// unified KV pool size based on the model's attention layers, KV heads, head dim, and KV quantization type.
+// Accurately handles both standard transformers and hybrid architectures (e.g. Qwen3.5/Qwen3.8 Gated DeltaNet
+// with per-layer attention.head_count_kv arrays or full_attention_interval, and explicit key/value head lengths).
+func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetBytes uint64, minCtx int) int {
+	if f == nil || budgetBytes == 0 {
+		return 0
+	}
+	layers := f.KV().BlockCount()
+	if layers == 0 {
+		return 0
+	}
+
+	var headDim uint64
+	if f.KV().HeadCountMax() > 0 {
+		headDim = f.KV().EmbeddingLength() / f.KV().HeadCountMax()
+	}
+	keyLen := f.KV().Uint("attention.key_length")
+	if keyLen == 0 {
+		keyLen = headDim
+	}
+	valLen := f.KV().Uint("attention.value_length")
+	if valLen == 0 {
+		valLen = keyLen
+	}
+	if keyLen+valLen == 0 {
+		return 0
+	}
+
+	var totalLayerKVHeads uint64
+	if kvArr := f.KV().KeyValue("attention.head_count_kv").Uints(); len(kvArr) > 0 {
+		for _, h := range kvArr {
+			totalLayerKVHeads += h
+		}
+	}
+	if totalLayerKVHeads == 0 {
+		kvHeads := f.KV().HeadCountKVMin()
+		if kvHeads == 0 {
+			_, kvMax := f.KV().KeyValue("attention.head_count_kv").UintOK()
+			if !kvMax {
+				kvHeads = 1
+			}
+		}
+		if kvHeads == 0 {
+			kvHeads = 1
+		}
+		attnLayers := layers
+		if interval := f.KV().Uint("full_attention_interval"); interval > 1 && layers >= interval {
+			attnLayers = layers / interval
+		}
+		totalLayerKVHeads = attnLayers * kvHeads
+	}
+
+	// Bytes per single KV scalar element (default f16 = 2.0 bytes/elem)
+	bytesPerElem := 2.0
+	switch strings.ToLower(strings.TrimSpace(kvCacheType)) {
+	case "q8_0":
+		bytesPerElem = 34.0 / 32.0 // 1.0625 bytes/elem
+	case "q4_0", "q4_1", "iq4_nl":
+		bytesPerElem = 18.0 / 32.0 // 0.5625 bytes/elem
+	}
+
+	bytesPerToken := uint64(float64(totalLayerKVHeads*(keyLen+valLen)) * bytesPerElem)
+	if bytesPerToken == 0 {
+		return 0
+	}
+
+	tokens := int(budgetBytes / bytesPerToken)
+	if minCtx > 0 && tokens < minCtx {
+		tokens = minCtx
+	}
+	if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 && tokens > trainCtx {
+		tokens = trainCtx
+	}
+	return AlignPagedKVTokens(tokens)
 }
 
 func newLlamaServerHTTPClient() *http.Client {
@@ -389,6 +558,36 @@ func (s *llamaServerRunner) ContextLength() int {
 	return s.options.NumCtx
 }
 
+// FetchKVPagedStats queries live block-paged KV + RadixTree telemetry from llama-server's /props endpoint.
+func (s *llamaServerRunner) FetchKVPagedStats(ctx context.Context) (KVPagedStats, bool) {
+	if s.port <= 0 || s.HasExited() {
+		return KVPagedStats{}, false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/props", s.port), nil)
+	if err != nil {
+		return KVPagedStats{}, false
+	}
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return KVPagedStats{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return KVPagedStats{}, false
+	}
+
+	var payload struct {
+		KVCache *KVPagedStats `json:"kv_cache"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.KVCache == nil || !payload.KVCache.Paged {
+		return KVPagedStats{}, false
+	}
+	return *payload.KVCache, true
+}
+
 // FindLlamaServer locates the llama-server binary in lib/ollama/.
 // There is a single binary that dynamically loads GPU backends at runtime.
 func FindLlamaServer() (string, error) {
@@ -399,25 +598,13 @@ func FindLlamaServer() (string, error) {
 	return path, nil
 }
 
-// startLlamaServer spawns the upstream llama-server process with appropriate CLI flags.
-func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.Cmd, port int, err error) {
-	exe, err := FindLlamaServer()
-	if err != nil {
-		return nil, 0, err
+func buildLlamaServerCLIParams(launch llamaServerLaunchConfig, port int) []string {
+	kvTokens := launch.kvPoolTokens
+	if kvTokens <= 0 {
+		kvTokens = launch.opts.NumCtx * max(launch.numParallel, 1)
 	}
-
-	// Allocate a port
-	port = 0
-	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
-		var l *net.TCPListener
-		if l, err = net.ListenTCP("tcp", a); err == nil {
-			port = l.Addr().(*net.TCPAddr).Port
-			l.Close()
-		}
-	}
-	if port == 0 {
-		slog.Debug("ResolveTCPAddr failed, using random port")
-		port = rand.Intn(65535-49152) + 49152
+	if !launch.embedding {
+		kvTokens = AlignPagedKVTokens(kvTokens)
 	}
 
 	// Build CLI flags — minimal set, let llama-server auto-detect the rest
@@ -427,15 +614,18 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		"--host", "127.0.0.1",
 		"--no-webui",
 		"--offline",
-		"-c", strconv.Itoa(launch.opts.NumCtx * launch.numParallel),
+		"-c", strconv.Itoa(kvTokens),
 	}
 	// The questions of a decision request share their prompt only while they
-	// run in parallel slots. Their prompts rarely repeat across requests, and
-	// at trace verbosity llama-server logs its whole prompt cache after each one.
+	// run in parallel slots. For completion models, enable --kv-unified so all
+	// concurrent slots share the 16-token block-paged KV pool and global LRU RadixTree
+	// zero-copy without static contiguous per-slot KV partitioning.
 	if launch.decision {
 		params = append(params, "-np", "16", "--kv-unified", "--cache-ram", "0")
+	} else if launch.embedding {
+		params = append(params, "-np", strconv.Itoa(max(launch.numParallel, 1)))
 	} else {
-		params = append(params, "-np", strconv.Itoa(launch.numParallel))
+		params = append(params, "-np", strconv.Itoa(max(launch.numParallel, 1)), "--kv-unified", "--cache-ram", "0")
 	}
 	params = appendLlamaServerLogArgs(params)
 	params = appendJinjaArgs(params, launch.config)
@@ -472,6 +662,31 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	params = appendMainGPUArgs(params, launch.opts)
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
+	return params
+}
+
+// startLlamaServer spawns the upstream llama-server process with appropriate CLI flags.
+func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.Cmd, port int, err error) {
+	exe, err := FindLlamaServer()
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// Allocate a port
+	port = 0
+	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
+		var l *net.TCPListener
+		if l, err = net.ListenTCP("tcp", a); err == nil {
+			port = l.Addr().(*net.TCPAddr).Port
+			l.Close()
+		}
+	}
+	if port == 0 {
+		slog.Debug("ResolveTCPAddr failed, using random port")
+		port = rand.Intn(65535-49152) + 49152
+	}
+
+	params := buildLlamaServerCLIParams(launch, port)
 
 	// Set up library paths for GPU backend discovery
 	cmd = exec.Command(exe, params...)
@@ -1043,6 +1258,7 @@ func NewLlamaServerRunner(
 		adapters:     slices.Clone(adapters),
 		opts:         opts,
 		numParallel:  numParallel,
+		kvPoolTokens: config.KVPoolTokens,
 		kvCacheType:  kvCacheType,
 		embedding:    isEmbedding,
 		decision:     decisionType != "",

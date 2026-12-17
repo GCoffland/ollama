@@ -472,6 +472,9 @@ func (s *Scheduler) dispatchHighestPriorityRunnable(ctx context.Context, maxRunn
 			}
 
 			if !canScale {
+				for _, r := range compatibleReplicas {
+					r.refreshKVTelemetry(ctx)
+				}
 				batchBest := selectBestReplica(compatibleReplicas, pending, false)
 				if batchBest == nil {
 					if !s.completedLoopActive.Load() {
@@ -682,6 +685,7 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				slog.Error("finished request signal received after model unloaded", "modelPath", finishedKey)
 				continue
 			}
+			runner.refreshKVTelemetry(ctx)
 			runner.refMu.Lock()
 			if runner.refCount > 0 {
 				runner.refCount--
@@ -826,13 +830,21 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 // load creates a new model based on req and loads it. If requireFull is true then the model must be loaded fully onto GPUs
 // (if any). Returns whether the scheduler needs to evict a model to make this one fit.
 func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
-	numParallel := max(int(envconfig.NumParallel()), 1)
+	rawParallel := int(s.numParallelSetting())
+	kvParallelScale := max(rawParallel, 1)
+	numParallel := kvParallelScale
 	completion := req.model.CheckCapabilities(model.CapabilityCompletion) == nil
 
 	// MLX owns batching for generation, scoring, embeddings and speech.
 	// Keep the existing serial load for llama.cpp non-completion models.
+	// For completion models with OLLAMA_NUM_PARALLEL unset/0 (auto), provision a
+	// dynamic multi-slot pool sharing the unified block-paged KV pool without
+	// multiplying KV VRAM allocation by the slot descriptor count.
 	if !completion && !req.model.IsMLX() {
 		numParallel = 1
+		kvParallelScale = 1
+	} else if completion && !req.model.IsMLX() && rawParallel <= 0 {
+		numParallel = DefaultPagedAutoParallelSlots
 	}
 
 	sessionDuration := envconfig.KeepAlive()
@@ -858,7 +870,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				return false
 			}
 
-			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+			predictedCtx := s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, gpus, kvParallelScale, completion)
 			predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
 			if len(req.model.ProjectorPaths) > 0 && req.model.ProjectorPaths[0] != req.model.ModelPath {
 				predicted += modelFileSize(req.model.ProjectorPaths...)
@@ -884,6 +896,13 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, predicted, req.opts)
+			if updatedCtx := s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, gpusForPlacement(loadGpus, launchOpts), kvParallelScale, completion); updatedCtx != predictedCtx {
+				predictedCtx = updatedCtx
+				predicted = llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+				if len(req.model.ProjectorPaths) > 0 && req.model.ProjectorPaths[0] != req.model.ModelPath {
+					predicted += modelFileSize(req.model.ProjectorPaths...)
+				}
+			}
 			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
 			req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, flashAttention, loadGpus)
@@ -917,7 +936,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					}
 					req.opts.NumCtx = nextCtx
 					launchOpts.NumCtx = nextCtx
-					predictedCtx = effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+					predictedCtx = s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion)
 					predicted = llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
 					if len(req.model.ProjectorPaths) > 0 && req.model.ProjectorPaths[0] != req.model.ModelPath {
 						predicted += modelFileSize(req.model.ProjectorPaths...)
@@ -947,7 +966,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						}
 						req.opts.NumCtx = nextCtx
 						launchOpts.NumCtx = nextCtx
-						predictedCtx = effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+						predictedCtx = s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion)
 						predicted = llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
 						if len(req.model.ProjectorPaths) > 0 && req.model.ProjectorPaths[0] != req.model.ModelPath {
 							predicted += modelFileSize(req.model.ProjectorPaths...)
@@ -993,13 +1012,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					"system_limited", systemLimited)
 			}
 
-			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
+			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, kvParallelScale)
 
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
 			config.GPUOnly = gpuOnly
 			config.SplitMode = s.SplitMode()
 			config.KVVRAMBudget = s.KVVRAMBudget()
+			config.KVPoolTokens = predictedCtx
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -1073,7 +1093,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		s.loadedMu.Unlock()
 		otherLoaded := loadedCount > 0
 		if !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
-			if oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, ok := req.reduceAutoNumCtxForLoadOOM(f, numParallel, completion, systemInfo, loadGpus, launchOpts); ok {
+			if oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, ok := req.reduceAutoNumCtxForLoadOOM(f, kvParallelScale, completion, systemInfo, loadGpus, launchOpts); ok {
 				req.oomRetryAttempted = true
 				slog.Warn("llama-server load failed; reducing automatic context and retrying once",
 					"model", req.model.ModelPath,
@@ -1158,6 +1178,9 @@ iGPUScan:
 	}
 	runner.model.Store(req.model)
 	runner.numParallel = numParallel
+	if f != nil {
+		runner.kvTotalTokens = s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, loadGpus, kvParallelScale, completion)
+	}
 	runner.recordPrefixHashesLocked(req.prefixHashes)
 	runner.refMu.Lock() // hold lock until running or aborted
 
@@ -1204,6 +1227,11 @@ iGPUScan:
 		runner.inFlightPending = 0
 		runner.refCount++
 		runner.loading = false
+		if provider, ok := llama.(llm.KVPagedStatsProvider); ok {
+			if st, valid := provider.FetchKVPagedStats(req.ctx); valid {
+				runner.applyKVPagedStatsLocked(st)
+			}
+		}
 		go func() {
 			<-req.ctx.Done()
 			slog.Debug("context for request finished")
@@ -1826,11 +1854,14 @@ type runnerRef struct {
 	splitMode    string
 
 	// Prefix locality & KV page/token accounting
-	prefixSet       map[uint64]bool
-	prefixOrder     []uint64
-	kvTotalTokens   int
-	kvUsedTokens    int
-	kvLiveTelemetry bool
+	prefixSet           map[uint64]bool
+	prefixOrder         []uint64
+	kvTotalTokens       int
+	kvUsedTokens        int
+	kvFreeTokens        int
+	kvRadixCachedTokens int
+	kvRadixHitTokens    uint64
+	kvLiveTelemetry     bool
 
 	sessionDuration time.Duration
 	expireTimer     *time.Timer
@@ -2283,10 +2314,12 @@ type loadedModel struct {
 	replicaID     int
 	gpus          []string
 	inFlight      int
-	kvTotalTokens int
-	kvUsedTokens  int
-	kvFreeTokens  int
-	splitMode     string
+	kvTotalTokens     int
+	kvUsedTokens      int
+	kvFreeTokens      int
+	radixCachedTokens int
+	radixHitTokens    uint64
+	splitMode         string
 }
 
 // loadedModels returns a snapshot of the currently loaded models for status
@@ -2296,10 +2329,14 @@ func (s *Scheduler) loadedModels() []loadedModel {
 	runners := s.allLoadedRunnersLocked()
 	s.loadedMu.Unlock()
 
+	pollCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+
 	// refMu must not be acquired while holding loadedMu: the expiration path
 	// locks them in the opposite order.
 	models := make([]loadedModel, 0, len(runners))
 	for _, r := range runners {
+		r.refreshKVTelemetry(pollCtx)
 		r.refMu.Lock()
 		m := r.model.Load()
 		if m == nil {
@@ -2321,18 +2358,20 @@ func (s *Scheduler) loadedModels() []loadedModel {
 		kvFree := r.freeKVTokensLocked()
 		kvUsed := max(kvTotal-kvFree, 0)
 		lm := loadedModel{
-			model:         m,
-			runner:        r.runner,
-			size:          int64(r.totalSize),
-			sizeVRAM:      int64(r.vramSize),
-			expiresAt:     r.expiresAt,
-			replicaID:     r.replicaID,
-			gpus:          gpus,
-			inFlight:      int(r.activeLoadLocked()),
-			kvTotalTokens: kvTotal,
-			kvUsedTokens:  kvUsed,
-			kvFreeTokens:  kvFree,
-			splitMode:     r.splitMode,
+			model:             m,
+			runner:            r.runner,
+			size:              int64(r.totalSize),
+			sizeVRAM:          int64(r.vramSize),
+			expiresAt:         r.expiresAt,
+			replicaID:         r.replicaID,
+			gpus:              gpus,
+			inFlight:          int(r.activeLoadLocked()),
+			kvTotalTokens:     kvTotal,
+			kvUsedTokens:      kvUsed,
+			kvFreeTokens:      kvFree,
+			radixCachedTokens: r.kvRadixCachedTokens,
+			radixHitTokens:    r.kvRadixHitTokens,
+			splitMode:         r.splitMode,
 		}
 		if r.llama != nil {
 			lm.contextLength = r.llama.ContextLength()

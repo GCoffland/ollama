@@ -10,8 +10,10 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/types/model"
 )
 
 const (
@@ -471,7 +473,7 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 		slotOK := r.numParallel <= 0 || inFlight < r.numParallel
 		if r.kvLiveTelemetry {
 			needTokens := max(req.estimatedTokens, 16)
-			slotOK = freeKV >= needTokens
+			slotOK = slotOK && freeKV >= needTokens
 		}
 		capOK := !r.loading && slotOK
 		prefixMatch := r.prefixMatchScoreLocked(req.prefixHashes)
@@ -541,6 +543,64 @@ func (runner *runnerRef) recordPrefixHashesLocked(hashes []uint64) {
 	}
 }
 
+const DefaultPagedAutoParallelSlots = 16
+
+func (s *Scheduler) resolvePagedKVPoolTokens(numCtx int, f *gguf.Model, gpus []ml.DeviceInfo, kvParallelScale int, completion bool) int {
+	base := effectiveLlamaServerContext(numCtx, f, max(kvParallelScale, 1))
+	if !completion {
+		return base
+	}
+	base = llm.AlignPagedKVTokens(base)
+	if budget := s.KVVRAMBudget(); budget != "" && f != nil {
+		if budgetBytes, ok := llm.ParseKVVRAMBudgetBytes(budget, gpus); ok && budgetBytes > 0 {
+			if budgeted := llm.ComputePagedKVTokensFromBudget(f, envconfig.KvCacheType(), budgetBytes, effectiveModelContext(numCtx, f)); budgeted > 0 {
+				return budgeted
+			}
+		}
+	}
+	return base
+}
+
+func (runner *runnerRef) applyKVPagedStatsLocked(st llm.KVPagedStats) {
+	if !st.Paged || st.TotalTokens <= 0 {
+		return
+	}
+	runner.kvTotalTokens = st.TotalTokens
+	runner.kvFreeTokens = st.FreeTokens
+	runner.kvUsedTokens = st.UsedTokens
+	runner.kvRadixCachedTokens = st.RadixCachedPages * max(st.PageSize, llm.PagedKVBlockSize)
+	runner.kvRadixHitTokens = st.RadixHitTokens
+	runner.kvLiveTelemetry = true
+}
+
+func (runner *runnerRef) refreshKVTelemetry(ctx context.Context) {
+	if runner == nil {
+		return
+	}
+	runner.refMu.Lock()
+	srv := runner.llama
+	loading := runner.loading
+	unloaded := runner.unloaded
+	runner.refMu.Unlock()
+
+	if loading || unloaded || srv == nil {
+		return
+	}
+	provider, ok := srv.(llm.KVPagedStatsProvider)
+	if !ok {
+		return
+	}
+	st, valid := provider.FetchKVPagedStats(ctx)
+	if !valid {
+		return
+	}
+	runner.refMu.Lock()
+	if !runner.unloaded {
+		runner.applyKVPagedStatsLocked(st)
+	}
+	runner.refMu.Unlock()
+}
+
 func (runner *runnerRef) totalKVTokensLocked() int {
 	if runner.kvTotalTokens > 0 {
 		return runner.kvTotalTokens
@@ -555,6 +615,12 @@ func (runner *runnerRef) freeKVTokensLocked() int {
 	total := runner.totalKVTokensLocked()
 	if total <= 0 {
 		return 0
+	}
+	if runner.kvLiveTelemetry && (runner.kvFreeTokens > 0 || runner.kvUsedTokens >= total) {
+		if runner.kvFreeTokens >= total {
+			return total
+		}
+		return max(runner.kvFreeTokens, 0)
 	}
 	if runner.kvUsedTokens > 0 || runner.kvLiveTelemetry {
 		if runner.kvUsedTokens >= total {
@@ -597,8 +663,9 @@ func (s *Scheduler) canSpawnSingleGPUReplica(req *LlmRequest, systemInfo ml.Syst
 	if err != nil {
 		return false, false
 	}
-	numParallel := max(int(s.numParallelSetting()), 1)
-	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+	completion := req.model.CheckCapabilities(model.CapabilityCompletion) == nil
+	kvParallelScale := max(int(s.numParallelSetting()), 1)
+	predictedCtx := s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, freeGPUs, kvParallelScale, completion)
 	predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
 	if len(req.model.ProjectorPaths) > 0 && req.model.ProjectorPaths[0] != req.model.ModelPath {
 		predicted += modelFileSize(req.model.ProjectorPaths...)

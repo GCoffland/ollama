@@ -2915,11 +2915,13 @@ func (s *Server) PsHandler(c *gin.Context) {
 			ReplicaID:     v.replicaID,
 			GPUs:          v.gpus,
 			InFlight:      v.inFlight,
-			KVTotalTokens: v.kvTotalTokens,
-			KVUsedTokens:  v.kvUsedTokens,
-			KVFreeTokens:  v.kvFreeTokens,
-			KVUtilization: kvUtil,
-			SplitMode:     v.splitMode,
+			KVTotalTokens:     v.kvTotalTokens,
+			KVUsedTokens:      v.kvUsedTokens,
+			KVFreeTokens:      v.kvFreeTokens,
+			KVUtilization:     kvUtil,
+			RadixCachedTokens: v.radixCachedTokens,
+			RadixHitTokens:    v.radixHitTokens,
+			SplitMode:         v.splitMode,
 		}
 
 		models = append(models, mr)
