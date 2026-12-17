@@ -175,6 +175,8 @@ else()
         add_custom_target(ollama-llama-cpp-source)
     else()
         set(OLLAMA_LLAMA_CPP_SOURCE_DIR "${CMAKE_BINARY_DIR}/_deps/llama_cpp-src")
+        file(GLOB _ollama_llama_compat_patches CONFIGURE_DEPENDS
+            "${OLLAMA_LLAMA_CPP_COMPAT_DIR}/*.patch")
         ExternalProject_Add(ollama-llama-cpp-source
             GIT_REPOSITORY "https://github.com/ggml-org/llama.cpp.git"
             GIT_TAG ${OLLAMA_LLAMA_CPP_GIT_TAG}
@@ -186,6 +188,9 @@ else()
             PATCH_COMMAND ${OLLAMA_LLAMA_CPP_COMPAT_PATCH_COMMAND}
             USES_TERMINAL_DOWNLOAD TRUE
             USES_TERMINAL_PATCH TRUE)
+        ExternalProject_Add_StepDependencies(ollama-llama-cpp-source patch
+            "${CMAKE_SOURCE_DIR}/cmake/apply-git-patches.cmake"
+            ${_ollama_llama_compat_patches})
     endif()
 endif()
 
