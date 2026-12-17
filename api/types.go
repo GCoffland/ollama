@@ -1107,6 +1107,8 @@ type ProcessModelResponse struct {
 	KVUtilization     float64 `json:"kv_utilization"`
 	RadixCachedTokens int     `json:"radix_cached_tokens,omitempty"`
 	RadixHitTokens    uint64  `json:"radix_hit_tokens,omitempty"`
+	L2HitTokens       uint64  `json:"l2_hit_tokens,omitempty"`
+	L2CachedBytes     uint64  `json:"l2_cached_bytes,omitempty"`
 	SplitMode         string  `json:"split_mode,omitempty"`
 }
 

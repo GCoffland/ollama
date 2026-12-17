@@ -3,13 +3,21 @@ package server
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
@@ -92,10 +100,84 @@ func schedulingMetaFromContext(ctx context.Context) requestSchedMeta {
 // RuntimeAdminConfig represents live-reloadable scheduler parameters exposed via
 // SIGHUP and localhost-only GET/POST /api/admin/config.
 type RuntimeAdminConfig struct {
-	GPUOnly             *bool   `json:"gpu_only,omitempty"`
-	MaxReplicasPerModel *int    `json:"max_replicas_per_model,omitempty"`
-	KVVRAMBudget        *string `json:"kv_vram_budget,omitempty"`
-	SplitMode           *string `json:"split_mode,omitempty"`
+	GPUOnly             *bool    `json:"gpu_only,omitempty"`
+	MaxReplicasPerModel *int     `json:"max_replicas_per_model,omitempty"`
+	KVVRAMBudget        *string  `json:"kv_vram_budget,omitempty"`
+	SplitMode           *string  `json:"split_mode,omitempty"`
+	HostKVCacheGB       *float64 `json:"host_kv_cache_gb,omitempty"`
+}
+
+func initHostKVCacheStoreDir() (dir string, owned bool) {
+	if custom := strings.TrimSpace(os.Getenv("OLLAMA_HOST_KV_CACHE_DIR")); custom != "" {
+		_ = os.MkdirAll(custom, 0o700)
+		return custom, false
+	}
+
+	baseDir := os.TempDir()
+	if runtime.GOOS == "linux" {
+		if st, err := os.Stat("/dev/shm"); err == nil && st.IsDir() {
+			baseDir = "/dev/shm"
+		}
+	}
+
+	uid := os.Getuid()
+	pid := os.Getpid()
+	prefix := fmt.Sprintf("ollama-l2-kv-%d-", uid)
+
+	// Best-effort reap of orphaned per-daemon L2 directories left behind by dead PIDs.
+	if runtime.GOOS != "windows" {
+		if entries, err := os.ReadDir(baseDir); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() || !strings.HasPrefix(ent.Name(), prefix) {
+					continue
+				}
+				pidStr := strings.TrimPrefix(ent.Name(), prefix)
+				ownerPID, err := strconv.Atoi(pidStr)
+				if err != nil || ownerPID <= 0 || ownerPID == pid {
+					continue
+				}
+				if proc, err := os.FindProcess(ownerPID); err == nil {
+					if sigErr := proc.Signal(syscall.Signal(0)); errors.Is(sigErr, os.ErrProcessDone) {
+						_ = os.RemoveAll(filepath.Join(baseDir, ent.Name()))
+					}
+				}
+			}
+		}
+	}
+
+	dir = filepath.Join(baseDir, fmt.Sprintf("%s%d", prefix, pid))
+	return dir, true
+}
+
+func (s *Scheduler) HostKVCacheDir() string {
+	s.cfgMu.RLock()
+	dir := s.hostKVCacheDir
+	s.cfgMu.RUnlock()
+	if dir != "" {
+		return dir
+	}
+	d, _ := initHostKVCacheStoreDir()
+	return d
+}
+
+// HostKVCacheBytes returns the active Host-RAM L2 KV-cache byte budget and whether
+// an explicit override or OLLAMA_HOST_KV_CACHE_GB setting is active.
+func (s *Scheduler) HostKVCacheBytes() (uint64, bool) {
+	s.cfgMu.RLock()
+	override := s.hostKVCacheBytesOverride
+	s.cfgMu.RUnlock()
+	if override != nil {
+		return *override, true
+	}
+	raw := strings.TrimSpace(envconfig.HostKVCacheGB())
+	if raw == "" {
+		return 0, false
+	}
+	b, err := llm.ParseHostKVCacheBytes(raw)
+	if err != nil {
+		return 0, false
+	}
+	return b, true
 }
 
 func ValidateSplitMode(raw string) (string, error) {
@@ -160,11 +242,14 @@ func (s *Scheduler) CurrentAdminConfig() RuntimeAdminConfig {
 	s.cfgMu.RUnlock()
 	kvBudget := s.KVVRAMBudget()
 	splitMode := s.SplitMode()
+	hostBytes, _ := s.HostKVCacheBytes()
+	hostGB := float64(hostBytes) / float64(format.GibiByte)
 	return RuntimeAdminConfig{
 		GPUOnly:             &gpuOnly,
 		MaxReplicasPerModel: &maxRep,
 		KVVRAMBudget:        &kvBudget,
 		SplitMode:           &splitMode,
+		HostKVCacheGB:       &hostGB,
 	}
 }
 
@@ -179,6 +264,15 @@ func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminCon
 	}
 	if update.MaxReplicasPerModel != nil && *update.MaxReplicasPerModel < 0 {
 		return RuntimeAdminConfig{}, fmt.Errorf("max_replicas_per_model must be >= 0")
+	}
+	var validatedHostBytes *uint64
+	if update.HostKVCacheGB != nil {
+		gb := *update.HostKVCacheGB
+		if math.IsNaN(gb) || math.IsInf(gb, 0) || gb < 0 {
+			return RuntimeAdminConfig{}, fmt.Errorf("host_kv_cache_gb must be a non-negative number")
+		}
+		b := uint64(gb * float64(format.GibiByte))
+		validatedHostBytes = &b
 	}
 
 	s.cfgMu.Lock()
@@ -198,6 +292,10 @@ func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminCon
 		v := *validatedSplit
 		s.splitModeOverride = &v
 	}
+	if validatedHostBytes != nil {
+		v := *validatedHostBytes
+		s.hostKVCacheBytesOverride = &v
+	}
 	s.cfgMu.Unlock()
 
 	s.notifySchedulerWake()
@@ -206,12 +304,13 @@ func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminCon
 
 func (s *Scheduler) ReloadFromServerConfig() {
 	envconfig.ReloadServerConfig()
-	gpuOnly, maxRep, kvBudget, splitMode := envconfig.ServerRuntimeOverrides()
+	gpuOnly, maxRep, kvBudget, splitMode, hostGB := envconfig.ServerRuntimeOverrides()
 	update := RuntimeAdminConfig{
 		GPUOnly:             gpuOnly,
 		MaxReplicasPerModel: maxRep,
 		KVVRAMBudget:        kvBudget,
 		SplitMode:           splitMode,
+		HostKVCacheGB:       hostGB,
 	}
 	if _, err := s.ApplyAdminConfig(update); err != nil {
 		return
@@ -570,6 +669,8 @@ func (runner *runnerRef) applyKVPagedStatsLocked(st llm.KVPagedStats) {
 	runner.kvUsedTokens = st.UsedTokens
 	runner.kvRadixCachedTokens = st.RadixCachedPages * max(st.PageSize, llm.PagedKVBlockSize)
 	runner.kvRadixHitTokens = st.RadixHitTokens
+	runner.kvL2HitTokens = st.L2HitTokens
+	runner.kvL2CachedBytes = st.L2CachedBytes
 	runner.kvLiveTelemetry = true
 }
 

@@ -2921,6 +2921,8 @@ func (s *Server) PsHandler(c *gin.Context) {
 			KVUtilization:     kvUtil,
 			RadixCachedTokens: v.radixCachedTokens,
 			RadixHitTokens:    v.radixHitTokens,
+			L2HitTokens:       v.l2HitTokens,
+			L2CachedBytes:     v.l2CachedBytes,
 			SplitMode:         v.splitMode,
 		}
 
