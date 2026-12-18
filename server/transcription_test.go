@@ -226,7 +226,7 @@ func audioTestServerFunc(t *testing.T, name, renderer string, audioInput bool, r
 			finishedReqCh:   make(chan *LlmRequest, 1),
 			expiredCh:       make(chan *runnerRef, 1),
 			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
+			loaded:          make(map[string][]*runnerRef),
 			newServerFn:     newMockServer(&mock),
 			getGpuFn:        getGpuFn,
 			getSystemInfoFn: getSystemInfoFn,

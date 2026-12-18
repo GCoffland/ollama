@@ -239,6 +239,25 @@ func normalizeRunner(runner string) (string, error) {
 	}
 }
 
+func extractNumPredictHint(opts map[string]any) int {
+	if len(opts) == 0 {
+		return 0
+	}
+	switch v := opts["num_predict"].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n)
+		}
+	}
+	return 0
+}
+
 // scheduleRunner schedules a runner after validating inputs such as capabilities and model options.
 // It returns the allocated runner, model instance, and consolidated options if successful and error otherwise.
 func (s *Server) scheduleRunner(ctx context.Context, name, selectedRunner string, caps []model.Capability, requestOpts map[string]any, keepAlive *api.Duration, shift *bool) (llm.LlamaServer, *Model, *api.Options, error) {
@@ -552,7 +571,34 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
-	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, req.Options, req.KeepAlive, req.Shift)
+	var genPrefixBuilder strings.Builder
+	maxSampleBytes := prefixHashChunkBytes * maxPrefixChunks
+	appendBounded := func(part string) {
+		if part == "" || genPrefixBuilder.Len() >= maxSampleBytes {
+			return
+		}
+		rem := maxSampleBytes - genPrefixBuilder.Len()
+		if len(part) > rem {
+			genPrefixBuilder.WriteString(part[:rem])
+		} else {
+			genPrefixBuilder.WriteString(part)
+		}
+	}
+	appendBounded(req.System)
+	appendBounded("\n")
+	appendBounded(req.Prompt)
+	totalGenBytes := len(req.System) + len(req.Prompt) + len(req.Suffix)
+	if len(req.Format) > 0 {
+		totalGenBytes += len(req.Format)
+	}
+	genSchedCtx := WithRequestSchedulingMetaFull(
+		c.Request.Context(),
+		ParseRequestPriority(c.GetHeader("X-Ollama-Priority")),
+		genPrefixBuilder.String(),
+		totalGenBytes,
+		extractNumPredictHint(req.Options),
+	)
+	r, m, opts, err := s.scheduleRunnerForModel(genSchedCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q does not support generate", req.Model)})
 		return
@@ -2467,6 +2513,8 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 
 	// Inference
 	r.GET("/api/ps", s.PsHandler)
+	r.GET("/api/admin/config", s.GetAdminConfigHandler)
+	r.POST("/api/admin/config", s.UpdateAdminConfigHandler)
 	r.POST("/api/generate", s.withInferenceRequestLogging("/api/generate", s.GenerateHandler)...)
 	r.POST("/api/chat", s.withInferenceRequestLogging("/api/chat", s.ChatHandler)...)
 	r.POST("/api/embed", s.EmbedHandler)
@@ -2572,6 +2620,8 @@ func Serve(ln net.Listener) error {
 	schedCtx, schedDone := context.WithCancel(ctx)
 	sched := InitScheduler(schedCtx)
 	s.sched = sched
+	s.ReloadRuntimeConfig()
+	registerReloadSignal(ctx, s.ReloadRuntimeConfig)
 	s.modelCaches.Start(ctx)
 
 	slog.Info(fmt.Sprintf("Listening on %s (version %s)", ln.Addr(), version.Version))
@@ -2893,6 +2943,11 @@ func (s *Server) PsHandler(c *gin.Context) {
 			contextLength = 0
 		}
 
+		var kvUtil float64
+		if v.kvTotalTokens > 0 {
+			kvUtil = float64(v.kvUsedTokens) / float64(v.kvTotalTokens)
+		}
+
 		mr := api.ProcessModelResponse{
 			Model:         displayName,
 			Name:          displayName,
@@ -2903,17 +2958,72 @@ func (s *Server) PsHandler(c *gin.Context) {
 			ExpiresAt:     v.expiresAt,
 			ContextLength: contextLength,
 			Runner:        runner,
+			ReplicaID:     v.replicaID,
+			GPUs:          v.gpus,
+			InFlight:      v.inFlight,
+			KVTotalTokens:     v.kvTotalTokens,
+			KVUsedTokens:      v.kvUsedTokens,
+			KVFreeTokens:      v.kvFreeTokens,
+			KVUtilization:     kvUtil,
+			RadixCachedTokens: v.radixCachedTokens,
+			RadixHitTokens:    v.radixHitTokens,
+			L2HitTokens:       v.l2HitTokens,
+			L2CachedBytes:     v.l2CachedBytes,
+			SplitMode:         v.splitMode,
 		}
 
 		models = append(models, mr)
 	}
 
 	slices.SortStableFunc(models, func(i, j api.ProcessModelResponse) int {
-		// longest duration remaining listed first
-		return cmp.Compare(j.ExpiresAt.Unix(), i.ExpiresAt.Unix())
+		// longest duration remaining listed first, then replica ID ascending
+		if c := cmp.Compare(j.ExpiresAt.Unix(), i.ExpiresAt.Unix()); c != 0 {
+			return c
+		}
+		return cmp.Compare(i.ReplicaID, j.ReplicaID)
 	})
 
 	c.JSON(http.StatusOK, api.ProcessResponse{Models: models})
+}
+
+func (s *Server) ReloadRuntimeConfig() {
+	if s.sched != nil {
+		s.sched.ReloadFromServerConfig()
+	}
+}
+
+func (s *Server) GetAdminConfigHandler(c *gin.Context) {
+	if !isLoopbackRemoteAddr(c.Request.RemoteAddr) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin config endpoint is restricted to localhost"})
+		return
+	}
+	if s.sched == nil {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "scheduler not initialized"})
+		return
+	}
+	c.JSON(http.StatusOK, s.sched.CurrentAdminConfig())
+}
+
+func (s *Server) UpdateAdminConfigHandler(c *gin.Context) {
+	if !isLoopbackRemoteAddr(c.Request.RemoteAddr) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin config endpoint is restricted to localhost"})
+		return
+	}
+	if s.sched == nil {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "scheduler not initialized"})
+		return
+	}
+	var req RuntimeAdminConfig
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	updated, err := s.sched.ApplyAdminConfig(req)
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, updated)
 }
 
 func toolCallId() string {
@@ -3299,7 +3409,42 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 	}
 
-	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, req.Options, req.KeepAlive, req.Shift)
+	var chatPrefixBuilder strings.Builder
+	maxSampleBytes := prefixHashChunkBytes * maxPrefixChunks
+	totalChatBytes := 0
+	for _, msg := range req.Messages {
+		totalChatBytes += len(msg.Role) + len(msg.Content) + len(msg.Thinking) + 2
+		for _, tc := range msg.ToolCalls {
+			totalChatBytes += len(tc.Function.Name) + 64
+		}
+		if chatPrefixBuilder.Len() < maxSampleBytes {
+			chatPrefixBuilder.WriteString(msg.Role)
+			chatPrefixBuilder.WriteByte(':')
+			rem := maxSampleBytes - chatPrefixBuilder.Len()
+			if len(msg.Content) > rem {
+				chatPrefixBuilder.WriteString(msg.Content[:rem])
+			} else {
+				chatPrefixBuilder.WriteString(msg.Content)
+				chatPrefixBuilder.WriteByte('\n')
+			}
+		}
+	}
+	if len(req.Format) > 0 {
+		totalChatBytes += len(req.Format)
+	}
+	if len(req.Tools) > 0 {
+		if toolBytes, err := json.Marshal(req.Tools); err == nil {
+			totalChatBytes += len(toolBytes)
+		}
+	}
+	chatSchedCtx := WithRequestSchedulingMetaFull(
+		c.Request.Context(),
+		ParseRequestPriority(c.GetHeader("X-Ollama-Priority")),
+		chatPrefixBuilder.String(),
+		totalChatBytes,
+		extractNumPredictHint(req.Options),
+	)
+	r, m, opts, err := s.scheduleRunnerForModel(chatSchedCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q does not support chat", req.Model)})
 		return
@@ -3708,6 +3853,13 @@ func handleScheduleError(c *gin.Context, name string, err error) {
 // scheduleError keeps native and OpenAI-compatible endpoints consistent while
 // allowing each to use its own error response format.
 func scheduleError(name string, err error) (int, string) {
+	var statusErr api.StatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode > 0 {
+		if statusErr.ErrorMessage != "" {
+			return statusErr.StatusCode, statusErr.ErrorMessage
+		}
+		return statusErr.StatusCode, statusErr.Error()
+	}
 	switch {
 	case errors.Is(err, errCapabilities), errors.Is(err, errRequired), errors.Is(err, manifest.ErrNoCompatibleManifest):
 		return http.StatusBadRequest, err.Error()

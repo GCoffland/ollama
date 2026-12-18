@@ -340,7 +340,7 @@ func TestSystemOneHandler(t *testing.T) {
 				ref.model.Store(req.model)
 				ref.modelKey = schedulerModelKey(req.model)
 				s.sched.loadedMu.Lock()
-				s.sched.loaded[ref.modelKey] = ref
+				s.sched.loaded[ref.modelKey] = []*runnerRef{ref}
 				s.sched.loadedMu.Unlock()
 				req.successCh <- ref
 				return false

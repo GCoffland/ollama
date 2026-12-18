@@ -81,9 +81,44 @@ type LlamaServerConfig struct {
 	DisableJinja         bool
 	ContextShift         bool
 	EnableMTP            bool
+	GPUOnly              bool
+	SplitMode            string
+	KVVRAMBudget         string
+	KVPoolTokens         int
+	HostKVCacheBytes     uint64
+	HostKVCacheSet       bool
+	HostKVCacheDir       string
 	ManifestDigest       string
 	DraftModelPath       string
 	DraftModelShardPaths []string
+}
+
+// KVPagedStats reports real-time block-paged KV pool & RadixAttention prefix-tree
+// telemetry returned by llama-server's /props endpoint.
+type KVPagedStats struct {
+	Paged                bool   `json:"paged"`
+	PageSize             int    `json:"page_size"`
+	TotalPages           int    `json:"total_pages"`
+	FreePages            int    `json:"free_pages"`
+	UsedPages            int    `json:"used_pages"`
+	PinnedPages          int    `json:"pinned_pages"`
+	EvictableRadixPages  int    `json:"evictable_radix_pages"`
+	RadixCachedPages     int    `json:"radix_cached_pages"`
+	RadixHitTokens       uint64 `json:"radix_hit_tokens"`
+	RecurrentCheckpoints int    `json:"recurrent_checkpoints"`
+	L2Enabled            bool   `json:"l2_enabled"`
+	L2HitTokens          uint64 `json:"l2_hit_tokens"`
+	L2WriteBlocks        uint64 `json:"l2_write_blocks"`
+	L2CachedBytes        uint64 `json:"l2_cached_bytes"`
+	TotalTokens          int    `json:"total_tokens"`
+	FreeTokens           int    `json:"free_tokens"`
+	UsedTokens           int    `json:"used_tokens"`
+}
+
+// KVPagedStatsProvider is an optional interface implemented by runners that expose
+// live block-paged KV & RadixTree telemetry.
+type KVPagedStatsProvider interface {
+	FetchKVPagedStats(ctx context.Context) (KVPagedStats, bool)
 }
 
 // IsLlamaCPP reports whether the server is backed by the llama.cpp

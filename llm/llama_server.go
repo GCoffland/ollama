@@ -27,6 +27,7 @@ import (
 	"image/png"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand"
 	"net"
 	"net/http"
@@ -47,6 +48,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/ml"
 )
@@ -203,9 +205,11 @@ type llamaServerLaunchConfig struct {
 	projectors           []string
 	mmprojMemory         uint64
 	modelLayers          uint64
+	hasHadamard          bool
 	adapters             []string
 	opts                 api.Options
 	numParallel          int
+	kvPoolTokens         int
 	kvCacheType          string
 	embedding            bool
 	decision             bool
@@ -214,6 +218,200 @@ type llamaServerLaunchConfig struct {
 	gpuLibs              []string
 	extraEnvs            map[string]string
 	forceNoMMProjOffload bool
+}
+
+const PagedKVBlockSize = 16
+
+// AlignPagedKVTokens rounds token capacity up to the 16-token physical page size.
+func AlignPagedKVTokens(tokens int) int {
+	if tokens <= PagedKVBlockSize {
+		return PagedKVBlockSize
+	}
+	rem := tokens % PagedKVBlockSize
+	if rem == 0 {
+		return tokens
+	}
+	return tokens + (PagedKVBlockSize - rem)
+}
+
+// ParseKVVRAMBudgetBytes parses OLLAMA_KV_VRAM_BUDGET / admin kv_vram_budget:
+//   - human bytes ("4GiB", "512MiB", "1073741824")
+//   - fraction in (0, 1] of assigned GPUs' free VRAM ("0.5", "0.85")
+//   - percentage in (0%, 100%] of assigned GPUs' free VRAM ("50%")
+func ParseKVVRAMBudgetBytes(raw string, gpus []ml.DeviceInfo) (uint64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+
+	var totalFree uint64
+	for _, g := range gpus {
+		if strings.EqualFold(g.Library, "cpu") {
+			continue
+		}
+		mem := g.FreeMemory
+		if mem == 0 || (g.TotalMemory > 0 && g.TotalMemory < mem) {
+			mem = g.TotalMemory
+		}
+		totalFree += mem
+	}
+
+	if strings.HasSuffix(s, "%") {
+		pct, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "%")), 64)
+		if err != nil || pct <= 0 || pct > 100 || totalFree == 0 {
+			return 0, false
+		}
+		return uint64(float64(totalFree) * (pct / 100.0)), true
+	}
+
+	// Fractional budget in (0.0, 1.0]
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		if f > 0 && f <= 1.0 {
+			if totalFree == 0 {
+				return 0, false
+			}
+			return uint64(float64(totalFree) * f), true
+		}
+		if f > 1.0 && !strings.ContainsAny(s, ".eE") {
+			if n, err := strconv.ParseUint(s, 10, 64); err == nil && n > 0 {
+				return n, true
+			}
+		}
+		return 0, false
+	}
+
+	// Human byte string (KiB/KB, MiB/MB, GiB/GB, TiB/TB)
+	lower := strings.ToLower(s)
+	type suffixUnit struct {
+		suf  string
+		mult uint64
+	}
+	units := []suffixUnit{
+		{"tib", 1024 * format.GibiByte},
+		{"tb", 1000 * format.GigaByte},
+		{"gib", format.GibiByte},
+		{"gb", format.GigaByte},
+		{"mib", format.MebiByte},
+		{"mb", format.MegaByte},
+		{"kib", format.KibiByte},
+		{"kb", format.KiloByte},
+		{"b", 1},
+	}
+	for _, u := range units {
+		if strings.HasSuffix(lower, u.suf) {
+			numPart := strings.TrimSpace(lower[:len(lower)-len(u.suf)])
+			val, err := strconv.ParseFloat(numPart, 64)
+			if err != nil || val <= 0 {
+				return 0, false
+			}
+			return uint64(val * float64(u.mult)), true
+		}
+	}
+
+	return 0, false
+}
+
+// ComputePagedKVTokensFromBudget converts a GPU KV byte budget into a 16-token aligned
+// unified KV pool size based on the model's attention layers, KV heads, head dim, and KV quantization type.
+// Accurately handles both standard transformers and hybrid architectures (e.g. Qwen3.5/Qwen3.8 Gated DeltaNet
+// with per-layer attention.head_count_kv arrays or full_attention_interval, and explicit key/value head lengths).
+func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetBytes uint64, minCtx int) int {
+	if f == nil || budgetBytes == 0 {
+		return 0
+	}
+	layers := f.KV().BlockCount()
+	if layers == 0 {
+		return 0
+	}
+
+	var headDim uint64
+	if f.KV().HeadCountMax() > 0 {
+		headDim = f.KV().EmbeddingLength() / f.KV().HeadCountMax()
+	}
+	keyLen := f.KV().Uint("attention.key_length")
+	if keyLen == 0 {
+		keyLen = headDim
+	}
+	valLen := f.KV().Uint("attention.value_length")
+	if valLen == 0 {
+		valLen = keyLen
+	}
+	if keyLen+valLen == 0 {
+		return 0
+	}
+
+	var totalLayerKVHeads uint64
+	var maxLayerKVHeads uint64
+	if kvArr := f.KV().KeyValue("attention.head_count_kv").Uints(); len(kvArr) > 0 {
+		for _, h := range kvArr {
+			totalLayerKVHeads += h
+			if h > maxLayerKVHeads {
+				maxLayerKVHeads = h
+			}
+		}
+	}
+	if totalLayerKVHeads == 0 {
+		kvHeads := f.KV().HeadCountKVMin()
+		if kvHeads == 0 {
+			_, kvMax := f.KV().KeyValue("attention.head_count_kv").UintOK()
+			if !kvMax {
+				kvHeads = 1
+			}
+		}
+		if kvHeads == 0 {
+			kvHeads = 1
+		}
+		maxLayerKVHeads = kvHeads
+		attnLayers := layers
+		if interval := f.KV().Uint("full_attention_interval"); interval > 1 && layers >= interval {
+			attnLayers = layers / interval
+		}
+		totalLayerKVHeads = attnLayers * kvHeads
+	}
+
+	// Bytes per single KV scalar element (default f16/bf16 = 2.0 bytes/elem)
+	bytesPerElem := 2.0
+	switch strings.ToLower(strings.TrimSpace(kvCacheType)) {
+	case "f32", "fp32":
+		bytesPerElem = 4.0
+	case "f16", "fp16", "bf16":
+		bytesPerElem = 2.0
+	case "f8_e4m3", "fp8", "q8_kv":
+		bytesPerElem = 1.0
+	case "q8_0":
+		bytesPerElem = 34.0 / 32.0 // 1.0625 bytes/elem
+	case "q5_1":
+		bytesPerElem = 24.0 / 32.0 // 0.75 bytes/elem
+	case "q5_0":
+		bytesPerElem = 22.0 / 32.0 // 0.6875 bytes/elem
+	case "q4_1":
+		bytesPerElem = 20.0 / 32.0 // 0.625 bytes/elem
+	case "q4_0", "iq4_nl":
+		bytesPerElem = 18.0 / 32.0 // 0.5625 bytes/elem
+	}
+
+	targetBytesPerToken := float64(totalLayerKVHeads*(keyLen+valLen)) * bytesPerElem
+	// Account for built-in Multi-Token Prediction (MTP) draft KV layers (allocated in f16 by ctx_dft) when present.
+	if nextNLayers := f.KV().Uint("nextn_predict_layers"); nextNLayers > 0 {
+		dftKVHeads := maxLayerKVHeads
+		if dftKVHeads == 0 {
+			dftKVHeads = max(totalLayerKVHeads/max(layers, 1), 1)
+		}
+		targetBytesPerToken += float64(nextNLayers*dftKVHeads*(keyLen+valLen)) * 2.0
+	}
+	bytesPerToken := uint64(math.Ceil(targetBytesPerToken))
+	if bytesPerToken == 0 {
+		return 0
+	}
+
+	tokens := int(budgetBytes / bytesPerToken)
+	if minCtx > 0 && tokens < minCtx {
+		tokens = minCtx
+	}
+	if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 && tokens > trainCtx {
+		tokens = trainCtx
+	}
+	return AlignPagedKVTokens(tokens)
 }
 
 func newLlamaServerHTTPClient() *http.Client {
@@ -388,6 +586,36 @@ func (s *llamaServerRunner) ContextLength() int {
 	return s.options.NumCtx
 }
 
+// FetchKVPagedStats queries live block-paged KV + RadixTree telemetry from llama-server's /props endpoint.
+func (s *llamaServerRunner) FetchKVPagedStats(ctx context.Context) (KVPagedStats, bool) {
+	if s.port <= 0 || s.HasExited() {
+		return KVPagedStats{}, false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/props", s.port), nil)
+	if err != nil {
+		return KVPagedStats{}, false
+	}
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return KVPagedStats{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return KVPagedStats{}, false
+	}
+
+	var payload struct {
+		KVCache *KVPagedStats `json:"kv_cache"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.KVCache == nil || !payload.KVCache.Paged {
+		return KVPagedStats{}, false
+	}
+	return *payload.KVCache, true
+}
+
 // FindLlamaServer locates the llama-server binary in lib/ollama/.
 // There is a single binary that dynamically loads GPU backends at runtime.
 func FindLlamaServer() (string, error) {
@@ -398,25 +626,13 @@ func FindLlamaServer() (string, error) {
 	return path, nil
 }
 
-// startLlamaServer spawns the upstream llama-server process with appropriate CLI flags.
-func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.Cmd, port int, err error) {
-	exe, err := FindLlamaServer()
-	if err != nil {
-		return nil, 0, err
+func buildLlamaServerCLIParams(launch llamaServerLaunchConfig, port int) []string {
+	kvTokens := launch.kvPoolTokens
+	if kvTokens <= 0 {
+		kvTokens = launch.opts.NumCtx * max(launch.numParallel, 1)
 	}
-
-	// Allocate a port
-	port = 0
-	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
-		var l *net.TCPListener
-		if l, err = net.ListenTCP("tcp", a); err == nil {
-			port = l.Addr().(*net.TCPAddr).Port
-			l.Close()
-		}
-	}
-	if port == 0 {
-		slog.Debug("ResolveTCPAddr failed, using random port")
-		port = rand.Intn(65535-49152) + 49152
+	if !launch.embedding {
+		kvTokens = AlignPagedKVTokens(kvTokens)
 	}
 
 	// Build CLI flags — minimal set, let llama-server auto-detect the rest
@@ -426,15 +642,18 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		"--host", "127.0.0.1",
 		"--no-webui",
 		"--offline",
-		"-c", strconv.Itoa(launch.opts.NumCtx * launch.numParallel),
+		"-c", strconv.Itoa(kvTokens),
 	}
 	// The questions of a decision request share their prompt only while they
-	// run in parallel slots. Their prompts rarely repeat across requests, and
-	// at trace verbosity llama-server logs its whole prompt cache after each one.
+	// run in parallel slots. For completion models, enable --kv-unified so all
+	// concurrent slots share the 16-token block-paged KV pool and global LRU RadixTree
+	// zero-copy without static contiguous per-slot KV partitioning.
 	if launch.decision {
 		params = append(params, "-np", "16", "--kv-unified", "--cache-ram", "0")
+	} else if launch.embedding {
+		params = append(params, "-np", strconv.Itoa(max(launch.numParallel, 1)))
 	} else {
-		params = append(params, "-np", strconv.Itoa(launch.numParallel))
+		params = append(params, "-np", strconv.Itoa(max(launch.numParallel, 1)), "--kv-unified", "--cache-ram", "0")
 	}
 	params = appendLlamaServerLogArgs(params)
 	params = appendJinjaArgs(params, launch.config)
@@ -460,15 +679,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	params = appendBatchArgs(params, launch.opts, launch.embedding, launch.numParallel)
 
-	// GPU layer offloading — only pass if user explicitly set it (non-default).
-	// Default behavior: let llama-server auto-detect via -ngl auto.
-	if launch.opts.NumGPU > 0 {
-		params = append(params, "-ngl", strconv.Itoa(launch.opts.NumGPU))
-	} else if launch.opts.NumGPU == 0 {
-		// Explicit 0 means CPU only
-		params = append(params, "-ngl", "0")
-	}
-	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
+	params = appendGPUOffloadArgs(params, launch)
 
 	// Thread count — only pass if user explicitly set it.
 	// Default behavior: let llama-server auto-detect.
@@ -476,9 +687,34 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		params = append(params, "-t", strconv.Itoa(launch.opts.NumThread))
 	}
 
-	params = appendMainGPUArgs(params, launch.opts)
+	params = appendSplitModeArgs(params, launch)
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
+	return params
+}
+
+// startLlamaServer spawns the upstream llama-server process with appropriate CLI flags.
+func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.Cmd, port int, err error) {
+	exe, err := FindLlamaServer()
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// Allocate a port
+	port = 0
+	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
+		var l *net.TCPListener
+		if l, err = net.ListenTCP("tcp", a); err == nil {
+			port = l.Addr().(*net.TCPAddr).Port
+			l.Close()
+		}
+	}
+	if port == 0 {
+		slog.Debug("ResolveTCPAddr failed, using random port")
+		port = rand.Intn(65535-49152) + 49152
+	}
+
+	params := buildLlamaServerCLIParams(launch, port)
 
 	// Set up library paths for GPU backend discovery
 	cmd = exec.Command(exe, params...)
@@ -727,12 +963,227 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 	return params
 }
 
+func appendGPUOffloadArgs(params []string, launch llamaServerLaunchConfig) []string {
+	if launch.opts.NumGPU > 0 {
+		params = append(params, "-ngl", strconv.Itoa(launch.opts.NumGPU))
+		if launch.config.GPUOnly {
+			params = append(params, "--fit", "off")
+		}
+		return params
+	}
+	if launch.opts.NumGPU == 0 {
+		return append(params, "-ngl", "0")
+	}
+	if launch.config.GPUOnly {
+		return append(params, "-ngl", "all", "--fit", "off")
+	}
+	return params
+}
+
 func appendMainGPUArgs(params []string, opts api.Options) []string {
 	if opts.MainGPU == nil {
 		return params
 	}
 
 	return append(params, "--split-mode", "none", "--main-gpu", strconv.Itoa(*opts.MainGPU))
+}
+
+var unsupportedTensorParallelArches = map[string]bool{
+	"apertus":        true,
+	"clover_moe":     true,
+	"zaya1":          true,
+	"grok":           true,
+	"mpt":            true,
+	"bloom":          true,
+	"jais":           true,
+	"refact":         true,
+	"plamo2":         true,
+	"minicpm3":       true,
+	"gemma3n":        true,
+	"mamba":          true,
+	"mamba2":         true,
+	"jamba":          true,
+	"falcon_h1":      true,
+	"inkling2":       true,
+	"inkling2_loop":  true,
+	"olmo2":          true,
+	"olmoe":          true,
+	"deepseek2":      true,
+	"deepseek32":     true,
+	"hy_v4":          true,
+	"hy_v4_flash":    true,
+	"dots3note":      true,
+	"xing4_0":        true,
+	"glm_dsa":        true,
+	"bitnet":         true,
+	"t5":             true,
+	"cohere_asr_v2":  true,
+	"nemotron_h":     true,
+	"nemotron_h_moe": true,
+	"granite_hybrid": true,
+	"minimax_01":     true,
+	"minimax_m2":     true,
+	"minimax_m3":     true,
+	"mistral4":       true,
+	"mistral_large4": true,
+	"mellum":         true,
+	"flint":          true,
+	"laguna":         true,
+	"kimi_linear":    true,
+	"bailingmoe3":    true,
+	"kimi_k3":        true,
+	"kimi_k31":       true,
+	"raon1_mini":     true,
+	"qwen3tts":       true,
+	"limite":         true,
+}
+
+// SupportsTensorParallelArch reports whether llama.cpp's meta-backend Tensor Parallelism
+// (--split-mode tensor) supports the given GGUF architecture.
+func SupportsTensorParallelArch(arch string, hasHadamard bool) bool {
+	if hasHadamard {
+		return false
+	}
+	a := strings.ToLower(strings.TrimSpace(arch))
+	if a == "" || a == "unknown" {
+		return true
+	}
+	return !unsupportedTensorParallelArches[a]
+}
+
+func virtualCUDADevicesCount() int {
+	raw := strings.TrimSpace(os.Getenv("GGML_CUDA_DEVICES"))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 2 {
+		return 0
+	}
+	return n
+}
+
+func nonCPUGPUs(gpus []ml.DeviceInfo) []ml.DeviceInfo {
+	var out []ml.DeviceInfo
+	for _, g := range gpus {
+		if !strings.EqualFold(g.Library, "cpu") {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// AreGPUsTensorParallelCapable checks whether a multi-GPU set supports native Tensor Parallelism.
+// When requireP2P is true ("auto" mode), also requires discrete homogeneous GPUs without explicit P2P disablement
+// and reasonably balanced VRAM capacities (maxTotal <= 2 * minTotal).
+func AreGPUsTensorParallelCapable(gpus []ml.DeviceInfo, requireP2P bool) bool {
+	devs := nonCPUGPUs(gpus)
+	if len(devs) == 0 {
+		return false
+	}
+	if len(devs) == 1 {
+		if virtualCUDADevicesCount() < 2 {
+			return false
+		}
+		lib := strings.ToLower(devs[0].Library)
+		return lib == "rocm" || lib == "cuda"
+	}
+
+	baseLib := strings.ToLower(strings.TrimSpace(devs[0].Library))
+	if baseLib != "rocm" && baseLib != "cuda" && baseLib != "vulkan" {
+		return false
+	}
+
+	var minTotal, maxTotal uint64
+	for _, g := range devs {
+		if !strings.EqualFold(g.Library, baseLib) {
+			return false
+		}
+		if requireP2P {
+			if g.Integrated {
+				return false
+			}
+			if g.P2PCapable != nil && !*g.P2PCapable {
+				return false
+			}
+			if g.TotalMemory > 0 {
+				if minTotal == 0 || g.TotalMemory < minTotal {
+					minTotal = g.TotalMemory
+				}
+				if g.TotalMemory > maxTotal {
+					maxTotal = g.TotalMemory
+				}
+			}
+		}
+	}
+	if requireP2P && minTotal > 0 && maxTotal > minTotal*2 {
+		return false
+	}
+	return true
+}
+
+// ResolveMultiGPUSplitMode selects "cpu", "single", "tp" (--split-mode tensor), or "layer" (--split-mode layer).
+func ResolveMultiGPUSplitMode(configuredMode, modelArch string, hasHadamard bool, gpus []ml.DeviceInfo, embedding, fullOffload bool) string {
+	devs := nonCPUGPUs(gpus)
+	if len(devs) == 0 {
+		return "cpu"
+	}
+	mode := strings.ToLower(strings.TrimSpace(configuredMode))
+	if len(devs) == 1 && !(mode == "tp" && virtualCUDADevicesCount() >= 2) {
+		return "single"
+	}
+	if !fullOffload || embedding || !SupportsTensorParallelArch(modelArch, hasHadamard) || LlamaServerFlashAttention(devs) == ml.FlashAttentionDisabled {
+		return "layer"
+	}
+	switch mode {
+	case "layer":
+		return "layer"
+	case "tp":
+		if AreGPUsTensorParallelCapable(devs, false) {
+			return "tp"
+		}
+		return "layer"
+	default: // "auto" or ""
+		if AreGPUsTensorParallelCapable(devs, true) {
+			return "tp"
+		}
+		return "layer"
+	}
+}
+
+func ensureCLIArgValue(params []string, flag, value string) []string {
+	idx := slices.Index(params, flag)
+	if idx >= 0 && idx+1 < len(params) {
+		params[idx+1] = value
+		return params
+	}
+	return append(params, flag, value)
+}
+
+func appendSplitModeArgs(params []string, launch llamaServerLaunchConfig) []string {
+	if launch.opts.MainGPU != nil {
+		return appendMainGPUArgs(params, launch.opts)
+	}
+	if launch.opts.NumGPU == 0 {
+		return params
+	}
+	fullOffload := launch.config.GPUOnly || launch.opts.NumGPU < 0 || (launch.modelLayers > 0 && uint64(launch.opts.NumGPU) >= launch.modelLayers)
+	resolved := ResolveMultiGPUSplitMode(launch.config.SplitMode, launch.modelArch, launch.hasHadamard, launch.gpus, launch.embedding, fullOffload)
+	switch resolved {
+	case "tp":
+		params = ensureCLIArgValue(params, "-fa", "on")
+		if !slices.Contains(params, "-ngl") {
+			params = append(params, "-ngl", "all")
+		}
+		if !slices.Contains(params, "--fit") {
+			params = append(params, "--fit", "off")
+		}
+		return append(params, "--split-mode", "tensor")
+	case "layer":
+		return append(params, "--split-mode", "layer")
+	default:
+		return params
+	}
 }
 
 func appendMMProjArgs(params []string, launch llamaServerLaunchConfig) []string {
@@ -750,7 +1201,7 @@ func appendMMProjArgs(params []string, launch llamaServerLaunchConfig) []string 
 }
 
 func (launch llamaServerLaunchConfig) mmprojOffloadDisabled() (bool, string) {
-	if launch.requiresMMProjGPUOffload() {
+	if launch.config.GPUOnly || launch.requiresMMProjGPUOffload() {
 		return false, ""
 	}
 	if launch.forceNoMMProjOffload {
@@ -789,20 +1240,66 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 	return false, ""
 }
 
+// ParseHostKVCacheBytes parses OLLAMA_HOST_KV_CACHE_GB (float GiB, e.g. "16", "0.5", "0")
+// into an exact byte budget. Empty or "0" returns 0 (disabled).
+func ParseHostKVCacheBytes(rawGB string) (uint64, error) {
+	s := strings.TrimSpace(rawGB)
+	if s == "" {
+		return 0, nil
+	}
+	// Strip optional trailing "GB" / "GiB" suffix if a user supplied one.
+	lower := strings.ToLower(s)
+	for _, suf := range []string{"gib", "gb", "g"} {
+		if strings.HasSuffix(lower, suf) {
+			s = strings.TrimSpace(s[:len(s)-len(suf)])
+			break
+		}
+	}
+	gb, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(gb) || math.IsInf(gb, 0) || gb < 0 {
+		return 0, fmt.Errorf("invalid host_kv_cache_gb %q: must be a non-negative number of GiB", rawGB)
+	}
+	if gb == 0 {
+		return 0, nil
+	}
+	return uint64(gb * float64(format.GibiByte)), nil
+}
+
+func (launch llamaServerLaunchConfig) applyHostKVCacheEnvs(base map[string]string) map[string]string {
+	needHostBytes := launch.config.HostKVCacheSet || launch.config.HostKVCacheBytes > 0
+	needHostDir := strings.TrimSpace(launch.config.HostKVCacheDir) != ""
+	needDigest := strings.TrimSpace(launch.config.ManifestDigest) != ""
+	if !needHostBytes && !needHostDir && !needDigest {
+		return base
+	}
+	envs := cloneStringMap(base)
+	if needHostBytes {
+		envs["OLLAMA_HOST_KV_CACHE_BYTES"] = strconv.FormatUint(launch.config.HostKVCacheBytes, 10)
+	}
+	if needHostDir {
+		envs["OLLAMA_HOST_KV_CACHE_DIR"] = strings.TrimSpace(launch.config.HostKVCacheDir)
+	}
+	if needDigest {
+		envs["OLLAMA_MODEL_DIGEST"] = strings.TrimSpace(launch.config.ManifestDigest)
+	}
+	return envs
+}
+
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
+	baseEnvs := launch.applyHostKVCacheEnvs(launch.extraEnvs)
 	pad, ok := launch.mmprojFitTargetMiB()
 	if !ok {
-		return launch.extraEnvs
+		return baseEnvs
 	}
 
-	if existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
+	if existing, ok := baseEnvs[llamaArgFitTargetEnv]; ok {
 		existingTarget, err := strconv.ParseUint(existing, 10, 64)
 		if err != nil {
 			slog.Warn("invalid llama-server fit target", "env", llamaArgFitTargetEnv, "value", existing, "error", err)
-			return launch.extraEnvs
+			return baseEnvs
 		}
 
-		envs := cloneStringMap(launch.extraEnvs)
+		envs := cloneStringMap(baseEnvs)
 		envs[llamaArgFitTargetEnv] = strconv.FormatUint(existingTarget+pad, 10)
 		return envs
 	}
@@ -810,10 +1307,10 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
 		// Preserve an inherited user override. SetupLlamaServerCommandEnv
 		// will pass it through unless extraEnvs overrides it.
-		return launch.extraEnvs
+		return baseEnvs
 	}
 
-	envs := cloneStringMap(launch.extraEnvs)
+	envs := cloneStringMap(baseEnvs)
 	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
 	return envs
 }
@@ -1030,9 +1527,11 @@ func NewLlamaServerRunner(
 		projectors:   slices.Clone(splitModel.projectors),
 		mmprojMemory: mmprojMemory,
 		modelLayers:  f.KV().BlockCount() + 1,
+		hasHadamard:  f.KV().Bool("prism.hadamard"),
 		adapters:     slices.Clone(adapters),
 		opts:         opts,
 		numParallel:  numParallel,
+		kvPoolTokens: config.KVPoolTokens,
 		kvCacheType:  kvCacheType,
 		embedding:    isEmbedding,
 		decision:     decisionType != "",
@@ -1166,6 +1665,11 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 		slog.Debug("split GGUF alias cleanup deferred until runner shutdown", "error", err)
 	}
 
+	if err := s.verifyGPUOnlyLoad(); err != nil {
+		_ = s.stopProcess()
+		return nil, err
+	}
+
 	// Verify that buffer size parsing captured GPU allocations.
 	// If parsing failed (e.g., llama-server log format changed), warn so the
 	// issue is visible in logs when users report problems.
@@ -1209,7 +1713,41 @@ func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, erro
 	return true, nil
 }
 
+func (s *llamaServerRunner) verifyGPUOnlyLoad() error {
+	if !s.launch.config.GPUOnly {
+		return nil
+	}
+	s.memoryMu.RLock()
+	totalLayers := s.totalLayers
+	gpuLayers := s.gpuLayers
+	overflow := s.gpuLayerOverflow
+	memTotal := s.memTotal
+	memGPU := s.memGPU
+	s.memoryMu.RUnlock()
+
+	if overflow > 0 || (totalLayers > 0 && gpuLayers < totalLayers) {
+		var freeVRAM uint64
+		for _, g := range s.gpus {
+			freeVRAM += g.FreeMemory
+		}
+		return api.StatusError{
+			StatusCode: http.StatusInsufficientStorage,
+			ErrorMessage: fmt.Sprintf(
+				"OLLAMA_GPU_ONLY: partial CPU offload detected (%d/%d layers on GPU, %d overflowing; required VRAM: %s, allocated GPU VRAM: %s, available GPU VRAM: %s)",
+				gpuLayers, totalLayers, overflow,
+				format.HumanBytes2(memTotal),
+				format.HumanBytes2(memGPU),
+				format.HumanBytes2(freeVRAM),
+			),
+		}
+	}
+	return nil
+}
+
 func (s *llamaServerRunner) shouldRetryMMProjCPUOffload(err error) bool {
+	if s.launch.config.GPUOnly {
+		return false
+	}
 	if err == nil || s.mmprojOffloadOOMRetried || !IsOutOfMemory(err) || len(s.launch.projectors) == 0 {
 		return false
 	}
@@ -2854,7 +3392,7 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	infos := make([]ml.DeviceInfo, len(s.gpus))
 	for i, gpu := range s.gpus {
 		infos[i] = gpu
-		used := s.vramByDevice[gpu.Name]
+		used := s.resolvedDeviceVRAMLocked(gpu, i)
 
 		// Our accounting: total minus what we allocated
 		var accountedFree uint64
@@ -2990,11 +3528,37 @@ var (
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
 )
 
+func parseMetaBackendDevices(name string) ([]string, bool) {
+	if !strings.HasPrefix(name, "Meta(") || !strings.HasSuffix(name, ")") {
+		return nil, false
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(name, "Meta("), ")")
+	if inner == "" {
+		return nil, false
+	}
+	parts := strings.Split(inner, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out, len(out) > 0
+}
+
 // isGPUBuffer returns true if the backend buffer name represents GPU memory.
-// CPU, BLAS, and host-pinned buffers (*_Host) are not GPU memory.
-// Device-mapped buffers (e.g., MTL0_Mapped) ARE GPU memory — they're model
-// weights in device-accessible memory. Only CPU_Mapped is CPU memory.
+// CPU, BLAS, and host-pinned buffers (*_Host, Meta(*_Host,...)) are not GPU memory.
+// Device-mapped buffers (e.g., MTL0_Mapped) and Meta(ROCm0,ROCm1) TP buffers ARE GPU memory.
 func isGPUBuffer(name string) bool {
+	if members, ok := parseMetaBackendDevices(name); ok {
+		for _, m := range members {
+			if isGPUBuffer(m) {
+				return true
+			}
+		}
+		return false
+	}
 	if name == "CPU" || name == "BLAS" || strings.HasPrefix(name, "CPU_") {
 		return false
 	}
@@ -3087,7 +3651,27 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 		}
 		if isGPUBuffer(key.backend) {
 			gpu += buffer.bytes
-			byDevice[deviceName(key.backend)] += buffer.bytes
+			if members, ok := parseMetaBackendDevices(key.backend); ok {
+				var gpuMembers []string
+				for _, m := range members {
+					if isGPUBuffer(m) {
+						gpuMembers = append(gpuMembers, deviceName(m))
+					}
+				}
+				if len(gpuMembers) > 0 {
+					share := buffer.bytes / uint64(len(gpuMembers))
+					rem := buffer.bytes % uint64(len(gpuMembers))
+					for i, dev := range gpuMembers {
+						add := share
+						if i == 0 {
+							add += rem
+						}
+						byDevice[dev] += add
+					}
+				}
+			} else {
+				byDevice[deviceName(key.backend)] += buffer.bytes
+			}
 		}
 	}
 
@@ -3096,6 +3680,42 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	w.runner.memModelFileBacked = modelFileBacked
 	w.runner.memCPUMappedModel = cpuMappedModel
 	w.runner.vramByDevice = byDevice
+}
+
+func childBackendDeviceName(gpu ml.DeviceInfo, ordinal int) string {
+	switch {
+	case strings.EqualFold(gpu.Library, "ROCm"):
+		return fmt.Sprintf("ROCm%d", ordinal)
+	case strings.EqualFold(gpu.Library, "CUDA"):
+		return fmt.Sprintf("CUDA%d", ordinal)
+	case strings.EqualFold(gpu.Library, "Vulkan"):
+		return fmt.Sprintf("Vulkan%d", ordinal)
+	case strings.EqualFold(gpu.Library, "Metal"):
+		return fmt.Sprintf("MTL%d", ordinal)
+	case strings.EqualFold(gpu.Library, "SYCL"):
+		return fmt.Sprintf("SYCL%d", ordinal)
+	case strings.EqualFold(gpu.Library, "MUSA"):
+		return fmt.Sprintf("MUSA%d", ordinal)
+	case strings.EqualFold(gpu.Library, "CANN"):
+		return fmt.Sprintf("CANN%d", ordinal)
+	default:
+		return ""
+	}
+}
+
+func (s *llamaServerRunner) resolvedDeviceVRAMLocked(gpu ml.DeviceInfo, idx int) uint64 {
+	if used := s.vramByDevice[gpu.Name]; used > 0 {
+		return used
+	}
+	if childName := childBackendDeviceName(gpu, idx); childName != "" {
+		if used := s.vramByDevice[childName]; used > 0 {
+			return used
+		}
+	}
+	if len(s.gpus) == 1 && s.memGPU > 0 {
+		return s.memGPU
+	}
+	return 0
 }
 
 // VRAMByGPU returns the VRAM used by this runner on the specified device.
@@ -3108,9 +3728,9 @@ func (s *llamaServerRunner) VRAMByGPU(id ml.DeviceID) uint64 {
 	// Map DeviceID to the log device name used by llama-server.
 	// Discovery stores the device name (e.g., "CUDA0", "ROCm0", "MTL0") from
 	// --list-devices stdout, which matches the buffer log prefix.
-	for _, gpu := range s.gpus {
+	for i, gpu := range s.gpus {
 		if gpu.DeviceID == id {
-			return s.vramByDevice[gpu.Name]
+			return s.resolvedDeviceVRAMLocked(gpu, i)
 		}
 	}
 	return 0

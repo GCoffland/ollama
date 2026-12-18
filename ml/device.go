@@ -42,6 +42,10 @@ type DeviceInfo struct {
 	// Integrated is set true for integrated GPUs, false for Discrete GPUs
 	Integrated bool `json:"integration,omitempty"`
 
+	// P2PCapable optionally indicates whether direct GPU-to-GPU P2P (PCIe BAR / xGMI / NVLink)
+	// is available on this device. Nil means unspecified (inferred from discrete homogeneous topology).
+	P2PCapable *bool `json:"p2p_capable,omitempty"`
+
 	// PCIID is the bus, device and domain ID of the device for deduplication
 	// when discovered by multiple backends
 	PCIID string `json:"pci_id,omitempty"`

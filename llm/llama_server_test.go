@@ -4380,3 +4380,70 @@ func TestLlamaServerPreservesNestedToolHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestLlamaServerGPUOnlyEnforcement(t *testing.T) {
+	t.Run("appendGPUOffloadArgs forces -ngl all and --fit off in GPUOnly mode", func(t *testing.T) {
+		opts := api.DefaultOptions() // NumGPU = -1
+		launch := llamaServerLaunchConfig{
+			opts:   opts,
+			config: LlamaServerConfig{GPUOnly: true},
+		}
+		got := appendGPUOffloadArgs(nil, launch)
+		want := []string{"-ngl", "all", "--fit", "off"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("appendGPUOffloadArgs = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("mmprojOffloadDisabled and retry are suppressed in GPUOnly mode", func(t *testing.T) {
+		opts := api.DefaultOptions()
+		launch := llamaServerLaunchConfig{
+			opts:         opts,
+			projectors:   []string{"mmproj.gguf"},
+			mmprojMemory: 2 << 30,
+			gpus: []ml.DeviceInfo{{
+				DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
+				TotalMemory: 1 << 30,
+				FreeMemory:  1 << 30,
+			}},
+			config: LlamaServerConfig{GPUOnly: true},
+		}
+		if disabled, reason := launch.mmprojOffloadDisabled(); disabled {
+			t.Fatalf("mmprojOffloadDisabled = true (%s), want false when GPUOnly=true", reason)
+		}
+
+		runner := &llamaServerRunner{launch: launch}
+		if runner.shouldRetryMMProjCPUOffload(errors.New("hipMalloc failed: out of memory")) {
+			t.Fatal("shouldRetryMMProjCPUOffload returned true when GPUOnly=true")
+		}
+	})
+
+	t.Run("verifyGPUOnlyLoad rejects partial offload or overflowing layers with 507", func(t *testing.T) {
+		runner := &llamaServerRunner{
+			launch:           llamaServerLaunchConfig{config: LlamaServerConfig{GPUOnly: true}},
+			gpus:             []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, Name: "ROCm0", TotalMemory: 32 << 30, FreeMemory: 8 << 30}},
+			totalLayers:      66,
+			gpuLayers:        60,
+			gpuLayerOverflow: 0,
+			memTotal:         20 << 30,
+			memGPU:           18 << 30,
+		}
+		err := runner.verifyGPUOnlyLoad()
+		var serr api.StatusError
+		if !errors.As(err, &serr) || serr.StatusCode != http.StatusInsufficientStorage {
+			t.Fatalf("verifyGPUOnlyLoad partial layers err = %v, want 507 StatusError", err)
+		}
+
+		runner.gpuLayers = 66
+		runner.gpuLayerOverflow = 2
+		err = runner.verifyGPUOnlyLoad()
+		if !errors.As(err, &serr) || serr.StatusCode != http.StatusInsufficientStorage {
+			t.Fatalf("verifyGPUOnlyLoad overflow err = %v, want 507 StatusError", err)
+		}
+
+		runner.gpuLayerOverflow = 0
+		if err := runner.verifyGPUOnlyLoad(); err != nil {
+			t.Fatalf("verifyGPUOnlyLoad 100%% GPU unexpected err: %v", err)
+		}
+	})
+}
