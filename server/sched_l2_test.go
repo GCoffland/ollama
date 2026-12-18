@@ -219,3 +219,11 @@ func TestSchedHostKVCacheEvictionReloadHotReloadAndCleanup(t *testing.T) {
 		return os.IsNotExist(err)
 	}, time.Second, 10*time.Millisecond)
 }
+
+func TestHostKVCacheDirFallsBackWhenShmTooSmall(t *testing.T) {
+	t.Setenv("OLLAMA_HOST_KV_CACHE_DIR", "")
+	// Requesting an astronomical 16 PiB budget exceeds any host /dev/shm tmpfs capacity and must fall back cleanly to os.TempDir().
+	dir, owned := initHostKVCacheStoreDir(16 * 1024 * 1024 * format.GibiByte)
+	require.True(t, owned)
+	require.False(t, strings.HasPrefix(dir, "/dev/shm/"), "oversized budget must fall back from /dev/shm to TempDir, got %s", dir)
+}

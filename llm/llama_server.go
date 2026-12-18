@@ -341,9 +341,13 @@ func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetByt
 	}
 
 	var totalLayerKVHeads uint64
+	var maxLayerKVHeads uint64
 	if kvArr := f.KV().KeyValue("attention.head_count_kv").Uints(); len(kvArr) > 0 {
 		for _, h := range kvArr {
 			totalLayerKVHeads += h
+			if h > maxLayerKVHeads {
+				maxLayerKVHeads = h
+			}
 		}
 	}
 	if totalLayerKVHeads == 0 {
@@ -357,6 +361,7 @@ func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetByt
 		if kvHeads == 0 {
 			kvHeads = 1
 		}
+		maxLayerKVHeads = kvHeads
 		attnLayers := layers
 		if interval := f.KV().Uint("full_attention_interval"); interval > 1 && layers >= interval {
 			attnLayers = layers / interval
@@ -364,16 +369,37 @@ func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetByt
 		totalLayerKVHeads = attnLayers * kvHeads
 	}
 
-	// Bytes per single KV scalar element (default f16 = 2.0 bytes/elem)
+	// Bytes per single KV scalar element (default f16/bf16 = 2.0 bytes/elem)
 	bytesPerElem := 2.0
 	switch strings.ToLower(strings.TrimSpace(kvCacheType)) {
+	case "f32", "fp32":
+		bytesPerElem = 4.0
+	case "f16", "fp16", "bf16":
+		bytesPerElem = 2.0
+	case "f8_e4m3", "fp8", "q8_kv":
+		bytesPerElem = 1.0
 	case "q8_0":
 		bytesPerElem = 34.0 / 32.0 // 1.0625 bytes/elem
-	case "q4_0", "q4_1", "iq4_nl":
+	case "q5_1":
+		bytesPerElem = 24.0 / 32.0 // 0.75 bytes/elem
+	case "q5_0":
+		bytesPerElem = 22.0 / 32.0 // 0.6875 bytes/elem
+	case "q4_1":
+		bytesPerElem = 20.0 / 32.0 // 0.625 bytes/elem
+	case "q4_0", "iq4_nl":
 		bytesPerElem = 18.0 / 32.0 // 0.5625 bytes/elem
 	}
 
-	bytesPerToken := uint64(float64(totalLayerKVHeads*(keyLen+valLen)) * bytesPerElem)
+	targetBytesPerToken := float64(totalLayerKVHeads*(keyLen+valLen)) * bytesPerElem
+	// Account for built-in Multi-Token Prediction (MTP) draft KV layers (allocated in f16 by ctx_dft) when present.
+	if nextNLayers := f.KV().Uint("nextn_predict_layers"); nextNLayers > 0 {
+		dftKVHeads := maxLayerKVHeads
+		if dftKVHeads == 0 {
+			dftKVHeads = max(totalLayerKVHeads/max(layers, 1), 1)
+		}
+		targetBytesPerToken += float64(nextNLayers*dftKVHeads*(keyLen+valLen)) * 2.0
+	}
+	bytesPerToken := uint64(math.Ceil(targetBytesPerToken))
 	if bytesPerToken == 0 {
 		return 0
 	}
@@ -3664,6 +3690,14 @@ func childBackendDeviceName(gpu ml.DeviceInfo, ordinal int) string {
 		return fmt.Sprintf("CUDA%d", ordinal)
 	case strings.EqualFold(gpu.Library, "Vulkan"):
 		return fmt.Sprintf("Vulkan%d", ordinal)
+	case strings.EqualFold(gpu.Library, "Metal"):
+		return fmt.Sprintf("MTL%d", ordinal)
+	case strings.EqualFold(gpu.Library, "SYCL"):
+		return fmt.Sprintf("SYCL%d", ordinal)
+	case strings.EqualFold(gpu.Library, "MUSA"):
+		return fmt.Sprintf("MUSA%d", ordinal)
+	case strings.EqualFold(gpu.Library, "CANN"):
+		return fmt.Sprintf("CANN%d", ordinal)
 	default:
 		return ""
 	}
