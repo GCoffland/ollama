@@ -1,21 +1,145 @@
-# AGENTS.md
+# AGENTS.md — Engineering Guide for `GCoffland/ollama`
 
-## Building
+This file is the authoritative architectural and workflow guide for AI coding agents working in this repository (`CLAUDE.md` delegates here as well). Read this completely before modifying Go scheduler code, CMake files, or `llama.cpp` / `ggml` patches.
 
-For a full build from the repository root:
+---
 
-```sh
+## 1. Repository Identity, Remotes & Branch Discipline
+
+- **Fork Remote (`origin`):** `git@github.com:GCoffland/ollama.git` (default branch: `main`)
+- **Upstream Remote (`upstream`):** `https://github.com/ollama/ollama.git`
+- **Git Rules:**
+  - **Never** push to `upstream` unless explicitly instructed by the user.
+  - For multi-step feature or architectural work, inspect `git status` first and work on a dedicated feature branch off `main` before merging/pushing to `origin`.
+  - Keep changes minimal, strictly scoped, and thoroughly verified with real build + test outputs.
+
+---
+
+## 2. Two-Tier Architecture & How This Fork Differs from Upstream `ollama/ollama`
+
+Upstream Ollama `v0.40.17+` **retired** the legacy Go cgo `runner/ollamarunner`, `kvcache/`, and `ml/backend/ggml` inference paths for GGUF models (`mlxrunner/` is used solely for Apple Silicon MLX safetensors). **Do not edit legacy `runner/` or `kvcache/` packages expecting them to affect GGUF model serving.**
+
+All GGUF inference runs through a **two-tier architecture**:
+
+### Tier 1 — Go Control Plane (Repository Root)
+- `envconfig/config.go` — Parses standard Ollama env vars plus fork settings: `OLLAMA_GPU_ONLY`, `OLLAMA_MAX_REPLICAS_PER_MODEL`, `OLLAMA_KV_VRAM_BUDGET`, `OLLAMA_SPLIT_MODE`, `OLLAMA_HOST_KV_CACHE_GB`, and `~/.ollama/server.json` live reload overrides.
+- `ml/device.go` & `discover/*` — Cross-vendor GPU discovery (`ROCm`, `CUDA`, `Vulkan`, `Metal`, `CPU`), free/total VRAM reporting, and device visibility env wiring.
+- `server/sched.go` & `server/sched_replica.go` — Elastic multi-GPU scheduler (`loaded map[string][]*runnerRef`):
+  - Enforces `OLLAMA_GPU_ONLY` (100% GPU weights + projectors + KV + graph; evicts idle runners first, otherwise returns HTTP `503`/`507` with byte-exact VRAM diagnostics).
+  - Spawns `1 -> N` replicas dynamically across GPUs with per-GPU VRAM reservations (`gpuReservations`), multi-GPU pooling, and coordinated idle eviction.
+  - Routes requests by rolling 64-byte chained FNV-1a prompt prefix locality + free KV headroom, backed by a 3-tier priority queue (`X-Ollama-Priority: high | normal | low`) and dispatch-time KV token reservation (`kvReservedTokens`).
+  - Supports zero-downtime config reload via `SIGHUP` (`server/signal_unix.go`) and localhost-only `GET / POST /api/admin/config` (`server/routes.go`).
+  - Manages the daemon-owned Host-RAM L2 directory (`/dev/shm` on Linux only when `statfs` confirms free capacity `>= max(budget, 256 MiB)`, otherwise `os.TempDir()`).
+- `llm/server.go` & `llm/llama_server.go` — Subprocess manager for `llama-server`:
+  - Computes paged KV token capacity (`ComputePagedKVTokensFromBudget`) across `f32`, `f16`/`bf16`, `f8_e4m3` (`fp8`), `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, hybrid `full_attention_interval` models, and built-in MTP `nextn_predict_layers` (`f16` draft KV).
+  - Validates Tensor Parallelism divisibility (`ValidTPWorldSizes`, `SelectMultiGPUSplitMode`) against attention KV heads and tensor quantization block sizes, passing `--split-mode tensor` (`tp`) or `--split-mode layer`, `--kv-unified`, `LLAMA_PAGED_KV=1`, and Host-RAM L2 env vars to `llama-server`.
+  - Attributes `Meta(...)` sharded tensor buffers across `ROCm`, `CUDA`, `Vulkan`, `Metal` (`MTL`), `SYCL`, `MUSA`, and `CANN` backends, and polls `/props` for live KV/Radix/L2 telemetry exposed on `/api/ps` (`api/types.go`).
+
+### Tier 2 — Native C++ / GGML Data Plane (`llama.cpp` + `llama/compat/*.patch`)
+`llama.cpp` (pinned at commit `467be7e23` / `b13269` in `CMakeLists.txt`) is fetched into `build/_deps/llama_cpp-src` and patched deterministically in numeric order by `cmake/apply-git-patches.cmake`:
+
+1. `llama/compat/001-llama-cpp-hooks.patch` (+ `llama-ollama-compat.{h,cpp}`)
+   - Upstream Ollama GGUF metadata/tensor loader hooks, including Qwen3.5/Qwen3.8 inline Multi-Token Prediction (`mtp.*` / `nextn_predict_layers`) translation for `--spec-type draft-mtp`.
+2. `llama/compat/002-gfx908-mi100.patch` (**STRICTLY MI100 / `gfx908` / CDNA1 SCOPED**)
+   - ROCm 6.2 compatibility, Wave64 DPP reductions, CDNA1 32-row MFMA FlashAttention (`head_dim <= 512`, `M=2..5` MTP decode threshold), vectorized `gfx908` dequantizers, `M=2` MMVQ kernels (`vecdotq.cuh`), CDNA1 `gated-delta-net-mma.cu` `#pragma nounroll`, fused `IQ4_NL` SwiGLU (`iq4-nl-fused.cuh`), and rocBLAS Tensile GEMM autotuner.
+3. `llama/compat/003-paged-radix-kv.patch` (**100% Hardware- & Vendor-Agnostic**)
+   - 16-token physical block-paged KV pool & reference-counted LRU RadixAttention tree (`src/llama-kv-page-pool.h`), cross-vendor `kv_rows` (`KQV->src[5]`) FlashAttention unlock (`ggml/src/ggml-cuda/fattn*.{cu,cuh}`), speculative `ctx_tgt`+`ctx_dft` Radix sync, and hybrid recurrent (`r_l`/`s_l`) + MTP boundary checkpoints.
+4. `llama/compat/004-tensor-parallel.patch` (**100% Hardware- & Vendor-Agnostic**)
+   - `--split-mode tensor` (`Meta` backend), `GGML_CUDA_NCCL` / `GGML_HIP_RCCL` CMake wiring (`llama/server/CMakeLists.txt`), pre-BF16 GPU FP32 `ncclFloat` fast path (`any_no_hw_bf16` for pre-Ampere NVIDIA & AMD CDNA1/RDNA1/RDNA2), quantized KV-head sharding, and N-GPU direct P2P AllReduce fallback (`ggml-cuda.cu` / `allreduce.cu`) when NCCL/RCCL is absent.
+5. `llama/compat/005-host-l2-kv-offload.patch` (**100% Hardware-, Vendor- & OS-Agnostic**)
+   - Bounded Host-RAM L2 KV & recurrent checkpoint cache (`src/llama-kv-l2-store.h`), pinned host DMA staging (`src/llama-kv-cache.cpp`), zero-copy `std::shared_ptr` recurrent checkpoint handoff, dynamic host-RAM-scaled checkpoint cap (`LLAMA_KV_MAX_CKPT_MB`), mid-prefill stall elimination (`flush_l2 = false` during `pre_decode()`, end-of-prompt/turn-boundary recurrent snapshots), and exact tokenized KV-page admission deferral (`queue_tasks.defer` / `pop_deferred_task`) in `tools/server/server-context.cpp`.
+
+---
+
+## 3. Non-Negotiable Architectural & Portability Invariants
+
+1. **Strict Hardware/Vendor Boundary:**
+   - MI100 (`gfx908` / CDNA1) kernel workarounds and ROCm `.deb` packaging belong **exclusively** in `llama/compat/002-gfx908-mi100.patch` and `scripts/build_deb.sh`.
+   - Everything else (all Go packages, `CMakeLists.txt`, `cmake/*.cmake`, `llama/server/CMakeLists.txt`, and patches `003..005`) MUST remain completely vendor-, architecture-, VRAM-, GPU-count-, and OS-agnostic (working cleanly on NVIDIA CUDA + NCCL, newer AMD MI250/MI300/RDNA, Apple Metal/macOS, Windows, and CPU-only builds).
+   - Patches `001 + 003 + 004 + 005` MUST apply cleanly onto upstream `llama.cpp` `467be7e23` **even without `002-gfx908-mi100.patch`** (no symbol or diff-context dependency on `002`), as well as `001..005` with `002`.
+   - Never hardcode `-DGGML_HIP_NO_VMM=ON` in generic CMake files (it is opt-in via `-DOLLAMA_ROCM_NO_VMM=ON` in `scripts/build_deb.sh` for `gfx908`).
+2. **Zero Mid-Prefill Recurrent / L2 Stalls:**
+   - Never synchronously copy ~170+ MiB hybrid Gated DeltaNet / SSM recurrent checkpoints or flush D2H L2 blocks on every ubatch during chunked prefill (`flush_l2` must stay `false` in `pre_decode()`, and periodic mid-prefill recurrent pauses stay off by default unless explicit coarse spacing is configured).
+3. **Strict 5-Tuple L2 Cache Keying:**
+   - Host-RAM L2 blocks must remain strictly keyed by `(model_digest, kv_quant_type [including v_trans & rotation], tp_rank, tp_world_size, prefix_block_hash)` so incompatible blocks are never restored.
+4. **Two-Layer KV-Budget Admission Control:**
+   - A single request exceeding total runner `n_ctx` must return an upfront HTTP `400` (`exceed_context_size_error`), whereas concurrent requests that individually fit within `kv_total_tokens` but collectively exceed currently free + evictable KV pages MUST queue cleanly (never fail with HTTP `500`).
+
+---
+
+## 4. Modifying `llama.cpp` / `ggml` C++ Code & Updating `llama/compat/*.patch`
+
+**CRITICAL:** `build/_deps/llama_cpp-src` is managed by CMake `ExternalProject` (`ollama-llama-cpp-source` in `cmake/local.cmake`) and `cmake/apply-git-patches.cmake`, which records SHA-256 stamps of both the patch files AND the patched working tree (`.git/ollama-patches/*.sha256`).
+- If you edit files directly inside `build/_deps/llama_cpp-src` without exporting those edits back to `llama/compat/00X-*.patch` and synchronizing `.git/ollama-patches/`, the next top-level build can detect a stamp mismatch or overwrite/conflict your working tree.
+- Whenever you add a **new untracked file** in a patch (`iq4-nl-fused.cuh` in `002`, `src/llama-kv-page-pool.h` in `003`, `src/llama-kv-l2-store.h` in `005`), remember `git add -N <new_file>` before running `git diff` so the new file is included in the exported patch!
+
+### Recommended Clean Worktree Patch Regeneration Workflow
+Run from `/root/ollama` (keep your shell cwd in `/root/ollama`, using `git -C` for temporary `/tmp` worktrees):
+
+```bash
+# 1. Create a clean detached worktree at the pinned llama.cpp base commit (467be7e23)
+git -C /root/ollama/build/_deps/llama_cpp-src worktree add --detach /tmp/llama-restack 467be7e23
+
+# 2. Apply patches sequentially as local commits (c001 -> c002 -> c003 -> c004 -> c005),
+#    make or copy your edits at the target layer, and re-export the modified patch(es):
+#    - Use `git -C /tmp/llama-restack diff -U2 <prev_commit>` for 004 if touching ggml-hip/CMakeLists.txt
+#      so diff context does not overlap 002's hip_VERSION line.
+
+# 3. Verify Check A (full 001..005 stack via apply-git-patches.cmake, fresh + idempotent):
+git -C /root/ollama/build/_deps/llama_cpp-src worktree add --detach /tmp/llama-verify-full 467be7e23
+cmake -E chdir /tmp/llama-verify-full cmake \
+  -DPATCH_DIR=/root/ollama/llama/compat -DPATCH_LABEL=verify \
+  -P /root/ollama/cmake/apply-git-patches.cmake
+cmake -E chdir /tmp/llama-verify-full cmake \
+  -DPATCH_DIR=/root/ollama/llama/compat -DPATCH_LABEL=verify \
+  -P /root/ollama/cmake/apply-git-patches.cmake
+diff -rq --exclude=.git --exclude=ui /tmp/llama-verify-full /root/ollama/build/_deps/llama_cpp-src
+
+# 4. Sync verified stamps into build/_deps/llama_cpp-src so incremental Ninja builds stay fast:
+WT_GIT_DIR="$(git -C /tmp/llama-verify-full rev-parse --git-dir)"
+rm -f /root/ollama/build/_deps/llama_cpp-src/.git/ollama-patches/*.sha256
+cp -f "${WT_GIT_DIR}/ollama-patches/"* /root/ollama/build/_deps/llama_cpp-src/.git/ollama-patches/
+
+# 5. Verify Check B (generic non-MI100 stack 001 + 003 + 004 + 005 WITHOUT 002):
+git -C /root/ollama/build/_deps/llama_cpp-src worktree add --detach /tmp/llama-verify-generic 467be7e23
+git -C /tmp/llama-verify-generic apply /root/ollama/llama/compat/001-llama-cpp-hooks.patch
+git -C /tmp/llama-verify-generic apply /root/ollama/llama/compat/003-paged-radix-kv.patch
+git -C /tmp/llama-verify-generic apply /root/ollama/llama/compat/004-tensor-parallel.patch
+git -C /tmp/llama-verify-generic apply /root/ollama/llama/compat/005-host-l2-kv-offload.patch
+
+# 6. Clean up temporary worktrees:
+git -C /root/ollama/build/_deps/llama_cpp-src worktree remove --force /tmp/llama-restack
+git -C /root/ollama/build/_deps/llama_cpp-src worktree remove --force /tmp/llama-verify-full
+git -C /root/ollama/build/_deps/llama_cpp-src worktree remove --force /tmp/llama-verify-generic
+```
+
+---
+
+## 5. Mandatory Build, Packaging & Test Workflow
+
+### A. Building on MI100 / ROCm Packaging Host (`devbox`)
+**Never stop after building sub-targets (`build/llama-server-rocm_v7_2`, `build/llama-server-local`, or `go build`) alone.** Always verify the full top-level superbuild + Debian package pipeline end-to-end:
+
+```bash
+cd /root/ollama
+rm -f ollama
+./scripts/build_deb.sh --build
+```
+This runs the top-level CMake ExternalProject patch/configure/build steps for both `ollama-llama-server-local` (multi-ISA CPU backend) and `ollama-llama-server-rocm_v7_2` (ROCm HIP + RCCL backend), compiles the `ollama` Go binary, and packages `/root/ollama/dist/ollama_<ver>-1_amd64.deb`.
+
+### B. Building on Generic CUDA / ROCm / macOS / CPU Hosts
+```bash
 cmake -B build .
-cmake --build build --parallel 8
-./ollama serve
-```
-
-For quick Go-only iteration against an existing native payload:
-
-```sh
+cmake --build build --parallel
 go build .
-go run . serve
 ```
 
-See `docs/development.md` for prerequisites, platform notes, GPU backends, and
-the full development workflow.
+### C. Go Unit & Race Detector Tests (Required Before Every Commit)
+All Go scheduler, runner, and config changes MUST pass with `-race`:
+```bash
+go test -race -count=1 ./envconfig/... ./llm/... ./server/...
+```
+
+### D. Live Runtime Verification Notes
+- When running live GPU integration tests with `./ollama serve`, always bind an isolated test port (`OLLAMA_HOST=127.0.0.1:<ephemeral_port>`) and isolated temporary `OLLAMA_HOST_KV_CACHE_DIR`, and ensure all spawned `ollama` / `llama-server` test processes are terminated on exit.
+- On shared Proxmox GPU hosts (where another container may hold a large fraction of GPU VRAM), check `rocm-smi --showmeminfo vram` / `nvidia-smi` before running 27B+ full-VRAM tests, and never SSH into or disrupt sibling production containers unless explicitly instructed by the user.
