@@ -184,4 +184,34 @@ func TestComputePagedKVTokensFromBudgetStandardAndHybrid(t *testing.T) {
 	if gotHybrid != 65536 {
 		t.Fatalf("hybrid q8_0 budget tokens = %d, want 65536", gotHybrid)
 	}
+
+	// FP8 (f8_e4m3 = 1.0 byte/elem) on standard 32-layer model doubles capacity vs f16 (512 MiB -> 8192 tokens)
+	gotFP8 := ComputePagedKVTokensFromBudget(stdModel, "f8_e4m3", 512*format.MebiByte, 2048)
+	if gotFP8 != 8192 {
+		t.Fatalf("standard f8_e4m3 512MiB budget tokens = %d, want 8192", gotFP8)
+	}
+
+	// F32 (4.0 bytes/elem) halves capacity vs f16 (512 MiB -> 2048 tokens)
+	gotF32 := ComputePagedKVTokensFromBudget(stdModel, "f32", 512*format.MebiByte, 1024)
+	if gotF32 != 2048 {
+		t.Fatalf("standard f32 512MiB budget tokens = %d, want 2048", gotF32)
+	}
+
+	// Hybrid + built-in MTP (nextn_predict_layers=1 adds 1 f16 draft KV layer = 4 * 512 * 2 = 4096 bytes/token -> 38,912 bytes/token)
+	hybridMTPModel := loadTestGGUF(t, gguftest.KV{
+		"general.architecture":           "qwen35",
+		"qwen35.block_count":             uint32(64),
+		"qwen35.embedding_length":        uint32(5120),
+		"qwen35.attention.head_count":    uint32(24),
+		"qwen35.attention.head_count_kv": hybridKVHeads,
+		"qwen35.attention.key_length":    uint32(256),
+		"qwen35.attention.value_length":  uint32(256),
+		"qwen35.full_attention_interval": uint32(4),
+		"qwen35.nextn_predict_layers":    uint32(1),
+		"qwen35.context_length":          uint32(262144),
+	})
+	gotHybridMTP := ComputePagedKVTokensFromBudget(hybridMTPModel, "q8_0", 38912*32768, 4096)
+	if gotHybridMTP != 32768 {
+		t.Fatalf("hybrid+MTP q8_0 budget tokens = %d, want 32768", gotHybridMTP)
+	}
 }

@@ -26,3 +26,17 @@ func registerReloadSignal(ctx context.Context, onReload func()) {
 		}
 	}()
 }
+
+// filesystemHasCapacity reports whether path resides on a mounted filesystem with at least
+// minAvailBytes currently available (used to avoid small 64 MiB container /dev/shm mounts).
+func filesystemHasCapacity(path string, minAvailBytes uint64) bool {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return false
+	}
+	if st.Bsize <= 0 {
+		return false
+	}
+	avail := uint64(st.Bavail) * uint64(st.Bsize)
+	return avail >= minAvailBytes
+}

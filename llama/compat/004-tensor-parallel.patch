@@ -1,9 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 03d1c26e0..228698fa4 100644
+index 03d1c26e0..40eb1878f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -190,7 +190,11 @@ static bool ggml_cuda_fusion_disabled() {
- }
+@@ -191,5 +191,9 @@ static bool ggml_cuda_fusion_disabled() {
  
  static bool ggml_cuda_p2p_enabled() {
 -    static const bool enabled = ggml_cuda_env_set("GGML_CUDA_P2P");
@@ -14,9 +13,7 @@ index 03d1c26e0..228698fa4 100644
 +#endif
      return enabled;
  }
- 
-@@ -517,10 +521,15 @@ static ggml_cuda_device_info ggml_cuda_init() {
-                 if (id == id_other) {
+@@ -518,8 +522,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
                      continue;
                  }
 -                int can_access_peer;
@@ -32,9 +29,7 @@ index 03d1c26e0..228698fa4 100644
 +                    }
                  }
              }
-         }
-@@ -1409,19 +1418,249 @@ struct ggml_backend_cuda_comm_context {
-     std::vector<ncclComm_t>     comms;
+@@ -1410,4 +1419,12 @@ struct ggml_backend_cuda_comm_context {
  #endif // GGML_USE_NCCL
  
 +    // Direct GPU-to-GPU P2P AllReduce state (2..GGML_CUDA_MAX_DEVICES ranks, zero Host-RAM bounce)
@@ -47,8 +42,7 @@ index 03d1c26e0..228698fa4 100644
 +
      ~ggml_backend_cuda_comm_context() {
  #ifdef GGML_USE_NCCL
-         for (ncclComm_t comm : comms) {
-             NCCL_CHECK(ncclCommDestroy(comm));
+@@ -1416,11 +1433,234 @@ struct ggml_backend_cuda_comm_context {
          }
  #endif // GGML_USE_NCCL
 +        if (p2p_initialized) {
@@ -280,13 +274,12 @@ index 03d1c26e0..228698fa4 100644
 -// AllReduce via NCCL. Reduces as FP32 for small tensors and BF16 for large
 -// tensors (bandwidth-bound), then converts back to FP32.
 +// AllReduce via NCCL/RCCL. Supports F32, F16, and BF16 tensors directly.
-+// On CDNA1 (gfx908) or when GGML_CUDA_ALLREDUCE_FP32=1, reduces F32 tensors directly in ncclFloat
-+// to avoid software BF16 conversion overhead and mantissa truncation.
++// On architectures without native hardware BF16 (e.g. NVIDIA pre-Ampere Volta/Turing,
++// AMD CDNA1 / RDNA1 / RDNA2) or when GGML_CUDA_ALLREDUCE_FP32=1, reduces F32 tensors
++// directly in ncclFloat to avoid software BF16 conversion overhead and mantissa truncation.
  static bool ggml_backend_cuda_comm_allreduce_nccl(
          ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
-     const int64_t ne = ggml_nelements(tensors[0]);
-@@ -1431,18 +1670,48 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
-         return true;
+@@ -1432,16 +1672,49 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
      }
  
 +    const ggml_type type = tensors[0]->type;
@@ -297,15 +290,17 @@ index 03d1c26e0..228698fa4 100644
      const size_t n_backends = comm_ctx->backends.size();
      const size_t n_ranks    = comm_ctx->n_ranks();
  
-+    bool any_cdna1 = false;
++    bool any_no_hw_bf16 = false;
      for (size_t i = 0; i < n_backends; ++i) {
          GGML_ASSERT(tensors[i] != nullptr);
          GGML_ASSERT(ggml_nelements(tensors[i]) == ne);
 +        GGML_ASSERT(tensors[i]->type == type);
          GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
 +        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
-+        if (GGML_CUDA_CC_IS_CDNA1(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
-+            any_cdna1 = true;
++        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++        if ((GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_AMPERE) ||
++            GGML_CUDA_CC_IS_CDNA1(cc) || GGML_CUDA_CC_IS_RDNA1(cc) || GGML_CUDA_CC_IS_RDNA2(cc)) {
++            any_no_hw_bf16 = true;
 +        }
 +    }
 +
@@ -332,13 +327,12 @@ index 03d1c26e0..228698fa4 100644
 -    if ((n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
 +    static const bool force_fp32 = ggml_cuda_env_flag("GGML_CUDA_ALLREDUCE_FP32");
 +
-+    // For small/medium tensors, or on CDNA1 (gfx908) / GGML_CUDA_ALLREDUCE_FP32=1, reduce directly as FP32.
-+    if (force_fp32 || any_cdna1 || (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
++    // For small/medium tensors, on GPUs without native hardware BF16, or when GGML_CUDA_ALLREDUCE_FP32=1,
++    // reduce directly as FP32.
++    if (force_fp32 || any_no_hw_bf16 || (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
          for (size_t i = 0; i < n_backends; ++i) {
              if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                 ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
-@@ -1559,6 +1828,11 @@ static bool ggml_backend_cuda_comm_try_allreduce_nccl(
- }
+@@ -1560,4 +1833,9 @@ static bool ggml_backend_cuda_comm_try_allreduce_nccl(
  #endif // GGML_USE_NCCL
  
 +static bool ggml_backend_cuda_comm_try_allreduce_p2p(
@@ -348,9 +342,7 @@ index 03d1c26e0..228698fa4 100644
 +
  static bool ggml_backend_cuda_comm_try_allreduce_internal(
          ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
-     return ggml_backend_cuda_comm_allreduce_internal(comm_ctx, tensors);
-@@ -1577,35 +1851,96 @@ static void ggml_backend_cuda_comm_free(void * comm_ctx_v) {
- }
+@@ -1578,6 +1856,6 @@ static void ggml_backend_cuda_comm_free(void * comm_ctx_v) {
  
  // ---------------------------------------------------------------------------
 -// Init -- chained nccl -> internal -> none.  Each step tries to bring up its
@@ -359,8 +351,7 @@ index 03d1c26e0..228698fa4 100644
 +// up its resource; on failure it warns and recurses into the next step.
  // ---------------------------------------------------------------------------
  static void ggml_backend_cuda_comm_init_none(ggml_backend_cuda_comm_context * ret) {
-     ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_butterfly;
- }
+@@ -1586,17 +1864,79 @@ static void ggml_backend_cuda_comm_init_none(ggml_backend_cuda_comm_context * re
  
  static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context * ret) {
 -    ret->ar_pipeline = ggml_cuda_ar_pipeline_init(ret->dev_ids.data(), ret->dev_ids.size());
@@ -448,7 +439,7 @@ index 03d1c26e0..228698fa4 100644
 +
  static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * ret) {
  #ifdef GGML_USE_NCCL
-     // Disabling NCCL path when CUDA virtual devices are in use since NCCL requires one distinct physical GPU per rank.
+@@ -1604,7 +1944,6 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
      const ggml_cuda_device_info & info = ggml_cuda_info();
      if (info.device_count > info.physical_device_count) {
 -        GGML_LOG_WARN("NCCL disabled: virtual devices in use; "
@@ -458,9 +449,7 @@ index 03d1c26e0..228698fa4 100644
 +        ggml_backend_cuda_comm_init_p2p(ret);
          return;
      }
- 
-@@ -1614,23 +1949,24 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
-     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
+@@ -1615,21 +1954,22 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
      if (rc == ncclSuccess) {
          ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
 +        GGML_LOG_INFO("%s: initialized native NCCL/RCCL AllReduce communicator across %zu GPUs\n", __func__, n);
@@ -487,9 +476,7 @@ index 03d1c26e0..228698fa4 100644
 +// Top-level init.  Picks one of the four init paths based on
  // GGML_CUDA_ALLREDUCE (or the platform default) and lets the chain handle
  // any fallback.  Unrecognised env values warn and fall through to the
- // platform default.
-@@ -1650,23 +1986,25 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
- 
+@@ -1651,14 +1991,16 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
      const char * env = getenv("GGML_CUDA_ALLREDUCE");
      if (!env) {
 -        // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
@@ -509,21 +496,18 @@ index 03d1c26e0..228698fa4 100644
 +            ggml_backend_cuda_comm_init_p2p(ret);
          } else if (env_str == "internal") {
              ggml_backend_cuda_comm_init_internal(ret);
-         } else if (env_str == "none") {
-             ggml_backend_cuda_comm_init_none(ret);
+@@ -1667,5 +2009,5 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
          } else {
              GGML_LOG_WARN("unknown GGML_CUDA_ALLREDUCE value: %s\n", env);
 -            ggml_backend_cuda_comm_init_none(ret);
 +            ggml_backend_cuda_comm_init_nccl(ret);
          }
      }
- 
 diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
 index cdb000f11..09954cce7 100644
 --- a/ggml/src/ggml-hip/CMakeLists.txt
 +++ b/ggml/src/ggml-hip/CMakeLists.txt
-@@ -48,7 +48,10 @@ find_package(hipblas REQUIRED)
- find_package(rocblas REQUIRED)
+@@ -49,5 +49,8 @@ find_package(rocblas REQUIRED)
  
  if (GGML_HIP_RCCL)
 -    find_package(rccl REQUIRED)
@@ -533,31 +517,25 @@ index cdb000f11..09954cce7 100644
 +    endif()
  endif()
  
- if (${hip_VERSION} VERSION_LESS 6.2)
-@@ -105,7 +108,7 @@ if (NOT GGML_HIP_MMQ_MFMA)
-     add_compile_definitions(GGML_HIP_NO_MMQ_MFMA)
+@@ -106,5 +109,5 @@ if (NOT GGML_HIP_MMQ_MFMA)
  endif()
  
 -if (GGML_HIP_RCCL)
 +if (GGML_HIP_RCCL AND rccl_FOUND)
      add_compile_definitions(GGML_USE_NCCL) # RCCL has the same interface as NCCL.
  endif()
- 
-@@ -133,7 +136,7 @@ if (GGML_STATIC)
-     message(FATAL_ERROR "Static linking not supported for HIP/ROCm")
+@@ -134,5 +137,5 @@ if (GGML_STATIC)
  endif()
  
 -if (GGML_HIP_RCCL)
 +if (GGML_HIP_RCCL AND rccl_FOUND)
      target_link_libraries(ggml-hip PRIVATE ggml-base roc::rccl)
  endif()
- 
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 57d3a0316..603311597 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -967,7 +967,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
-                 blck_size_perf *= 2;
+@@ -968,5 +968,20 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              }
  
 -            const int64_t granularity_q    = std::lcm(n_embd_q, blck_size_perf);
@@ -579,4 +557,3 @@ index 57d3a0316..603311597 100644
 +            }
              const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
              if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
-                 GGML_ASSERT(segments.size() == 1);

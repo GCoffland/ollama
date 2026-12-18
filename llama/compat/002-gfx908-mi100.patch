@@ -675,6 +675,22 @@ index 0961add17..8c34e4e15 100644
                  ggml_cuda_mm_fusion_args_host fusion_data{};
                  fusion_data.gate       = gate->src[0];
                  fusion_data.x_scale    = ggml_get_src_scale(up, 0);
+diff --git a/ggml/src/ggml-cuda/gated-delta-net-mma.cu b/ggml/src/ggml-cuda/gated-delta-net-mma.cu
+index 8fdb1edd4..09ae64e20 100644
+--- a/ggml/src/ggml-cuda/gated-delta-net-mma.cu
++++ b/ggml/src/ggml-cuda/gated-delta-net-mma.cu
+@@ -378,7 +378,11 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
+         }
+         __syncthreads();
+         const float decay = expf(s.prefix[valid - 1]);
++#if defined(GGML_USE_HIP) && defined(CDNA1)
++#pragma nounroll
++#else
+ #pragma unroll
++#endif
+         for (int j = 0; j < PER_WARP; ++j) {
+             const int ti = warp + j * warps;
+             const int r = (ti / (V / N)) * 16;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index 22a3069a0..03d1c26e0 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
@@ -2095,7 +2111,7 @@ index ef6214aaa..3cce4612f 100644
          // non-negligible for some models such as gpt-oss-20b
          GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index d5ff93b91..9e56d790e 100644
+index d5ff93b91..3160f4c59 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
 @@ -508,7 +508,8 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
@@ -2270,7 +2286,7 @@ index d5ff93b91..9e56d790e 100644
  }
  
  static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
-@@ -1105,6 +1171,56 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
+@@ -1105,6 +1171,59 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
      return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
  }
  
@@ -2286,37 +2302,40 @@ index d5ff93b91..9e56d790e 100644
 +    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
 +    const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
 +
-+    const int vl = get_int_b2(bq6_K->ql, iqs);
-+    const int vh = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
++    int vl[VDR_Q6_K_Q8_1_MMVQ];
++    int vh[VDR_Q6_K_Q8_1_MMVQ];
++#pragma unroll
++    for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
++        vl[j] = get_int_b2(bq6_K->ql, iqs + j);
++        vh[j] = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4) + j) >> vh_shift;
++    }
 +    const int8_t * scales = bq6_K->scales + scale_offset;
 +
 +    float sumf_0 = 0.0f;
 +    float sumf_1 = 0.0f;
 +#pragma unroll
 +    for (int i = 0; i < QR6_K; ++i) {
-+        const int vil = (vl >> (4*i)) & 0x0F0F0F0F;
-+        const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
-+#if !defined(CDNA1)
-+        const int vi = __vsubss4((vil | vih), 0x20202020);
-+#endif
-+
++        const int sc = scales[4*i];
 +        const block_q8_1 * bq8i_0 = bq8_1_0 + bq8_offset + 2*i;
 +        const block_q8_1 * bq8i_1 = bq8_1_1 + bq8_offset + 2*i;
-+        const int u_0 = get_int_b4(bq8i_0->qs, iqs % QI8_1);
-+        const int u_1 = get_int_b4(bq8i_1->qs, iqs % QI8_1);
-+        const int sc = scales[4*i];
 +
-+#if defined(CDNA1)
-+        const int dot_u_0 = ggml_cuda_dp4a(vil | vih, u_0, 0);
-+        const int dot_u_1 = ggml_cuda_dp4a(vil | vih, u_1, 0);
-+        const int sum_u_0 = ggml_cuda_dp4a(0x01010101, u_0, 0);
-+        const int sum_u_1 = ggml_cuda_dp4a(0x01010101, u_1, 0);
-+        sumf_0 += __low2float(bq8i_0->ds) * ((dot_u_0 - 32*sum_u_0) * sc);
-+        sumf_1 += __low2float(bq8i_1->ds) * ((dot_u_1 - 32*sum_u_1) * sc);
-+#else
-+        sumf_0 += __low2float(bq8i_0->ds) * (ggml_cuda_dp4a(vi, u_0, 0) * sc);
-+        sumf_1 += __low2float(bq8i_1->ds) * (ggml_cuda_dp4a(vi, u_1, 0) * sc);
-+#endif
++        int sumi_0 = 0;
++        int sumi_1 = 0;
++#pragma unroll
++        for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
++            const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
++            const int vih = ((vh[j] >> (4*i)) << 4) & 0x30303030;
++            const int u_0 = get_int_b4(bq8i_0->qs, iqs % QI8_1 + j);
++            const int u_1 = get_int_b4(bq8i_1->qs, iqs % QI8_1 + j);
++
++            sumi_0 = ggml_cuda_dp4a(vil | vih,  u_0, sumi_0);
++            sumi_0 = ggml_cuda_dp4a(0xE0E0E0E0, u_0, sumi_0);
++            sumi_1 = ggml_cuda_dp4a(vil | vih,  u_1, sumi_1);
++            sumi_1 = ggml_cuda_dp4a(0xE0E0E0E0, u_1, sumi_1);
++        }
++
++        sumf_0 += __low2float(bq8i_0->ds) * (sumi_0 * sc);
++        sumf_1 += __low2float(bq8i_1->ds) * (sumi_1 * sc);
 +    }
 +
 +    const float d = bq6_K->d;
@@ -2327,7 +2346,7 @@ index d5ff93b91..9e56d790e 100644
  #define VDR_IQ2_XXS_Q8_1_MMVQ 2
  #define VDR_IQ2_XXS_Q8_1_MMQ  2
  
-@@ -1390,7 +1506,11 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
+@@ -1390,7 +1509,11 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
      return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
  }
  
@@ -2340,7 +2359,7 @@ index d5ff93b91..9e56d790e 100644
  #define VDR_IQ4_NL_Q8_1_MMQ  4
  
  static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
-@@ -1402,7 +1522,7 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
+@@ -1402,7 +1525,7 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
  
      int sumi = 0;
  #pragma unroll
@@ -2349,7 +2368,7 @@ index d5ff93b91..9e56d790e 100644
          const int aux_q4 = get_int_b2(bq4->qs, iqs + l);
          const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
  
-@@ -1414,6 +1534,34 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
+@@ -1414,6 +1537,34 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
      return d * sumi;
  }
  

@@ -123,15 +123,27 @@ type RuntimeAdminConfig struct {
 	HostKVCacheGB       *float64 `json:"host_kv_cache_gb,omitempty"`
 }
 
-func initHostKVCacheStoreDir() (dir string, owned bool) {
+func initHostKVCacheStoreDir(requiredBytes ...uint64) (dir string, owned bool) {
 	if custom := strings.TrimSpace(os.Getenv("OLLAMA_HOST_KV_CACHE_DIR")); custom != "" {
 		_ = os.MkdirAll(custom, 0o700)
 		return custom, false
 	}
 
+	var wantBytes uint64
+	if len(requiredBytes) > 0 && requiredBytes[0] > 0 {
+		wantBytes = requiredBytes[0]
+	} else if raw := strings.TrimSpace(envconfig.HostKVCacheGB()); raw != "" {
+		if b, err := llm.ParseHostKVCacheBytes(raw); err == nil {
+			wantBytes = b
+		}
+	}
+	// Require at least max(wantBytes, 256 MiB) free on /dev/shm so default 64 MiB container
+	// tmpfs mounts automatically fall back to os.TempDir() instead of exhausting POSIX shm.
+	minShmBytes := max(wantBytes, 256*uint64(format.MebiByte))
+
 	baseDir := os.TempDir()
 	if runtime.GOOS == "linux" {
-		if st, err := os.Stat("/dev/shm"); err == nil && st.IsDir() {
+		if st, err := os.Stat("/dev/shm"); err == nil && st.IsDir() && filesystemHasCapacity("/dev/shm", minShmBytes) {
 			baseDir = "/dev/shm"
 		}
 	}
@@ -166,13 +178,22 @@ func initHostKVCacheStoreDir() (dir string, owned bool) {
 }
 
 func (s *Scheduler) HostKVCacheDir() string {
-	s.cfgMu.RLock()
+	wantBytes, _ := s.HostKVCacheBytes()
+	s.cfgMu.Lock()
 	dir := s.hostKVCacheDir
-	s.cfgMu.RUnlock()
+	owned := s.ownsHostKVCacheDir
+	// If hot-reloaded HostKVCacheGB outgrows a daemon-owned /dev/shm directory, migrate to os.TempDir().
+	if dir != "" && owned && wantBytes > 0 && strings.HasPrefix(dir, "/dev/shm/") && !filesystemHasCapacity("/dev/shm", wantBytes) {
+		newDir := filepath.Join(os.TempDir(), filepath.Base(dir))
+		_ = os.MkdirAll(newDir, 0o700)
+		s.hostKVCacheDir = newDir
+		dir = newDir
+	}
+	s.cfgMu.Unlock()
 	if dir != "" {
 		return dir
 	}
-	d, _ := initHostKVCacheStoreDir()
+	d, _ := initHostKVCacheStoreDir(wantBytes)
 	return d
 }
 
