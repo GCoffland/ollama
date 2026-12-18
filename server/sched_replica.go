@@ -78,10 +78,26 @@ func ComputePromptPrefixHashes(promptText string) []uint64 {
 
 // WithRequestSchedulingMeta attaches priority and prompt prefix locality metadata to ctx.
 func WithRequestSchedulingMeta(ctx context.Context, priority int, promptText string) context.Context {
-	estTokens := max(len(promptText)/4, 16)
+	return WithRequestSchedulingMetaFull(ctx, priority, promptText, len(promptText), 0)
+}
+
+// WithRequestSchedulingMetaFull attaches priority, prefix hashes over prefixSample, and an
+// un-truncated token budget estimate derived from totalPromptBytes and numPredictHint.
+func WithRequestSchedulingMetaFull(ctx context.Context, priority int, prefixSample string, totalPromptBytes int, numPredictHint int) context.Context {
+	if totalPromptBytes < len(prefixSample) {
+		totalPromptBytes = len(prefixSample)
+	}
+	// Structured JSON, code, and numeric records average ~3 bytes/token; reserve conservative
+	// prompt + generation headroom so burst arrivals queue rather than over-admitting KV capacity.
+	estTokens := max((totalPromptBytes+2)/3, 16)
+	if numPredictHint > 0 {
+		estTokens += min(numPredictHint, 1024)
+	} else if totalPromptBytes > 256 {
+		estTokens += 256
+	}
 	meta := requestSchedMeta{
 		priority:        priority,
-		prefixHashes:    ComputePromptPrefixHashes(promptText),
+		prefixHashes:    ComputePromptPrefixHashes(prefixSample),
 		estimatedTokens: estTokens,
 	}
 	return context.WithValue(ctx, requestSchedMetaKey{}, meta)
@@ -568,9 +584,11 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 		r.refMu.Lock()
 		inFlight := int(r.activeLoadLocked())
 		idle := r.isIdleLocked()
-		freeKV := r.freeKVTokensLocked()
+		freeKV := r.admissibleFreeKVTokensLocked()
 		slotOK := r.numParallel <= 0 || inFlight < r.numParallel
-		if r.kvLiveTelemetry {
+		// Never block a single request when the runner is completely idle (inFlight == 0) so
+		// llama-server can validate exact tokenized length without risking a queue deadlock.
+		if !idle && r.kvLiveTelemetry {
 			needTokens := max(req.estimatedTokens, 16)
 			slotOK = slotOK && freeKV >= needTokens
 		}
@@ -710,6 +728,40 @@ func (runner *runnerRef) totalKVTokensLocked() int {
 		return runner.Options.NumCtx * max(runner.numParallel, 1)
 	}
 	return 0
+}
+
+func (runner *runnerRef) reserveKVForRequestLocked(req *LlmRequest) {
+	if req == nil || req.reservedKVTokens > 0 {
+		return
+	}
+	est := max(req.estimatedTokens, 16)
+	if total := runner.totalKVTokensLocked(); total > 0 && est > total {
+		est = total
+	}
+	req.reservedKVTokens = est
+	runner.kvReservedTokens += est
+}
+
+func (runner *runnerRef) releaseKVForRequestLocked(req *LlmRequest) {
+	if req == nil || req.reservedKVTokens <= 0 {
+		return
+	}
+	if runner.kvReservedTokens >= req.reservedKVTokens {
+		runner.kvReservedTokens -= req.reservedKVTokens
+	} else {
+		runner.kvReservedTokens = 0
+	}
+	req.reservedKVTokens = 0
+}
+
+func (runner *runnerRef) admissibleFreeKVTokensLocked() int {
+	liveFree := runner.freeKVTokensLocked()
+	total := runner.totalKVTokensLocked()
+	if total <= 0 || runner.kvReservedTokens <= 0 {
+		return liveFree
+	}
+	reservedCap := max(total-runner.kvReservedTokens, 0)
+	return min(liveFree, reservedCap)
 }
 
 func (runner *runnerRef) freeKVTokensLocked() int {

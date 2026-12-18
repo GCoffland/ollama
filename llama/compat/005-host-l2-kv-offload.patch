@@ -42,7 +42,7 @@ index 09c210020..91c2f509f 100644
 +    return ggml_backend_meta_buffer_simple_tensor(const_cast<ggml_tensor *>(tensor), rank);
 +}
 diff --git a/include/llama.h b/include/llama.h
-index 16e7f4afe..7afe0f9a4 100644
+index 16e7f4afe..19db7e846 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -862,6 +862,10 @@ extern "C" {
@@ -56,8 +56,42 @@ index 16e7f4afe..7afe0f9a4 100644
      };
  
      // Query block-paged KV + RadixTree telemetry; returns false if paged mode is inactive on ctx.
+@@ -891,6 +895,17 @@ extern "C" {
+                    const uint8_t * aux_ckpt_data,
+                           size_t   aux_ckpt_size);
+ 
++    LLAMA_API uint32_t llama_kv_radix_commit_seq_v2(
++            struct llama_context * ctx,
++                    llama_seq_id   seq_id,
++               const llama_token * tokens,
++                          size_t   n_tokens,
++                        uint64_t   lora_hash,
++                            bool   save_partial_checkpoint,
++                   const uint8_t * aux_ckpt_data,
++                          size_t   aux_ckpt_size,
++                            bool   flush_l2);
++
+     // Match the longest block-aligned prefix of `tokens` (leaving >= 1 suffix token to evaluate) in the global
+     // RadixTree, attach matched physical KV pages zero-copy to `seq_id`, and restore any required hybrid
+     // recurrent/partial state checkpoint into `seq_id`.
+@@ -921,6 +936,15 @@ extern "C" {
+                               uint64_t   lora_hash,
+                                   bool   require_aux_ckpt);
+ 
++    // Read-only probe returning how many matched prefix tokens are already actively pinned in GPU VRAM
++    // (`active_seq_refs > 0`) and therefore require zero additional pages from `free + evictable_radix`.
++    LLAMA_API uint32_t llama_kv_radix_peek_match_pinned(
++            const struct llama_context * ctx,
++                     const llama_token * tokens,
++                                size_t   n_tokens,
++                              uint64_t   lora_hash,
++                                  bool   require_aux_ckpt);
++
+     //
+     // State / sessions
+     //
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index fd1a1ed0f..5d0f5bfc1 100644
+index fd1a1ed0f..666a67a5a 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -9,6 +9,7 @@
@@ -68,7 +102,7 @@ index fd1a1ed0f..5d0f5bfc1 100644
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -5093,6 +5094,12 @@ bool llama_kv_cache_get_paged_stats(const llama_context * ctx, llama_kv_paged_st
+@@ -5093,10 +5094,16 @@ bool llama_kv_cache_get_paged_stats(const llama_context * ctx, llama_kv_paged_st
          return false;
      }
      kv->get_page_pool()->get_stats(*stats);
@@ -81,28 +115,43 @@ index fd1a1ed0f..5d0f5bfc1 100644
      return true;
  }
  
-@@ -5148,7 +5155,11 @@ uint32_t llama_kv_radix_commit_seq_ext(
+-uint32_t llama_kv_radix_commit_seq_ext(
++uint32_t llama_kv_radix_commit_seq_v2(
+         llama_context * ctx,
+         llama_seq_id seq_id,
+         const llama_token * tokens,
+@@ -5104,7 +5111,8 @@ uint32_t llama_kv_radix_commit_seq_ext(
+         uint64_t lora_hash,
+         bool save_partial_checkpoint,
+         const uint8_t * aux_ckpt_data,
+-        size_t aux_ckpt_size) {
++        size_t aux_ckpt_size,
++        bool flush_l2) {
+     if (!ctx || !tokens || n_tokens < LLAMA_KV_PAGE_SIZE) {
+         return 0;
+     }
+@@ -5148,7 +5156,11 @@ uint32_t llama_kv_radix_commit_seq_ext(
          }
      }
  
 -    return kv->get_page_pool()->radix_commit_seq(
 +    llama_kv_l2_store * l2 = kv->get_l2_store();
-+    const bool use_l2 = (l2 != nullptr && l2->is_enabled());
++    const bool do_l2 = flush_l2 && (l2 != nullptr && l2->is_enabled());
 +    std::vector<llama_kv_page_pool::l2_commit_desc> l2_commits;
 +
 +    const uint32_t committed = kv->get_page_pool()->radix_commit_seq(
          kv->get_cells_mut(seq_id),
          seq_id,
          tokens,
-@@ -5156,7 +5167,88 @@ uint32_t llama_kv_radix_commit_seq_ext(
+@@ -5156,7 +5168,101 @@ uint32_t llama_kv_radix_commit_seq_ext(
          lora_hash,
          std::move(partial_ckpt),
          ckpt_aligned,
 -        std::move(aux_ckpt));
 +        std::move(aux_ckpt),
-+        use_l2 ? &l2_commits : nullptr);
++        do_l2 ? &l2_commits : nullptr);
 +
-+    if (use_l2 && !l2_commits.empty()) {
++    if (do_l2 && !l2_commits.empty()) {
 +        ctx->synchronize();
 +        const uint32_t tp_world        = kv->get_l2_tp_world_size();
 +        const std::string & model_dig  = kv->get_l2_model_digest();
@@ -124,7 +173,7 @@ index fd1a1ed0f..5d0f5bfc1 100644
 +                if (desc.page_id < 0) {
 +                    continue;
 +                }
-+                const bool has_p = (r == 0) && !desc.partial_ckpt.empty();
++                const bool has_p = (r == 0) && (desc.partial_ckpt && !desc.partial_ckpt->empty());
 +                const bool has_a = (r == 0) && !desc.aux_ckpt.empty();
 +                if (l2->already_queued_or_written(model_dig, quant_type, r, tp_world, desc.prefix_hash, has_p, has_a)) {
 +                    continue;
@@ -181,11 +230,28 @@ index fd1a1ed0f..5d0f5bfc1 100644
 +    }
 +
 +    return committed;
++}
++
++uint32_t llama_kv_radix_commit_seq_ext(
++        llama_context * ctx,
++        llama_seq_id seq_id,
++        const llama_token * tokens,
++        size_t n_tokens,
++        uint64_t lora_hash,
++        bool save_partial_checkpoint,
++        const uint8_t * aux_ckpt_data,
++        size_t aux_ckpt_size) {
++    return llama_kv_radix_commit_seq_v2(
++        ctx, seq_id, tokens, n_tokens, lora_hash, save_partial_checkpoint, aux_ckpt_data, aux_ckpt_size, true);
  }
  
  uint32_t llama_kv_radix_commit_seq(
-@@ -5207,6 +5299,92 @@ uint32_t llama_kv_radix_match_and_attach_ext(
-     std::vector<uint8_t> partial_ckpt;
+@@ -5204,9 +5310,95 @@ uint32_t llama_kv_radix_match_and_attach_ext(
+     llama_memory_seq_rm(mem, seq_id, -1, -1);
+ 
+     const bool need_partial = mem->has_partial_state();
+-    std::vector<uint8_t> partial_ckpt;
++    std::shared_ptr<const std::vector<uint8_t>> partial_ckpt_ref;
      std::vector<uint8_t> aux_ckpt;
  
 +    llama_kv_l2_store * l2 = kv->get_l2_store();
@@ -277,8 +343,12 @@ index fd1a1ed0f..5d0f5bfc1 100644
      const uint32_t matched = kv->get_page_pool()->radix_match_and_attach(
          kv->get_cells_mut(seq_id),
          seq_id,
-@@ -5217,7 +5395,11 @@ uint32_t llama_kv_radix_match_and_attach_ext(
-         need_partial ? &partial_ckpt : nullptr,
+@@ -5214,10 +5406,15 @@ uint32_t llama_kv_radix_match_and_attach_ext(
+         n_tokens,
+         lora_hash,
+         need_partial,
+-        need_partial ? &partial_ckpt : nullptr,
++        nullptr,
          max_match_tokens,
          require_aux_ckpt,
 -        (require_aux_ckpt || inout_aux_ckpt_size) ? &aux_ckpt : nullptr);
@@ -286,11 +356,12 @@ index fd1a1ed0f..5d0f5bfc1 100644
 +        probe_cb,
 +        restore_batch_cb,
 +        &l2_restored_tokens,
-+        load_ckpt_cb);
++        load_ckpt_cb,
++        need_partial ? &partial_ckpt_ref : nullptr);
  
      if (matched == 0) {
          if (inout_aux_ckpt_size) {
-@@ -5226,6 +5408,10 @@ uint32_t llama_kv_radix_match_and_attach_ext(
+@@ -5226,8 +5423,12 @@ uint32_t llama_kv_radix_match_and_attach_ext(
          return 0;
      }
  
@@ -299,9 +370,21 @@ index fd1a1ed0f..5d0f5bfc1 100644
 +    }
 +
      if (need_partial) {
-         if (partial_ckpt.empty()) {
+-        if (partial_ckpt.empty()) {
++        if (!partial_ckpt_ref || partial_ckpt_ref->empty()) {
              llama_memory_seq_rm(mem, seq_id, -1, -1);
-@@ -5282,8 +5468,28 @@ uint32_t llama_kv_radix_peek_match(
+             if (inout_aux_ckpt_size) {
+                 *inout_aux_ckpt_size = 0;
+@@ -5235,7 +5436,7 @@ uint32_t llama_kv_radix_match_and_attach_ext(
+             return 0;
+         }
+         const size_t restored = llama_state_seq_set_data_ext(
+-            ctx, partial_ckpt.data(), partial_ckpt.size(), seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++            ctx, partial_ckpt_ref->data(), partial_ckpt_ref->size(), seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         if (restored == 0) {
+             llama_memory_seq_rm(mem, seq_id, -1, -1);
+             if (inout_aux_ckpt_size) {
+@@ -5282,8 +5483,51 @@ uint32_t llama_kv_radix_peek_match(
      if (!kv || !kv->get_page_pool()) {
          return 0;
      }
@@ -328,6 +411,29 @@ index fd1a1ed0f..5d0f5bfc1 100644
      return kv->get_page_pool()->radix_peek_match_tokens(
 -        tokens, n_tokens, lora_hash, mem->has_partial_state(), require_aux_ckpt);
 +        tokens, n_tokens, lora_hash, mem->has_partial_state(), require_aux_ckpt, probe_cb);
++}
++
++uint32_t llama_kv_radix_peek_match_pinned(
++        const llama_context * ctx,
++        const llama_token * tokens,
++        size_t n_tokens,
++        uint64_t lora_hash,
++        bool require_aux_ckpt) {
++    if (!ctx || !tokens || n_tokens <= LLAMA_KV_PAGE_SIZE) {
++        return 0;
++    }
++    const llama_memory_t mem = llama_get_memory(const_cast<llama_context *>(ctx));
++    if (!mem) {
++        return 0;
++    }
++    const llama_kv_cache * kv = mem->get_paged_kv_cache();
++    if (!kv || !kv->get_page_pool()) {
++        return 0;
++    }
++    uint32_t pinned_tokens = 0;
++    kv->get_page_pool()->radix_peek_match_tokens(
++        tokens, n_tokens, lora_hash, mem->has_partial_state(), require_aux_ckpt, nullptr, &pinned_tokens);
++    return pinned_tokens;
  }
  
  // llama state API
@@ -825,10 +931,10 @@ index 49ce7a493..4b6e26310 100644
      std::vector<uint32_t> seq_to_stream;
 diff --git a/src/llama-kv-l2-store.h b/src/llama-kv-l2-store.h
 new file mode 100644
-index 000000000..b3635298e
+index 000000000..43674a8d4
 --- /dev/null
 +++ b/src/llama-kv-l2-store.h
-@@ -0,0 +1,900 @@
+@@ -0,0 +1,902 @@
 +#pragma once
 +
 +#include "llama.h"
@@ -934,7 +1040,7 @@ index 000000000..b3635298e
 +        std::array<llama_kv_cell_ext, LLAMA_KV_PAGE_SIZE> saved_ext = {};
 +        pinned_buf_ptr       kv_buf;
 +        size_t               kv_bytes = 0;
-+        std::vector<uint8_t> partial_ckpt;
++        std::shared_ptr<const std::vector<uint8_t>> partial_ckpt;
 +        std::vector<uint8_t> aux_ckpt;
 +    };
 +
@@ -1048,7 +1154,8 @@ index 000000000..b3635298e
 +            release_pinned_buffer(std::move(job.kv_buf));
 +            return;
 +        }
-+        const size_t total_entry_bytes = sizeof(block_file_header) + job.kv_bytes + job.partial_ckpt.size() + job.aux_ckpt.size();
++        const size_t p_bytes = (job.partial_ckpt && !job.partial_ckpt->empty()) ? job.partial_ckpt->size() : 0;
++        const size_t total_entry_bytes = sizeof(block_file_header) + job.kv_bytes + p_bytes + job.aux_ckpt.size();
 +        if (total_entry_bytes > max_bytes) {
 +            release_pinned_buffer(std::move(job.kv_buf));
 +            return;
@@ -1056,7 +1163,7 @@ index 000000000..b3635298e
 +
 +        const uint64_t sig = compute_dedup_sig(
 +            job.model_digest, job.kv_quant_type, job.tp_rank, job.tp_world_size,
-+            job.prefix_block_hash, !job.partial_ckpt.empty(), !job.aux_ckpt.empty());
++            job.prefix_block_hash, p_bytes > 0, !job.aux_ckpt.empty());
 +
 +        {
 +            std::unique_lock<std::mutex> lock(mu);
@@ -1065,7 +1172,7 @@ index 000000000..b3635298e
 +                release_pinned_buffer(std::move(job.kv_buf));
 +                return;
 +            }
-+            while (queue.size() >= 256 && !stop_worker) {
++            while (queue.size() >= 4096 && !stop_worker) {
 +                cv_space.wait(lock);
 +            }
 +            if (stop_worker) {
@@ -1537,8 +1644,9 @@ index 000000000..b3635298e
 +        std::memcpy(hdr.tokens,    job.tokens.data(),    sizeof(hdr.tokens));
 +        std::memcpy(hdr.saved_pos, job.saved_pos.data(), sizeof(hdr.saved_pos));
 +        std::memcpy(hdr.saved_ext, job.saved_ext.data(), sizeof(hdr.saved_ext));
++        const size_t p_bytes   = (job.partial_ckpt && !job.partial_ckpt->empty()) ? job.partial_ckpt->size() : 0;
 +        hdr.kv_payload_bytes   = job.kv_bytes;
-+        hdr.partial_ckpt_bytes = (uint32_t) job.partial_ckpt.size();
++        hdr.partial_ckpt_bytes = (uint32_t) p_bytes;
 +        hdr.aux_ckpt_bytes     = (uint32_t) job.aux_ckpt.size();
 +
 +        const std::string final_path = make_block_filepath(
@@ -1566,8 +1674,8 @@ index 000000000..b3635298e
 +            if (ok && job.kv_bytes > 0) {
 +                ok = write_full(fd, job.kv_buf->ptr, job.kv_bytes);
 +            }
-+            if (ok && !job.partial_ckpt.empty()) {
-+                ok = write_full(fd, job.partial_ckpt.data(), job.partial_ckpt.size());
++            if (ok && p_bytes > 0) {
++                ok = write_full(fd, job.partial_ckpt->data(), p_bytes);
 +            }
 +            if (ok && !job.aux_ckpt.empty()) {
 +                ok = write_full(fd, job.aux_ckpt.data(), job.aux_ckpt.size());
@@ -1581,8 +1689,8 @@ index 000000000..b3635298e
 +            if (ok && job.kv_bytes > 0) {
 +                ok = std::fwrite(job.kv_buf->ptr, 1, job.kv_bytes, fp) == job.kv_bytes;
 +            }
-+            if (ok && !job.partial_ckpt.empty()) {
-+                ok = std::fwrite(job.partial_ckpt.data(), 1, job.partial_ckpt.size(), fp) == job.partial_ckpt.size();
++            if (ok && p_bytes > 0) {
++                ok = std::fwrite(job.partial_ckpt->data(), 1, p_bytes, fp) == p_bytes;
 +            }
 +            if (ok && !job.aux_ckpt.empty()) {
 +                ok = std::fwrite(job.aux_ckpt.data(), 1, job.aux_ckpt.size(), fp) == job.aux_ckpt.size();
@@ -1602,7 +1710,7 @@ index 000000000..b3635298e
 +            return;
 +        }
 +
-+        const uint64_t entry_bytes = sizeof(hdr) + job.kv_bytes + job.partial_ckpt.size() + job.aux_ckpt.size();
++        const uint64_t entry_bytes = sizeof(hdr) + job.kv_bytes + p_bytes + job.aux_ckpt.size();
 +        const uint64_t approx_total = cached_bytes.fetch_add(entry_bytes, std::memory_order_relaxed) + entry_bytes;
 +        const uint64_t n_wr = write_blocks.fetch_add(1, std::memory_order_relaxed) + 1;
 +        if (approx_total > (max_bytes * 90ULL) / 100ULL || (n_wr % 64ULL) == 0ULL) {
@@ -1730,7 +1838,7 @@ index 000000000..b3635298e
 +    std::atomic<uint64_t> cached_bytes { 0 };
 +};
 diff --git a/src/llama-kv-page-pool.h b/src/llama-kv-page-pool.h
-index 32fcc7db2..ce4eeb39c 100644
+index 32fcc7db2..41e9d1216 100644
 --- a/src/llama-kv-page-pool.h
 +++ b/src/llama-kv-page-pool.h
 @@ -9,6 +9,7 @@
@@ -1741,7 +1849,7 @@ index 32fcc7db2..ce4eeb39c 100644
  #include <limits>
  #include <memory>
  #include <mutex>
-@@ -46,11 +47,16 @@ public:
+@@ -46,22 +47,77 @@ public:
          int32_t  parent_id   = -1;
          uint32_t depth       = 0; // 1-indexed block depth from root (root = 0)
          uint64_t key_hash    = 0;
@@ -1758,7 +1866,13 @@ index 32fcc7db2..ce4eeb39c 100644
          std::array<llama_token, LLAMA_KV_PAGE_SIZE> tokens = {};
  
          // Optional hybrid recurrent / SWA partial state checkpoint at the end of this 16-token block
-@@ -62,6 +68,55 @@ public:
+         // (covers tokens [0 .. depth*16 - 1]), plus optional auxiliary speculative boundary state (MTP pending_h).
+-        std::vector<uint8_t> partial_ckpt;
++        // Stored via shared_ptr so passing large (~170 MiB on 27B) checkpoints to L2 write jobs is zero-copy.
++        std::shared_ptr<const std::vector<uint8_t>> partial_ckpt;
+         std::vector<uint8_t> aux_ckpt;
+ 
+         // Child edges keyed by 64-bit block hash (vector handles any 64-bit hash collision safely).
          std::unordered_map<uint64_t, std::vector<int32_t>> children;
      };
  
@@ -1771,7 +1885,7 @@ index 32fcc7db2..ce4eeb39c 100644
 +        std::array<llama_token,       LLAMA_KV_PAGE_SIZE> tokens    = {};
 +        std::array<llama_pos,         LLAMA_KV_PAGE_SIZE> saved_pos = {};
 +        std::array<llama_kv_cell_ext, LLAMA_KV_PAGE_SIZE> saved_ext = {};
-+        std::vector<uint8_t> partial_ckpt;
++        std::shared_ptr<const std::vector<uint8_t>> partial_ckpt;
 +        std::vector<uint8_t> aux_ckpt;
 +    };
 +
@@ -1814,7 +1928,7 @@ index 32fcc7db2..ce4eeb39c 100644
      struct prepare_snapshot {
          std::array<std::vector<int32_t>, LLAMA_MAX_SEQ> seq_pages;
          std::array<uint32_t,             LLAMA_MAX_SEQ> seq_tail_offset;
-@@ -306,9 +361,13 @@ public:
+@@ -306,9 +362,13 @@ public:
              uint64_t lora_hash,
              std::vector<uint8_t> && partial_ckpt,
              bool partial_ckpt_aligned,
@@ -1829,7 +1943,7 @@ index 32fcc7db2..ce4eeb39c 100644
          if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || !tokens || n_tokens < LLAMA_KV_PAGE_SIZE) {
              return 0;
          }
-@@ -322,6 +381,8 @@ public:
+@@ -322,6 +382,8 @@ public:
  
          int32_t cur_node_id = 0; // root
          uint32_t committed_blocks = 0;
@@ -1838,7 +1952,7 @@ index 32fcc7db2..ce4eeb39c 100644
  
          for (size_t b = 0; b < n_blocks; ++b) {
              const int32_t seq_page_id = seq_pages[seq_id][b];
-@@ -346,6 +407,7 @@ public:
+@@ -346,6 +408,7 @@ public:
  
              const llama_token * block_toks = tokens + b * LLAMA_KV_PAGE_SIZE;
              const uint64_t h = hash_block(block_toks, lora_hash);
@@ -1846,7 +1960,7 @@ index 32fcc7db2..ce4eeb39c 100644
  
              int32_t child_id = find_child_locked(cur_node_id, h, block_toks, lora_hash);
              if (child_id >= 0) {
-@@ -386,6 +448,7 @@ public:
+@@ -386,6 +449,7 @@ public:
                  }
  
                  cur_node_id = child_id;
@@ -1854,7 +1968,7 @@ index 32fcc7db2..ce4eeb39c 100644
                  committed_blocks++;
                  continue;
              }
-@@ -408,6 +471,7 @@ public:
+@@ -408,6 +472,7 @@ public:
              nd.parent_id   = cur_node_id;
              nd.depth       = (uint32_t) (b + 1);
              nd.key_hash    = h;
@@ -1862,7 +1976,7 @@ index 32fcc7db2..ce4eeb39c 100644
              nd.lora_hash   = lora_hash;
              nd.page_id     = seq_page_id;
              nd.last_access = ++lru_clock;
-@@ -421,6 +485,7 @@ public:
+@@ -421,6 +486,7 @@ public:
              radix_cached_pages++;
  
              cur_node_id = new_node_id;
@@ -1870,7 +1984,7 @@ index 32fcc7db2..ce4eeb39c 100644
              committed_blocks++;
          }
  
-@@ -435,6 +500,35 @@ public:
+@@ -435,6 +501,35 @@ public:
              }
          }
  
@@ -1880,7 +1994,7 @@ index 32fcc7db2..ce4eeb39c 100644
 +                if (nd.page_id < 0 || (uint32_t) nd.page_id >= n_pages) {
 +                    continue;
 +                }
-+                const bool has_p = !nd.partial_ckpt.empty();
++                const bool has_p = (nd.partial_ckpt && !nd.partial_ckpt->empty());
 +                const bool has_a = !nd.aux_ckpt.empty();
 +                if (!nd.l2_published || (has_p && !nd.l2_has_partial_ckpt) || (has_a && !nd.l2_has_aux_ckpt)) {
 +                    l2_commit_desc desc;
@@ -1906,15 +2020,19 @@ index 32fcc7db2..ce4eeb39c 100644
          return committed_blocks * LLAMA_KV_PAGE_SIZE;
      }
  
-@@ -443,45 +537,67 @@ public:
+@@ -443,45 +538,84 @@ public:
              size_t n_tokens,
              uint64_t lora_hash,
              bool require_partial_ckpt,
 -            bool require_aux_ckpt) const {
 +            bool require_aux_ckpt,
-+            const l2_probe_fn & l2_probe = nullptr) const {
++            const l2_probe_fn & l2_probe = nullptr,
++            uint32_t * out_already_pinned_tokens = nullptr) const {
          std::lock_guard<std::mutex> lock(mu);
  
++        if (out_already_pinned_tokens) {
++            *out_already_pinned_tokens = 0;
++        }
          if (!tokens || n_tokens <= LLAMA_KV_PAGE_SIZE) {
              return 0;
          }
@@ -1927,6 +2045,7 @@ index 32fcc7db2..ce4eeb39c 100644
 +        struct match_cand {
 +            bool has_partial;
 +            bool has_aux;
++            bool is_pinned;
 +        };
 +        std::vector<match_cand> matched;
 +        matched.reserve(max_blocks);
@@ -1944,7 +2063,10 @@ index 32fcc7db2..ce4eeb39c 100644
 -            matched_nodes.push_back(child_id);
 -            cur_node_id = child_id;
 +            const auto & nd = nodes[child_id];
-+            matched.push_back({ !nd.partial_ckpt.empty(), !nd.aux_ckpt.empty() });
++            const bool has_p = (nd.partial_ckpt && !nd.partial_ckpt->empty()) || (l2_probe != nullptr && nd.l2_has_partial_ckpt);
++            const bool has_a = !nd.aux_ckpt.empty() || (l2_probe != nullptr && nd.l2_has_aux_ckpt);
++            const bool pinned = (nd.page_id >= 0 && (uint32_t) nd.page_id < n_pages && pages[nd.page_id].active_seq_refs > 0);
++            matched.push_back({ has_p, has_a, pinned });
 +            cur_node_id     = child_id;
 +            cur_prefix_hash = nd.prefix_hash;
          }
@@ -1963,7 +2085,7 @@ index 32fcc7db2..ce4eeb39c 100644
 +                if (!l2_probe(pfx_hash, lora_hash, (uint32_t) (b + 1), block_toks, has_p, has_a)) {
 +                    break;
 +                }
-+                matched.push_back({ has_p, has_a });
++                matched.push_back({ has_p, has_a, false });
 +                cur_prefix_hash = pfx_hash;
 +            }
 +        }
@@ -1978,6 +2100,15 @@ index 32fcc7db2..ce4eeb39c 100644
              }
          }
 -        return (uint32_t) (matched_nodes.size() * LLAMA_KV_PAGE_SIZE);
++        if (out_already_pinned_tokens) {
++            uint32_t n_pinned_blocks = 0;
++            for (const auto & c : matched) {
++                if (c.is_pinned) {
++                    n_pinned_blocks++;
++                }
++            }
++            *out_already_pinned_tokens = n_pinned_blocks * LLAMA_KV_PAGE_SIZE;
++        }
 +        return (uint32_t) (matched.size() * LLAMA_KV_PAGE_SIZE);
      }
  
@@ -1993,7 +2124,7 @@ index 32fcc7db2..ce4eeb39c 100644
      uint32_t radix_match_and_attach(
              llama_kv_cells & cells,
              llama_seq_id seq_id,
-@@ -492,7 +608,11 @@ public:
+@@ -492,15 +626,26 @@ public:
              std::vector<uint8_t> * out_partial_ckpt,
              uint32_t max_match_tokens = 0,
              bool require_aux_ckpt = false,
@@ -2002,11 +2133,16 @@ index 32fcc7db2..ce4eeb39c 100644
 +            const l2_probe_fn & l2_probe = nullptr,
 +            const l2_restore_batch_fn & l2_restore_batch = nullptr,
 +            uint32_t * out_l2_hit_tokens = nullptr,
-+            const l2_load_ckpt_fn & l2_load_ckpt = nullptr) {
++            const l2_load_ckpt_fn & l2_load_ckpt = nullptr,
++            std::shared_ptr<const std::vector<uint8_t>> * out_partial_ckpt_ref = nullptr) {
          std::lock_guard<std::mutex> lock(mu);
  
          if (out_partial_ckpt) {
-@@ -501,6 +621,9 @@ public:
+             out_partial_ckpt->clear();
+         }
++        if (out_partial_ckpt_ref) {
++            out_partial_ckpt_ref->reset();
++        }
          if (out_aux_ckpt) {
              out_aux_ckpt->clear();
          }
@@ -2016,7 +2152,7 @@ index 32fcc7db2..ce4eeb39c 100644
          if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || !tokens || n_tokens <= LLAMA_KV_PAGE_SIZE) {
              // Note: n_tokens <= 16 cannot skip a full 16-token block while leaving >=1 suffix token for logits.
              return 0;
-@@ -522,8 +645,10 @@ public:
+@@ -522,8 +667,10 @@ public:
          std::vector<int32_t> matched_nodes;
          matched_nodes.reserve(max_blocks);
  
@@ -2029,7 +2165,7 @@ index 32fcc7db2..ce4eeb39c 100644
              const llama_token * block_toks = tokens + b * LLAMA_KV_PAGE_SIZE;
              const uint64_t h = hash_block(block_toks, lora_hash);
              const int32_t child_id = find_child_locked(cur_node_id, h, block_toks, lora_hash);
-@@ -531,18 +656,191 @@ public:
+@@ -531,18 +678,191 @@ public:
                  break;
              }
              matched_nodes.push_back(child_id);
@@ -2192,8 +2328,9 @@ index 32fcc7db2..ce4eeb39c 100644
          if (require_partial_ckpt || require_aux_ckpt) {
              while (!matched_nodes.empty()) {
 -                const auto & nd = nodes[matched_nodes.back()];
+-                if ((require_partial_ckpt && nd.partial_ckpt.empty()) ||
 +                auto & nd = nodes[matched_nodes.back()];
-+                const bool missing_p = require_partial_ckpt && nd.partial_ckpt.empty();
++                const bool missing_p = require_partial_ckpt && (!nd.partial_ckpt || nd.partial_ckpt->empty());
 +                const bool missing_a = require_aux_ckpt     && nd.aux_ckpt.empty();
 +                if ((missing_p || missing_a) && l2_load_ckpt &&
 +                    (!missing_p || nd.l2_has_partial_ckpt) &&
@@ -2211,7 +2348,7 @@ index 32fcc7db2..ce4eeb39c 100644
 +                        }
 +                    }
 +                }
-                 if ((require_partial_ckpt && nd.partial_ckpt.empty()) ||
++                if ((require_partial_ckpt && (!nd.partial_ckpt || nd.partial_ckpt->empty())) ||
                      (require_aux_ckpt && nd.aux_ckpt.empty())) {
 +                    const int32_t drop_page = nd.page_id;
 +                    if (drop_page >= 0 && pages[drop_page].active_seq_refs > 0) {
@@ -2223,7 +2360,22 @@ index 32fcc7db2..ce4eeb39c 100644
                      matched_nodes.pop_back();
                  } else {
                      break;
-@@ -560,10 +858,10 @@ public:
+@@ -551,8 +871,12 @@ public:
+             if (matched_nodes.empty()) {
+                 return 0;
+             }
+-            if (require_partial_ckpt && out_partial_ckpt) {
+-                *out_partial_ckpt = nodes[matched_nodes.back()].partial_ckpt;
++            if (require_partial_ckpt) {
++                if (out_partial_ckpt_ref) {
++                    *out_partial_ckpt_ref = nodes[matched_nodes.back()].partial_ckpt;
++                } else if (out_partial_ckpt && nodes[matched_nodes.back()].partial_ckpt) {
++                    *out_partial_ckpt = *nodes[matched_nodes.back()].partial_ckpt;
++                }
+             }
+         }
+ 
+@@ -560,10 +884,10 @@ public:
              *out_aux_ckpt = nodes[matched_nodes.back()].aux_ckpt;
          }
  
@@ -2237,7 +2389,7 @@ index 32fcc7db2..ce4eeb39c 100644
              nd.last_access = ++lru_clock;
  
              const int32_t page_id = nd.page_id;
-@@ -584,13 +882,15 @@ public:
+@@ -584,13 +908,15 @@ public:
                  }
              }
  
@@ -2254,11 +2406,84 @@ index 32fcc7db2..ce4eeb39c 100644
          return matched_tokens;
      }
  
+@@ -806,16 +1132,16 @@ private:
+     }
+ 
+     void clear_node_ckpt_locked(radix_node & nd) {
+-        if (!nd.partial_ckpt.empty()) {
+-            if (total_partial_ckpt_bytes >= nd.partial_ckpt.size()) {
+-                total_partial_ckpt_bytes -= nd.partial_ckpt.size();
++        if (nd.partial_ckpt && !nd.partial_ckpt->empty()) {
++            if (total_partial_ckpt_bytes >= nd.partial_ckpt->size()) {
++                total_partial_ckpt_bytes -= nd.partial_ckpt->size();
+             } else {
+                 total_partial_ckpt_bytes = 0;
+             }
+             if (recurrent_ckpt_count > 0) {
+                 recurrent_ckpt_count--;
+             }
+-            std::vector<uint8_t>().swap(nd.partial_ckpt);
++            nd.partial_ckpt.reset();
+         }
+         if (!nd.aux_ckpt.empty()) {
+             std::vector<uint8_t>().swap(nd.aux_ckpt);
+@@ -827,6 +1153,12 @@ private:
+             return;
+         }
+ 
++        // Ensure in-RAM RadixTree budget can hold at least 4 active milestones on 27B+ hybrid models (~170 MiB each).
++        const size_t min_four = std::min<size_t>(1024ULL * 1024ULL * 1024ULL, ckpt.size() * 4);
++        if (max_partial_ckpt_bytes < min_four) {
++            max_partial_ckpt_bytes = min_four;
++        }
++
+         auto & target = nodes[node_id];
+         clear_node_ckpt_locked(target);
+ 
+@@ -835,7 +1167,7 @@ private:
+             int32_t victim_id = -1;
+             uint64_t oldest   = std::numeric_limits<uint64_t>::max();
+             for (size_t idx = 1; idx < nodes.size(); ++idx) {
+-                if ((int32_t) idx == node_id || !nodes[idx].alive || nodes[idx].partial_ckpt.empty()) {
++                if ((int32_t) idx == node_id || !nodes[idx].alive || !nodes[idx].partial_ckpt || nodes[idx].partial_ckpt->empty()) {
+                     continue;
+                 }
+                 if (nodes[idx].last_access < oldest) {
+@@ -851,7 +1183,7 @@ private:
+ 
+         total_partial_ckpt_bytes += ckpt.size();
+         recurrent_ckpt_count++;
+-        target.partial_ckpt = std::move(ckpt);
++        target.partial_ckpt = std::make_shared<const std::vector<uint8_t>>(std::move(ckpt));
+     }
+ 
+     // Evict the strict-LRU unpinned leaf node (children.empty() && active_seq_refs == 0) from RadixTree.
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 1cac530ad..c48c98bfa 100644
+index 1cac530ad..eb45f3702 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -2022,6 +2022,10 @@ public:
+@@ -1594,7 +1594,19 @@ private:
+             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
+ 
+             slot.callback_on_release = [this](int id_slot) {
+-                queue_tasks.pop_deferred_task(id_slot);
++                if (is_paged_kv_active()) {
++                    size_t n_wake = 1;
++                    for (const auto & s : slots) {
++                        if (!s.is_processing()) {
++                            n_wake++;
++                        }
++                    }
++                    for (size_t i = 0; i < n_wake; ++i) {
++                        queue_tasks.pop_deferred_task(id_slot);
++                    }
++                } else {
++                    queue_tasks.pop_deferred_task(id_slot);
++                }
+             };
+ 
+             slot.callback_on_reset = [this](const server_slot & slot) {
+@@ -2022,6 +2034,10 @@ public:
                  { "radix_cached_pages",    0 },
                  { "radix_hit_tokens",      0 },
                  { "recurrent_checkpoints", 0 },
@@ -2269,7 +2494,7 @@ index 1cac530ad..c48c98bfa 100644
                  { "total_tokens",          total_toks },
                  { "free_tokens",           total_toks },
                  { "used_tokens",           0 },
-@@ -2041,6 +2045,10 @@ public:
+@@ -2041,6 +2057,10 @@ public:
              { "radix_cached_pages",    st.radix_cached_pages },
              { "radix_hit_tokens",      st.radix_hit_tokens },
              { "recurrent_checkpoints", st.recurrent_checkpoints },
@@ -2280,3 +2505,235 @@ index 1cac530ad..c48c98bfa 100644
              { "total_tokens",          st.total_pages * st.page_size },
              { "free_tokens",           reclaimable_pages * st.page_size },
              { "used_tokens",           st.pinned_pages * st.page_size },
+@@ -2049,7 +2069,7 @@ public:
+ 
+ private:
+ 
+-    void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX) {
++    void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX, bool flush_l2 = true) {
+         if (!is_paged_kv_active()) {
+             return;
+         }
+@@ -2102,7 +2122,7 @@ private:
+         const bool has_spec_aux = at_exact_end && spec && common_speculative_get_state(spec.get(), slot.id, data_spec) && !data_spec.empty();
+ 
+         const llama_token * raw_toks = &stoks[0];
+-        const uint32_t committed_tgt = llama_kv_radix_commit_seq_ext(
++        const uint32_t committed_tgt = llama_kv_radix_commit_seq_v2(
+             ctx_tgt,
+             slot.id,
+             raw_toks,
+@@ -2110,10 +2130,11 @@ private:
+             lora_hash,
+             /* save_partial_checkpoint = */ true,
+             has_spec_aux ? data_spec.data() : nullptr,
+-            has_spec_aux ? data_spec.size() : 0);
++            has_spec_aux ? data_spec.size() : 0,
++            flush_l2);
+ 
+         if (sep_dft && committed_tgt >= LLAMA_KV_PAGE_SIZE) {
+-            llama_kv_radix_commit_seq_ext(
++            llama_kv_radix_commit_seq_v2(
+                 ctx_dft,
+                 slot.id,
+                 raw_toks,
+@@ -2121,7 +2142,8 @@ private:
+                 lora_hash,
+                 /* save_partial_checkpoint = */ true,
+                 nullptr,
+-                0);
++                0,
++                flush_l2);
+         }
+     }
+ 
+@@ -3376,35 +3398,104 @@ private:
+                         }
+                     }
+ 
+-                    // Dynamic Paged KV admission control: if other slots are currently active and the
+-                    // uncached suffix of this task cannot fit in currently reclaimable KV pages, defer
+-                    // cleanly until an active slot finishes (which also publishes shared Radix blocks!).
++                    // Reject upfront if this single request alone exceeds the runner's maximum context capacity,
++                    // rather than deferring or risking a mid-batch context overflow error.
++                    if (!task.tokens.empty()) {
++                        const bool task_can_split = !task.need_embd() &&
++                            !(task.type == SERVER_TASK_TYPE_DECISION && !llama_get_causal_attn(ctx_tgt));
++                        if (!task_can_split && (int) task.n_tokens() > slot->n_ctx) {
++                            send_error(task,
++                                       string_format("input (%d tokens) is larger than the max context size (%d tokens). skipping",
++                                                     (int) task.n_tokens(), slot->n_ctx),
++                                       ERROR_TYPE_EXCEED_CONTEXT_SIZE);
++                            break;
++                        }
++                        if (task_can_split && !params_base.ctx_shift && (int) task.n_tokens() >= slot->n_ctx) {
++                            send_error(task,
++                                       string_format("request (%d tokens) exceeds the available context size (%d tokens), try increasing it",
++                                                     (int) task.n_tokens(), slot->n_ctx),
++                                       ERROR_TYPE_EXCEED_CONTEXT_SIZE);
++                            break;
++                        }
++                    }
++
++                    // Dynamic Paged KV admission control: if other slots are currently active and the combined
++                    // KV demand (already pinned pages + active slots' unmaterialized prompt & decode reserve +
++                    // this candidate's unpinned prompt & decode reserve) exceeds total reclaimable KV pages,
++                    // defer cleanly in queue_tasks until an active slot finishes and releases KV pages.
+                     if (is_paged_kv_active() && !task.tokens.empty()) {
+-                        bool any_active = false;
+-                        for (const auto & s : slots) {
+-                            if (s.is_processing()) {
+-                                any_active = true;
+-                                break;
++                        uint32_t n_active_slots = 0;
++                        uint32_t reserved_active_pages = 0;
++                        llama_kv_paged_stats kv_st = {};
++                        const bool have_st = llama_kv_cache_get_paged_stats(ctx_tgt, &kv_st) && kv_st.page_size > 0;
++                        if (have_st && has_separate_paged_dft()) {
++                            llama_kv_paged_stats dft_st = {};
++                            if (llama_kv_cache_get_paged_stats(ctx_dft, &dft_st) && dft_st.page_size == kv_st.page_size) {
++                                const uint32_t tgt_avail = kv_st.free_pages + kv_st.evictable_radix_pages;
++                                const uint32_t dft_avail = dft_st.free_pages + dft_st.evictable_radix_pages;
++                                if (dft_avail < tgt_avail) {
++                                    kv_st.free_pages            = dft_st.free_pages;
++                                    kv_st.evictable_radix_pages = dft_st.evictable_radix_pages;
++                                }
+                             }
+                         }
+-                        if (any_active) {
+-                            llama_kv_paged_stats kv_st = {};
+-                            if (llama_kv_cache_get_paged_stats(ctx_tgt, &kv_st) && kv_st.page_size > 0) {
++
++                        if (have_st) {
++                            for (const auto & s : slots) {
++                                if (!s.is_processing() || !s.task) {
++                                    continue;
++                                }
++                                n_active_slots++;
++                                const int32_t s_total_prompt = s.task->n_tokens();
++                                const int32_t s_done_prompt  = std::min<int32_t>(s.prompt.n_tokens(), s_total_prompt);
++                                const uint32_t s_rem_prompt  = (uint32_t) std::max<int32_t>(0, s_total_prompt - s_done_prompt);
++
++                                uint32_t s_rem_gen = 0;
++                                if (s.task->need_sampling()) {
++                                    const int32_t s_max_gen = std::max<int32_t>(0, s.n_ctx - std::max<int32_t>(s_total_prompt, s.prompt.n_tokens()));
++                                    if (s.n_predict_max >= 0) {
++                                        const int32_t rem_pred = std::max<int32_t>(0, s.n_predict_max - (int32_t) s.stats.n_gen);
++                                        s_rem_gen = (uint32_t) std::min<int32_t>(std::min<int32_t>(rem_pred, 2048), s_max_gen);
++                                    } else {
++                                        s_rem_gen = (uint32_t) std::min<int32_t>(1024, s_max_gen);
++                                    }
++                                }
++                                const uint32_t s_spec_pad = spec ? 2U : 1U;
++                                reserved_active_pages += (s_rem_prompt + s_rem_gen + kv_st.page_size - 1) / kv_st.page_size + s_spec_pad;
++                            }
++
++                            if (n_active_slots > 0) {
+                                 std::vector<uint8_t> probe_spec;
+                                 const bool req_aux = spec && common_speculative_get_state(spec.get(), slot->id, probe_spec) && !probe_spec.empty();
+                                 const uint64_t lhash = compute_lora_hash(get_task_lora(task));
+                                 const size_t text_prefix = leading_text_prefix_len(task.tokens);
+                                 const size_t probe_len = text_prefix < task.tokens.size() ? text_prefix + 1 : task.tokens.size();
+                                 const llama_token * probe_ptr = &static_cast<const server_tokens &>(task.tokens)[0];
+-                                const uint32_t cached = (task.params.cache_prompt && !task.is_stateless() && !is_enc_dec && text_prefix >= LLAMA_KV_PAGE_SIZE)
+-                                    ? llama_kv_radix_peek_match(ctx_tgt, probe_ptr, probe_len, lhash, req_aux)
++
++                                // Only pages already actively pinned in GPU VRAM cost 0 from (free + evictable_radix).
++                                const uint32_t pinned_cached = (task.params.cache_prompt && !task.is_stateless() && !is_enc_dec && text_prefix >= LLAMA_KV_PAGE_SIZE)
++                                    ? llama_kv_radix_peek_match_pinned(ctx_tgt, probe_ptr, probe_len, lhash, req_aux)
+                                     : 0;
+-                                const uint32_t uncached_toks = (uint32_t) task.n_tokens() > cached ? (uint32_t) task.n_tokens() - cached : 1;
+-                                const uint32_t needed_pages  = (uncached_toks + kv_st.page_size - 1) / kv_st.page_size + 1;
+-                                const uint32_t avail_pages   = kv_st.free_pages + kv_st.evictable_radix_pages;
+-                                if (avail_pages < needed_pages) {
+-                                    SRV_DBG("paged KV pool busy (avail_pages=%u < needed_pages=%u, cached=%u), defer task id=%d\n",
+-                                            avail_pages, needed_pages, cached, id_task);
++                                const uint32_t new_prompt_toks = (uint32_t) task.n_tokens() > pinned_cached
++                                    ? (uint32_t) task.n_tokens() - pinned_cached
++                                    : 1U;
++
++                                uint32_t cand_gen_reserve = 0;
++                                if (task.need_sampling()) {
++                                    const int32_t c_max_gen = std::max<int32_t>(0, slot->n_ctx - (int32_t) task.n_tokens());
++                                    const int32_t c_n_pred  = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
++                                    if (c_n_pred >= 0) {
++                                        cand_gen_reserve = (uint32_t) std::min<int32_t>(std::min<int32_t>(c_n_pred, 2048), c_max_gen);
++                                    } else {
++                                        cand_gen_reserve = (uint32_t) std::min<int32_t>(1024, c_max_gen);
++                                    }
++                                }
++
++                                const uint32_t needed_pages = (new_prompt_toks + cand_gen_reserve + kv_st.page_size - 1) / kv_st.page_size + (spec ? 2U : 1U);
++                                const uint32_t avail_pages  = kv_st.free_pages + kv_st.evictable_radix_pages;
++                                if (avail_pages < reserved_active_pages + needed_pages) {
++                                    SRV_DBG("paged KV pool busy (avail_pages=%u < reserved_active=%u + needed=%u, pinned_cached=%u), defer task id=%d\n",
++                                            avail_pages, reserved_active_pages, needed_pages, pinned_cached, id_task);
+                                     queue_tasks.defer(std::move(task));
+                                     break;
+                                 }
+@@ -4716,13 +4807,14 @@ private:
+                         !is_enc_dec &&
+                         input_text_prefix >= LLAMA_KV_PAGE_SIZE;
+ 
+-                    // If previous prefill iteration stopped cleanly on a 16-token page boundary,
+-                    // commit all decoded 16-token blocks (plus hybrid GDN recurrent + MTP state) to the RadixTree.
++                    // If previous prefill iteration stopped cleanly on a strategic 16-token page boundary,
++                    // commit decoded blocks into the in-VRAM GPU RadixTree ONLY (flush_l2 = false so prefill
++                    // never stalls on PCIe D2H KV reads or Host-RAM /dev/shm writes; L2 flushes on slot release).
+                     if (paged_radix_prompt &&
+                         slot.prompt.n_tokens() >= LLAMA_KV_PAGE_SIZE &&
+                         (size_t) slot.prompt.n_tokens() <= input_text_prefix &&
+                         (slot.prompt.n_tokens() % LLAMA_KV_PAGE_SIZE) == 0) {
+-                        slot_radix_commit(slot, (size_t) slot.prompt.n_tokens());
++                        slot_radix_commit(slot, (size_t) slot.prompt.n_tokens(), /* flush_l2 = */ false);
+                     }
+ 
+                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
+@@ -4840,6 +4932,20 @@ private:
+                     const int32_t radix_user_stop = (need_radix_ckpt && last_user_pos >= LLAMA_KV_PAGE_SIZE)
+                         ? ((int32_t) last_user_pos / LLAMA_KV_PAGE_SIZE) * LLAMA_KV_PAGE_SIZE
+                         : 0;
++                    // For short raw completion prompts (<= 4096 tokens, no multi-turn user span), capture one
++                    // prefix boundary ~28 tokens before prompt end so shared-prefix /api/generate tests hit Radix.
++                    const int32_t radix_pre_suffix_stop = (need_radix_ckpt && radix_user_stop == 0 && slot.task->n_tokens() >= 2 * LLAMA_KV_PAGE_SIZE + 16 && slot.task->n_tokens() <= 4096)
++                        ? ((slot.task->n_tokens() - 28) / LLAMA_KV_PAGE_SIZE) * LLAMA_KV_PAGE_SIZE
++                        : 0;
++                    // Mid-prefill periodic recurrent checkpoints are disabled by default so long 10k-256k hybrid
++                    // prefills run uninterrupted at 100% GPU utilization, and enabled at large intervals (>= 8192)
++                    // whenever LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT is explicitly configured.
++                    const char * env_ckpt_spacing = std::getenv("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT");
++                    const bool explicit_ckpt_spacing = (env_ckpt_spacing != nullptr && env_ckpt_spacing[0] != '\0') ||
++                        (params_base.checkpoint_min_step > 0 && params_base.checkpoint_min_step != 8192);
++                    const int32_t radix_coarse_step = (need_radix_ckpt && explicit_ckpt_spacing && params_base.n_ctx_checkpoints > 0 && params_base.checkpoint_min_step > 0)
++                        ? ((std::max<int32_t>(params_base.checkpoint_min_step, 4096) + LLAMA_KV_PAGE_SIZE - 1) / LLAMA_KV_PAGE_SIZE) * LLAMA_KV_PAGE_SIZE
++                        : 0;
+ 
+                     // add prompt tokens for processing in the current batch
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+@@ -4878,17 +4984,18 @@ private:
+                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+-                        // For hybrid recurrent/SWA or speculative (MTP) contexts, pause prefill on strategic
+-                        // 16-token page boundaries (coarse 128-token intervals, chat user-turn boundary, and
+-                        // the final 4 page boundaries before prompt end) so the next pre_decode() tick commits
+-                        // exact block-aligned Radix + GDN/MTP checkpoints for multi-user zero-copy prefix sharing.
++                        // For hybrid recurrent/SWA or speculative (MTP) contexts, pause prefill ONLY on
++                        // end-of-prompt (radix_align_stop), multi-turn chat user boundary (radix_user_stop),
++                        // raw non-chat pre-suffix boundary, and large LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT
++                        // milestones (>= 8192 default) so prefill sustains 100% GPU utilization without sawtooth stalls.
+                         if (radix_align_stop > 0) {
+                             const int32_t cur_n = slot.prompt.n_tokens();
+                             if (cur_n > 0 && cur_n <= radix_align_stop && (cur_n % LLAMA_KV_PAGE_SIZE) == 0) {
+-                                const bool is_tail_ckpt   = (cur_n + 3 * LLAMA_KV_PAGE_SIZE >= radix_align_stop);
+-                                const bool is_user_ckpt   = (radix_user_stop > 0 && cur_n == radix_user_stop);
+-                                const bool is_coarse_ckpt = (cur_n % (8 * LLAMA_KV_PAGE_SIZE)) == 0;
+-                                if (is_tail_ckpt || is_user_ckpt || is_coarse_ckpt) {
++                                const bool is_end_ckpt        = (cur_n == radix_align_stop);
++                                const bool is_user_ckpt       = (radix_user_stop > 0 && cur_n == radix_user_stop);
++                                const bool is_pre_suffix_ckpt = (radix_pre_suffix_stop > 0 && cur_n == radix_pre_suffix_stop);
++                                const bool is_coarse_ckpt     = (radix_coarse_step > 0 && (cur_n % radix_coarse_step) == 0 && (cur_n + 1024 < radix_align_stop));
++                                if (is_end_ckpt || is_user_ckpt || is_pre_suffix_ckpt || is_coarse_ckpt) {
+                                     break;
+                                 }
+                             }

@@ -57,12 +57,13 @@ type LlmRequest struct {
 
 	shift *bool
 
-	assignedRunner  *runnerRef
-	spawningReplica bool
-	prefixHashes    []uint64
-	estimatedTokens int
-	priority        int
-	enqueueSeq      uint64
+	assignedRunner   *runnerRef
+	spawningReplica  bool
+	prefixHashes     []uint64
+	estimatedTokens  int
+	reservedKVTokens int
+	priority         int
+	enqueueSeq       uint64
 }
 
 type Scheduler struct {
@@ -697,11 +698,14 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				slog.Error("finished request signal received after model unloaded", "modelPath", finishedKey)
 				continue
 			}
-			runner.refreshKVTelemetry(ctx)
 			runner.refMu.Lock()
+			runner.releaseKVForRequestLocked(finished)
 			if runner.refCount > 0 {
 				runner.refCount--
 			}
+			runner.refMu.Unlock()
+			runner.refreshKVTelemetry(ctx)
+			runner.refMu.Lock()
 			if runner.refCount <= 0 && runner.inFlightPending == 0 {
 				if runner.sessionDuration <= 0 {
 					slog.Debug("runner with zero duration has gone idle, expiring to unload", "runner", runner)
@@ -795,6 +799,7 @@ func (pending *LlmRequest) tryUseIdleRunner(runner *runnerRef, finished chan *Ll
 		return false
 	}
 	runner.refCount++
+	runner.reserveKVForRequestLocked(pending)
 	runner.recordPrefixHashesLocked(pending.prefixHashes)
 	if runner.expireTimer != nil {
 		runner.expireTimer.Stop()
@@ -822,6 +827,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 	runner.refMu.Lock()
 	defer runner.refMu.Unlock()
 	runner.refCount++
+	runner.reserveKVForRequestLocked(pending)
 	runner.recordPrefixHashesLocked(pending.prefixHashes)
 	if runner.expireTimer != nil {
 		runner.expireTimer.Stop()
@@ -1274,6 +1280,7 @@ iGPUScan:
 				runner.applyKVPagedStatsLocked(st)
 			}
 		}
+		runner.reserveKVForRequestLocked(req)
 		go func() {
 			<-req.ctx.Done()
 			slog.Debug("context for request finished")
@@ -1901,6 +1908,7 @@ type runnerRef struct {
 	kvTotalTokens       int
 	kvUsedTokens        int
 	kvFreeTokens        int
+	kvReservedTokens    int
 	kvRadixCachedTokens int
 	kvRadixHitTokens    uint64
 	kvL2HitTokens       uint64

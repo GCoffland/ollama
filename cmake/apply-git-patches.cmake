@@ -165,6 +165,34 @@ if(NOT "${_initial_fp}" STREQUAL "nogit")
         endif()
         math(EXPR _idx "${_idx} - 1")
     endwhile()
+    if(_matched_prefix EQUAL 0 AND _has_git_repo AND EXISTS "${_patch_stamp_dir}/.managed_by_ollama")
+        # A previously stamped patch chain changed (e.g. branch switch or updated .patch file);
+        # reset tracked files back to HEAD so the updated patch series applies cleanly from scratch.
+        execute_process(
+            COMMAND ${CMAKE_COMMAND} -E env ${_git_apply_env}
+                ${GIT_EXECUTABLE} diff --quiet HEAD
+            WORKING_DIRECTORY "${_patch_workdir}"
+            RESULT_VARIABLE _is_dirty
+            OUTPUT_QUIET ERROR_QUIET
+        )
+        if(NOT _is_dirty EQUAL 0)
+            message(STATUS "${PATCH_LABEL}: patch series changed, resetting ${_patch_workdir} to HEAD before re-applying...")
+            execute_process(
+                COMMAND ${CMAKE_COMMAND} -E env ${_git_apply_env}
+                    ${GIT_EXECUTABLE} checkout -- .
+                WORKING_DIRECTORY "${_patch_workdir}"
+                OUTPUT_QUIET ERROR_QUIET
+            )
+            file(GLOB _old_stamps "${_patch_stamp_dir}/*.sha256")
+            if(_old_stamps)
+                file(REMOVE ${_old_stamps})
+            endif()
+        endif()
+    endif()
+endif()
+
+if(_has_git_repo)
+    file(WRITE "${_patch_stamp_dir}/.managed_by_ollama" "1\n")
 endif()
 
 math(EXPR _last_idx "${_num_patches} - 1")
