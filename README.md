@@ -4,9 +4,67 @@
   </a>
 </p>
 
-# Ollama
+# Ollama (`GCoffland/ollama` High-Performance Serving Fork)
 
 Start building with open models. Access the latest releases locally or in the cloud with complete privacy.
+
+> **Fork Notice:** This repository (`GCoffland/ollama`) is an enhanced serving fork of [`ollama/ollama`](https://github.com/ollama/ollama) built for **long-context agentic/coding workloads, elastic multi-GPU scheduling, Paged/Radix KV caching, multi-GPU Tensor Parallelism, bounded Host-RAM L2 KV offloading, and AMD Instinct MI100 (`gfx908`) ROCm acceleration** — while remaining hardware-, VRAM-, and vendor-agnostic across NVIDIA CUDA, AMD ROCm (CDNA1/CDNA2/CDNA3/RDNA), Vulkan, Apple Metal, and CPU builds.
+
+## Fork Features & Enhancements
+
+### 1. Hard GPU-Only Placement (`OLLAMA_GPU_ONLY`)
+- Enforces **100% GPU residency** for model weights, multimodal projectors, KV cache pools, and compute graphs when `OLLAMA_GPU_ONLY=true` (`1`).
+- Prohibits silent CPU layer spillover (`NumGPU < total_layers`) and CPU runner fallback.
+- Automatically evicts idle loaded runners to reclaim VRAM before rejecting a load; if capacity is still insufficient, fails fast with an explicit HTTP `503` / `507` status error reporting byte-exact `required VRAM`, `available GPU VRAM`, and `total usable GPU VRAM`.
+
+### 2. Elastic Multi-GPU Replica Scheduler, Priority Queue & Hot Reload
+- **Dynamic `1 -> N` Replica Scaling (`OLLAMA_MAX_REPLICAS_PER_MODEL`):** Automatically spawns additional single-GPU or multi-GPU model replicas across idle GPUs when concurrent requests arrive, tracked with per-GPU atomic VRAM reservations.
+- **Prefix-Locality & Load-Aware Routing:** Computes rolling 64-byte chained FNV-1a hashes over incoming system/chat/prompt prefixes and routes requests to the loaded replica with the longest matching cached prefix and available KV headroom.
+- **Multi-GPU Pooling & Coordinated Eviction:** Pools idle GPUs and evicts lower-priority idle single-GPU replicas atomically when scheduling large multi-GPU models.
+- **Three-Tier Request Priority Queue (`X-Ollama-Priority`):** Supports `X-Ollama-Priority: high | normal | low` HTTP request headers with strict priority ordering and immediate queue cleanup on client context cancellation.
+- **Zero-Downtime Config Reload:** Reload scheduler parameters live via `SIGHUP` (re-reading `~/.ollama/server.json`) or localhost-only `GET /api/admin/config` and `POST /api/admin/config`:
+  ```bash
+  curl -s http://127.0.0.1:11434/api/admin/config \
+    -H 'Content-Type: application/json' \
+    -d '{"gpu_only":true,"max_replicas_per_model":4,"kv_vram_budget":"0.85","split_mode":"auto","host_kv_cache_gb":32}'
+  ```
+- **Extended `/api/ps` Per-Replica Telemetry:** Reports `replica_id`, `gpus`, `in_flight`, `split_mode` (`single`, `tp`, `layer`, `cpu`), `kv_total_tokens`, `kv_used_tokens`, `kv_free_tokens`, `kv_utilization`, `radix_cached_tokens`, `radix_hit_tokens`, `l2_hit_tokens`, and `l2_cached_bytes`.
+
+### 3. 16-Token Block-Paged KV Cache, Zero-Copy LRU RadixAttention & KV Admission Queuing
+- **Block-Paged Physical KV Pool (`OLLAMA_KV_VRAM_BUDGET`):** Replaces static `OLLAMA_NUM_PARALLEL * num_ctx` KV partitioning with a shared pool of 16-token physical KV pages sized from an explicit byte budget (e.g. `12GiB`) or free-VRAM fraction (e.g. `0.85`), accurately accounting for `f32`, `f16`, `bf16`, `f8_e4m3` (`fp8`), `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, hybrid `full_attention_interval` layers, and built-in MTP `f16` draft KV layers. Either a single maximum-context request or many concurrent shorter requests can dynamically consume up to 100% of the pool without runner restarts.
+- **Cross-Vendor Paged `kv_rows` FlashAttention:** Unlocks indirect page-table (`KQV->src[5]`) FlashAttention across AMD ROCm/HIP (MFMA, WMMA, Vec, Tile), NVIDIA CUDA (Turing/Ampere/Hopper/Blackwell MMA, Vec, Tile), Apple Metal, and CPU — automatically probing backend capability at init and falling back cleanly to dense-mask unified attention when `--flash-attn off` or on backends without `kv_rows`.
+- **Zero-Copy Reference-Counted LRU RadixAttention:** Shares common system prompt, tool schema, RAG document, and multi-turn chat prefix pages zero-copy across concurrent sequences (`active_seq_refs`), reclaiming unpinned leaf pages strictly by LRU only when free pages are exhausted. Synchronizes prefix state across speculative decoding (`ctx_tgt` + `ctx_dft`) and inline Multi-Token Prediction (`--spec-type draft-mtp`).
+- **Stall-Free Hybrid Causal + Recurrent Checkpointing:** Attaches zero-copy (`std::shared_ptr`) recurrent state snapshots (`r_l` conv + `s_l` Gated DeltaNet / Mamba / SSM states) and MTP boundary states to block-aligned Radix nodes at prompt and chat-turn boundaries without mid-prefill GPU pipeline stalls, scaling checkpoint RAM limits dynamically to host physical memory (`LLAMA_KV_MAX_CKPT_MB` override).
+- **Two-Layer KV-Budget Admission Control:** Enforces dispatch-time token reservation in the Go scheduler plus exact tokenized KV-page admission gating in `llama-server`. Concurrent bursts whose combined KV footprint exceeds `kv_total_tokens` wait cleanly in the admission queue with zero HTTP `500` errors, while a single request exceeding total runner context fails fast upfront with HTTP `400`.
+
+### 4. True Multi-GPU Tensor Parallelism (`TP=N`, `OLLAMA_SPLIT_MODE`)
+- **Configurable Multi-GPU Sharding (`OLLAMA_SPLIT_MODE=auto|tp|layer`):** Shards attention Q/K/V/O projections, MLP gate/up/down matrices, and quantized or FP16 KV heads across `N` GPUs (`--split-mode tensor`). In `auto` mode (default), automatically selects maximal valid `TP` divisors of model attention KV heads and quantization block sizes, falling back to `--split-mode layer` pipeline parallelism when indivisible.
+- **NCCL / RCCL & Direct N-GPU P2P AllReduce:** Links NVIDIA NCCL (`GGML_CUDA_NCCL`) on CUDA builds and AMD RCCL (`GGML_HIP_RCCL`) on ROCm builds (automatically keeping FP32 reductions in `ncclFloat` on pre-BF16 architectures such as Volta/Turing, CDNA1, and RDNA1/RDNA2 to avoid software BF16 overhead), and includes a built-in `N`-GPU direct peer-to-peer (`cudaMemcpyAsync` / `hipMemcpyPeerAsync` + event sync) AllReduce fallback with zero host-RAM bounce when NCCL/RCCL is not installed.
+
+### 5. Bounded Host-RAM L2 KV-Cache & Recurrent Checkpoint Offloading (`OLLAMA_HOST_KV_CACHE_GB`)
+- **Asynchronous Tier-2 Prefix Cache:** Streams committed 16-token KV pages and hybrid recurrent/MTP checkpoints asynchronously in the background to a bounded Host-RAM LRU store (`/dev/shm` tmpfs on Linux when sufficient free space exists, automatically falling back to `OLLAMA_HOST_KV_CACHE_DIR` or `$TMPDIR`/`/tmp` inside small 64 MiB container mounts and on macOS/Windows) with zero mid-prefill D2H/disk stalls.
+- **Cross-Eviction & Cross-Replica Batched DMA Restore:** Survives full GPU model unloads and shares prefix blocks across independent GPU replicas, restoring cold misses via batched contiguous H2D transfers through a pinned host staging buffer.
+- **Strict 5-Tuple Cache Key Isolation:** Every L2 block is keyed and header-verified by `(model_digest, kv_quant_type [including v_trans & rotation], tp_rank, tp_world_size, prefix_block_hash)` with FNV-1a payload checksums so incompatible models, KV quantizations, layouts, or TP topologies are never restored.
+
+### 6. AMD Instinct MI100 (`gfx908` / CDNA1) ROCm Port & Standalone `.deb` Packager
+- **Isolated `002-gfx908-mi100.patch`:** Restores ROCm 6.2+ support for `gfx908`, Wave64 DPP reductions, 32-row MFMA FlashAttention tiles (`head_dim <= 512` and `M=2..5` MTP verification threshold tuning), vectorized block dequantizers (`Q4_K`/`Q5_K`/`Q6_K`/`Q4_0`/`Q8_0`/`IQ4_NL`/`IQ4_XS`), 2-row MMVQ kernels, fused `IQ4_NL` gate+up+SwiGLU, and in-process rocBLAS Tensile GEMM autotuning (`GGML_HIP_GEMM_AUTOTUNE_GFX908`).
+- **Self-Contained Debian Package (`scripts/build_deb.sh`):** Builds `dist/ollama_<ver>-1_amd64.deb` bundling `ollama`, CPU + ROCm `llama-server`, `librccl`, and standalone `gfx908` ROCm/Tensile runtime libraries.
+
+### Fork Configuration Reference
+
+| Variable / Header / Endpoint | Default | Description |
+|---|---|---|
+| `OLLAMA_GPU_ONLY` | `false` | Require 100% GPU VRAM fit; refuse CPU layer spill or CPU fallback (`503`/`507`). |
+| `OLLAMA_MAX_REPLICAS_PER_MODEL` | `0` (auto) | Maximum elastic GPU replicas per loaded model across available GPUs. |
+| `OLLAMA_KV_VRAM_BUDGET` | `""` (auto) | Per-runner GPU KV pool budget as explicit size (`12GiB`, `8192MiB`) or free-VRAM fraction (`0.85`). |
+| `OLLAMA_SPLIT_MODE` | `auto` | Multi-GPU execution mode: `auto` (prefer TP, fallback layer), `tp` (Tensor Parallel), or `layer`. |
+| `OLLAMA_HOST_KV_CACHE_GB` | `0` (disabled) | Bounded Host-RAM L2 KV & recurrent checkpoint cache budget in GiB (e.g. `32`). |
+| `OLLAMA_HOST_KV_CACHE_DIR` | auto (`/dev/shm` or `$TMPDIR`) | Optional directory override for Host-RAM L2 block files. |
+| `LLAMA_KV_MAX_CKPT_MB` | auto (~10% host RAM, <=4 ckpts) | Optional override (MiB) for in-RAM Radix hybrid recurrent checkpoint budget. |
+| `X-Ollama-Priority` (HTTP header) | `normal` | Request scheduling priority on `/api/chat` & `/api/generate`: `high`, `normal`, or `low`. |
+| `GET` / `POST /api/admin/config` | localhost only | Inspect or hot-update `gpu_only`, `max_replicas_per_model`, `kv_vram_budget`, `split_mode`, `host_kv_cache_gb`. |
+
+---
 
 ## Download
 
