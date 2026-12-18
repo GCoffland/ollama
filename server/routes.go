@@ -239,6 +239,25 @@ func normalizeRunner(runner string) (string, error) {
 	}
 }
 
+func extractNumPredictHint(opts map[string]any) int {
+	if len(opts) == 0 {
+		return 0
+	}
+	switch v := opts["num_predict"].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n)
+		}
+	}
+	return 0
+}
+
 // scheduleRunner schedules a runner after validating inputs such as capabilities and model options.
 // It returns the allocated runner, model instance, and consolidated options if successful and error otherwise.
 func (s *Server) scheduleRunner(ctx context.Context, name, selectedRunner string, caps []model.Capability, requestOpts map[string]any, keepAlive *api.Duration, shift *bool) (llm.LlamaServer, *Model, *api.Options, error) {
@@ -552,7 +571,34 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
-	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, req.Options, req.KeepAlive, req.Shift)
+	var genPrefixBuilder strings.Builder
+	maxSampleBytes := prefixHashChunkBytes * maxPrefixChunks
+	appendBounded := func(part string) {
+		if part == "" || genPrefixBuilder.Len() >= maxSampleBytes {
+			return
+		}
+		rem := maxSampleBytes - genPrefixBuilder.Len()
+		if len(part) > rem {
+			genPrefixBuilder.WriteString(part[:rem])
+		} else {
+			genPrefixBuilder.WriteString(part)
+		}
+	}
+	appendBounded(req.System)
+	appendBounded("\n")
+	appendBounded(req.Prompt)
+	totalGenBytes := len(req.System) + len(req.Prompt) + len(req.Suffix)
+	if len(req.Format) > 0 {
+		totalGenBytes += len(req.Format)
+	}
+	genSchedCtx := WithRequestSchedulingMetaFull(
+		c.Request.Context(),
+		ParseRequestPriority(c.GetHeader("X-Ollama-Priority")),
+		genPrefixBuilder.String(),
+		totalGenBytes,
+		extractNumPredictHint(req.Options),
+	)
+	r, m, opts, err := s.scheduleRunnerForModel(genSchedCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q does not support generate", req.Model)})
 		return
@@ -3364,19 +3410,39 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	var chatPrefixBuilder strings.Builder
+	maxSampleBytes := prefixHashChunkBytes * maxPrefixChunks
+	totalChatBytes := 0
 	for _, msg := range req.Messages {
-		chatPrefixBuilder.WriteString(msg.Role)
-		chatPrefixBuilder.WriteByte(':')
-		chatPrefixBuilder.WriteString(msg.Content)
-		chatPrefixBuilder.WriteByte('\n')
-		if chatPrefixBuilder.Len() >= prefixHashChunkBytes*maxPrefixChunks {
-			break
+		totalChatBytes += len(msg.Role) + len(msg.Content) + len(msg.Thinking) + 2
+		for _, tc := range msg.ToolCalls {
+			totalChatBytes += len(tc.Function.Name) + 64
+		}
+		if chatPrefixBuilder.Len() < maxSampleBytes {
+			chatPrefixBuilder.WriteString(msg.Role)
+			chatPrefixBuilder.WriteByte(':')
+			rem := maxSampleBytes - chatPrefixBuilder.Len()
+			if len(msg.Content) > rem {
+				chatPrefixBuilder.WriteString(msg.Content[:rem])
+			} else {
+				chatPrefixBuilder.WriteString(msg.Content)
+				chatPrefixBuilder.WriteByte('\n')
+			}
 		}
 	}
-	chatSchedCtx := WithRequestSchedulingMeta(
+	if len(req.Format) > 0 {
+		totalChatBytes += len(req.Format)
+	}
+	if len(req.Tools) > 0 {
+		if toolBytes, err := json.Marshal(req.Tools); err == nil {
+			totalChatBytes += len(toolBytes)
+		}
+	}
+	chatSchedCtx := WithRequestSchedulingMetaFull(
 		c.Request.Context(),
 		ParseRequestPriority(c.GetHeader("X-Ollama-Priority")),
 		chatPrefixBuilder.String(),
+		totalChatBytes,
+		extractNumPredictHint(req.Options),
 	)
 	r, m, opts, err := s.scheduleRunnerForModel(chatSchedCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
