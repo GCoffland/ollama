@@ -1,0 +1,239 @@
+name: Build & Publish Signed APT Repository (GitHub Pages)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: "Build backend mode (rocm or cpu)"
+        required: false
+        default: "rocm"
+        type: choice
+        options:
+          - rocm
+          - cpu
+      hip_arch:
+        description: "Target ROCm GPU architecture when backend=rocm"
+        required: false
+        default: "gfx908"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apt-repo-gh-pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish-apt:
+    name: Build .deb & Publish Signed APT Repo to gh-pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Verify APT_GPG_PRIVATE_KEY secret is configured
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APT_GPG_PRIVATE_KEY//[[:space:]]/}" ]]; then
+            cat >&2 <<'EOF'
+          ERROR: Missing required GitHub Actions secret: APT_GPG_PRIVATE_KEY
+
+          To configure cryptographic signing for this APT repository:
+            1. Generate an Ed25519 or RSA-4096 signing key locally:
+                 gpg --quick-generate-key "Ollama APT Signing Key <noreply@github.com>" ed25519 sign 0
+            2. Export the ASCII-armored private key:
+                 gpg --armor --export-secret-keys "Ollama APT Signing Key"
+            3. Add it to GitHub Repository Settings -> Secrets and variables -> Actions:
+                 - APT_GPG_PRIVATE_KEY (required)
+                 - APT_GPG_PASSPHRASE  (optional, if key is passphrase-protected)
+          EOF
+            exit 1
+          fi
+
+      - name: Reclaim runner disk space for ROCm / C++ build
+        run: |
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build tools, Go, APT/GPG utilities & ROCm SDK
+        env:
+          BACKEND_MODE: ${{ inputs.backend || 'rocm' }}
+        run: |
+          set -euo pipefail
+          if [[ "${BACKEND_MODE}" == "rocm" ]]; then
+            bash scripts/install-build-deps.sh --with-rocm
+          else
+            bash scripts/install-build-deps.sh
+          fi
+
+      - name: Run Go static checks & race-detector test suite
+        run: |
+          set -euo pipefail
+          export PATH="/usr/local/go/bin:${PATH}"
+          go vet ./envconfig/... ./llm/... ./server/...
+          go test -race -count=1 ./envconfig/... ./llm/... ./server/...
+
+      - name: Compile & package self-contained .deb archives
+        env:
+          BACKEND_MODE: ${{ inputs.backend || 'rocm' }}
+          HIP_ARCH: ${{ inputs.hip_arch || 'gfx908' }}
+        run: |
+          set -euo pipefail
+          export PATH="/usr/local/go/bin:/opt/rocm/bin:${PATH}"
+          PKG_VER=""
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
+            PKG_VER="${GITHUB_REF_NAME#v}"
+          fi
+          ARGS=(--build --backend "${BACKEND_MODE}" --arch "${HIP_ARCH}")
+          if [[ -n "${PKG_VER}" ]]; then
+            ARGS+=(--version "${PKG_VER}")
+          fi
+          bash scripts/build-deb.sh "${ARGS[@]}"
+          for deb in dist-deb/*.deb; do
+            dpkg-deb -I "${deb}"
+          done
+
+      - name: Stage APT repository, retain latest 2 versions per package & sign metadata (SHA512)
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APT_STAGE="$(mktemp -d)"
+          echo "APT_STAGE=${APT_STAGE}" >> "${GITHUB_ENV}"
+
+          # 1. Fetch existing .deb packages from gh-pages if the branch already exists
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            echo "[apt-repo] Fetching existing gh-pages branch..."
+            OLD_GH="$(mktemp -d)"
+            git clone --depth=1 --branch gh-pages "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${OLD_GH}"
+            find "${OLD_GH}" -maxdepth 1 -type f -name '*.deb' -exec cp -a {} "${APT_STAGE}/" \;
+            rm -rf "${OLD_GH}"
+          else
+            echo "[apt-repo] No existing gh-pages branch found; initializing fresh APT repository."
+          fi
+
+          # 2. Overlay newly built .deb packages
+          cp -f dist-deb/*.deb "${APT_STAGE}/"
+
+          # 3. Prune older versions so ONLY the latest 2 versions per (Package, Architecture) remain
+          python3 - "${APT_STAGE}" <<'PY'
+          import collections
+          import functools
+          import glob
+          import os
+          import subprocess
+          import sys
+
+          stage = sys.argv[1]
+          groups = collections.defaultdict(list)
+          for path in sorted(glob.glob(os.path.join(stage, "*.deb"))):
+              pkg = subprocess.check_output(["dpkg-deb", "-f", path, "Package"], text=True).strip()
+              ver = subprocess.check_output(["dpkg-deb", "-f", path, "Version"], text=True).strip()
+              arch = subprocess.check_output(["dpkg-deb", "-f", path, "Architecture"], text=True).strip()
+              groups[(pkg, arch)].append((ver, path))
+
+          def cmp_ver(a, b):
+              va, _ = a
+              vb, _ = b
+              if va == vb:
+                  return 0
+              rc = subprocess.call(["dpkg", "--compare-versions", va, "lt", vb])
+              return -1 if rc == 0 else 1
+
+          for (pkg, arch), items in sorted(groups.items()):
+              items.sort(key=functools.cmp_to_key(cmp_ver))
+              keep = items[-2:]
+              drop = items[:-2]
+              for ver, path in drop:
+                  print(f"[apt-repo] Pruning old package {pkg} ({arch}) {ver}: {os.path.basename(path)}")
+                  os.remove(path)
+              for ver, path in keep:
+                  sz_mb = os.path.getsize(path) / (1024 * 1024)
+                  if os.path.getsize(path) > 95 * 1024 * 1024:
+                      raise SystemExit(f"ERROR: {path} ({sz_mb:.2f} MB) exceeds 95 MB GitHub limit")
+                  print(f"[apt-repo] Retaining {pkg} ({arch}) {ver}: {os.path.basename(path)} ({sz_mb:.2f} MB)")
+          PY
+
+          # 4. Import signing key in an isolated ephemeral GNUPGHOME
+          GNUPG_TMP="$(mktemp -d)"
+          chmod 0700 "${GNUPG_TMP}"
+          trap 'rm -rf "${GNUPG_TMP}"' EXIT
+          export GNUPGHOME="${GNUPG_TMP}"
+
+          printf '%s\n' "${APT_GPG_PRIVATE_KEY}" | gpg --batch --yes --import
+          KEY_FPR="$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ {print $10; exit}')"
+          if [[ -z "${KEY_FPR}" ]]; then
+            echo "ERROR: Failed to extract secret key fingerprint from APT_GPG_PRIVATE_KEY" >&2
+            exit 1
+          fi
+
+          # 5. Generate flat APT indices & SHA512 signatures (Debian 12/13 sqv & gpgv compatible)
+          (
+            cd "${APT_STAGE}"
+            apt-ftparchive packages . > Packages
+            gzip -k -f Packages
+
+            apt-ftparchive \
+              -o "APT::FTPArchive::Release::Origin=${GITHUB_REPOSITORY}" \
+              -o "APT::FTPArchive::Release::Label=${GITHUB_REPOSITORY}" \
+              -o "APT::FTPArchive::Release::Suite=stable" \
+              -o "APT::FTPArchive::Release::Codename=stable" \
+              -o "APT::FTPArchive::Release::Architectures=amd64 all" \
+              release . > Release
+
+            GPG_SIGN_ARGS=(--batch --yes --digest-algo SHA512 --default-key "${KEY_FPR}")
+            if [[ -n "${APT_GPG_PASSPHRASE:-}" ]]; then
+              GPG_SIGN_ARGS+=(--pinentry-mode loopback --passphrase-fd 0)
+              printf '%s' "${APT_GPG_PASSPHRASE}" | gpg "${GPG_SIGN_ARGS[@]}" --clearsign -o InRelease Release
+              printf '%s' "${APT_GPG_PASSPHRASE}" | gpg "${GPG_SIGN_ARGS[@]}" -abs -o Release.gpg Release
+            else
+              gpg "${GPG_SIGN_ARGS[@]}" --clearsign -o InRelease Release
+              gpg "${GPG_SIGN_ARGS[@]}" -abs -o Release.gpg Release
+            fi
+
+            # Export raw binary (dearmored) keyring so minimal LXCs never need gnupg installed
+            gpg --batch --export "${KEY_FPR}" > pubkey.gpg
+            test -s pubkey.gpg
+            if head -c 20 pubkey.gpg | grep -q "BEGIN PGP"; then
+              echo "ERROR: pubkey.gpg must be raw binary OpenPGP format, not ASCII-armored" >&2
+              exit 1
+            fi
+
+            # Verify signatures with gpgv against exported pubkey.gpg
+            gpgv --keyring "${APT_STAGE}/pubkey.gpg" InRelease
+            gpgv --keyring "${APT_STAGE}/pubkey.gpg" Release.gpg Release
+
+            touch .nojekyll
+          )
+
+      - name: Force-push zero-bloat single-commit orphan gh-pages branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "${APT_STAGE}"
+          git init -q
+          git checkout -q --orphan gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "chore(apt): publish signed APT repository (${GITHUB_REF_NAME:-manual} @ ${GITHUB_SHA::8})"
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/gh-pages
+          rm -rf "${APT_STAGE}"

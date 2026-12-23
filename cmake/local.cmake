@@ -511,6 +511,9 @@ function(ollama_add_llama_server_build name)
         ${_ggml_cache_args}
         ${_llama_cache_args}
     )
+    ollama_append_cache_arg_if_set(_cmake_args CMAKE_SHARED_LINKER_FLAGS)
+    ollama_append_cache_arg_if_set(_cmake_args CMAKE_MODULE_LINKER_FLAGS)
+    ollama_append_cache_arg_if_set(_cmake_args CMAKE_EXE_LINKER_FLAGS)
 
     if(APPLE)
         if(CMAKE_OSX_ARCHITECTURES)

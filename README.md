@@ -92,6 +92,25 @@ curl -fsSL https://ollama.com/install.sh | sh
 
 [Manual install instructions](https://docs.ollama.com/linux#manual-install)
 
+### APT Installation (Debian 12/13 & Ubuntu 22.04/24.04 Proxmox LXCs)
+
+This fork hosts a cryptographically signed APT repository on GitHub Pages (`https://gcoffland.github.io/ollama/`) containing self-contained `amd64` `.deb` packages (`libc6 >= 2.34`, no compilers, Go, or external ROCm SDK installation required on target LXCs):
+
+```shell
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://gcoffland.github.io/ollama/pubkey.gpg -o /etc/apt/keyrings/ollama.gpg
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/ollama.gpg] https://gcoffland.github.io/ollama/ ./" | sudo tee /etc/apt/sources.list.d/ollama.list >/dev/null
+sudo apt-get update && sudo apt-get install -y ollama
+```
+
+- **ROCm GPU LXCs (default):** `apt-get install -y ollama` installs `ollama` plus its recommended `ollama-rocm-hip`, `ollama-rocm-blas`, `ollama-rocm-rccl`, and `ollama-rocm-comgr` runtime packages.
+- **CPU-only LXCs:** Use `sudo apt-get install -y --no-install-recommends ollama` to install only the core 22 MB `ollama` + multi-ISA CPU `llama-server` package.
+- **First-install service activation:** Review `/etc/ollama/ollama.env` (protected in `DEBIAN/conffiles` across `apt upgrade`), replace `OLLAMA_INITIAL_SETUP=CHANGE_ME` with `ready`, and start the hardened systemd service:
+  ```shell
+  sudo editor /etc/ollama/ollama.env
+  sudo systemctl start ollama.service
+  ```
+
 ### Docker
 
 The official [Ollama Docker image](https://hub.docker.com/r/ollama/ollama) `ollama/ollama` is available on Docker Hub.
