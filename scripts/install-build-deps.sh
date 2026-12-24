@@ -137,21 +137,23 @@ if [[ "${WITH_ROCM}" -eq 1 ]]; then
     )
     MISSING_ROCM=()
     for pkg in "${ROCM_PKGS[@]}"; do
-        if ! dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -q "install ok installed"; then
+        if ! dpkg-query -W -f='${Status}\t${Version}' "${pkg}" 2>/dev/null | grep -q "install ok installed.*60204"; then
             MISSING_ROCM+=("${pkg}")
         fi
     done
     if [[ "${#MISSING_ROCM[@]}" -gt 0 ]]; then
-        echo "[install-build-deps] Configuring AMD ROCm ${ROCM_APT_VERSION} APT repository..."
-        "${SUDO[@]}" install -d -m 0755 /etc/apt/keyrings
+        echo "[install-build-deps] Configuring AMD ROCm ${ROCM_APT_VERSION} APT repository (Pin-Priority 600)..."
+        "${SUDO[@]}" install -d -m 0755 /etc/apt/keyrings /etc/apt/preferences.d
         TMP_KEY="$(mktemp)"
         curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor > "${TMP_KEY}"
         "${SUDO[@]}" install -m 0644 "${TMP_KEY}" /etc/apt/keyrings/rocm.gpg
         rm -f "${TMP_KEY}"
         echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/${ROCM_APT_VERSION} jammy main" \
             | "${SUDO[@]}" tee /etc/apt/sources.list.d/rocm.list >/dev/null
+        printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' \
+            | "${SUDO[@]}" tee /etc/apt/preferences.d/rocm-pin-600 >/dev/null
         "${SUDO[@]}" apt-get update -qq
-        "${SUDO[@]}" apt-get install -y --no-install-recommends "${MISSING_ROCM[@]}"
+        "${SUDO[@]}" apt-get install -y --allow-downgrades --no-install-recommends "${MISSING_ROCM[@]}"
     fi
 fi
 

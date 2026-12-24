@@ -105,7 +105,7 @@ jobs:
           fi
           LOG_FILE="$(mktemp)"
           if ! bash scripts/build-deb.sh "${ARGS[@]}" 2>&1 | tee "${LOG_FILE}"; then
-            ERR_SUMMARY="$(grep -iE 'error:|fatal|undefined reference|CMake Error|FAILED:|No space left' "${LOG_FILE}" | tail -n 25 | tr '\n' ' ' | cut -c1-3500 || true)"
+            ERR_SUMMARY="$(grep -iE -A 3 'error:|fatal|undefined reference|CMake Error|FAILED:|No space left' "${LOG_FILE}" | tail -n 35 | tr '\n' ' ' | cut -c1-3500 || true)"
             if [[ -z "${ERR_SUMMARY}" ]]; then
               ERR_SUMMARY="$(tail -n 25 "${LOG_FILE}" | tr '\n' ' ' | cut -c1-3500)"
             fi
