@@ -68,11 +68,18 @@ fi
 export ROCM_PATH
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
 ROCM_REAL="$(realpath "${ROCM_PATH}" 2>/dev/null || echo "${ROCM_PATH}")"
+HIP_GCC_DIR_FLAG=""
+for ver in 13 12 14; do
+    if [[ -d "/usr/lib/gcc/x86_64-linux-gnu/${ver}" && -d "/usr/include/c++/${ver}" ]]; then
+        HIP_GCC_DIR_FLAG=" --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/${ver}"
+        break
+    fi
+done
 if [[ -x "${ROCM_REAL}/lib/llvm/bin/clang++" ]]; then
-    export HIPCXX="${ROCM_REAL}/lib/llvm/bin/clang++"
+    export HIPCXX="${ROCM_REAL}/lib/llvm/bin/clang++${HIP_GCC_DIR_FLAG}"
     export PATH="/usr/local/go/bin:${ROCM_REAL}/lib/llvm/bin:${ROCM_REAL}/bin:${PATH}"
 elif [[ -x "${ROCM_REAL}/llvm/bin/clang++" ]]; then
-    export HIPCXX="${ROCM_REAL}/llvm/bin/clang++"
+    export HIPCXX="${ROCM_REAL}/llvm/bin/clang++${HIP_GCC_DIR_FLAG}"
     export PATH="/usr/local/go/bin:${ROCM_REAL}/llvm/bin:${ROCM_REAL}/bin:${PATH}"
 else
     export PATH="/usr/local/go/bin:${ROCM_PATH}/bin:${PATH}"

@@ -30,7 +30,7 @@ concurrency:
 jobs:
   build-and-publish-apt:
     name: Build .deb & Publish Signed APT Repo to gh-pages
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
 
     steps:

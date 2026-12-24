@@ -56,7 +56,11 @@ BASE_PKGS=(
     zlib1g-dev
 )
 
-if [[ -d /usr/lib/gcc/x86_64-linux-gnu/14 ]]; then
+if [[ -f /etc/os-release ]] && grep -q 'VERSION_ID="24.04"' /etc/os-release; then
+    BASE_PKGS+=(g++-13 libstdc++-13-dev)
+elif apt-cache show g++-13 >/dev/null 2>&1; then
+    BASE_PKGS+=(g++-13 libstdc++-13-dev)
+elif [[ -d /usr/lib/gcc/x86_64-linux-gnu/14 ]]; then
     BASE_PKGS+=(libstdc++-14-dev)
 fi
 
