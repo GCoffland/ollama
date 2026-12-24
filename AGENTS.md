@@ -54,10 +54,10 @@ All GGUF inference runs through a **two-tier architecture**:
 ## 3. Non-Negotiable Architectural & Portability Invariants
 
 1. **Strict Hardware/Vendor Boundary:**
-   - MI100 (`gfx908` / CDNA1) kernel workarounds and ROCm `.deb` packaging belong **exclusively** in `llama/compat/002-gfx908-mi100.patch` and `scripts/build_deb.sh`.
+   - MI100 (`gfx908` / CDNA1) kernel workarounds and ROCm `.deb` packaging belong **exclusively** in `llama/compat/002-gfx908-mi100.patch` and `scripts/build-deb.sh` (`scripts/build_deb.sh` is a thin compatibility wrapper).
    - Everything else (all Go packages, `CMakeLists.txt`, `cmake/*.cmake`, `llama/server/CMakeLists.txt`, and patches `003..005`) MUST remain completely vendor-, architecture-, VRAM-, GPU-count-, and OS-agnostic (working cleanly on NVIDIA CUDA + NCCL, newer AMD MI250/MI300/RDNA, Apple Metal/macOS, Windows, and CPU-only builds).
    - Patches `001 + 003 + 004 + 005` MUST apply cleanly onto upstream `llama.cpp` `467be7e23` **even without `002-gfx908-mi100.patch`** (no symbol or diff-context dependency on `002`), as well as `001..005` with `002`.
-   - Never hardcode `-DGGML_HIP_NO_VMM=ON` in generic CMake files (it is opt-in via `-DOLLAMA_ROCM_NO_VMM=ON` in `scripts/build_deb.sh` for `gfx908`).
+   - Never hardcode `-DGGML_HIP_NO_VMM=ON` in generic CMake files (it is enabled selectively by `scripts/build-deb.sh` only when `--arch` includes `gfx908`).
 2. **Zero Mid-Prefill Recurrent / L2 Stalls:**
    - Never synchronously copy ~170+ MiB hybrid Gated DeltaNet / SSM recurrent checkpoints or flush D2H L2 blocks on every ubatch during chunked prefill (`flush_l2` must stay `false` in `pre_decode()`, and periodic mid-prefill recurrent pauses stay off by default unless explicit coarse spacing is configured).
 3. **Strict 5-Tuple L2 Cache Keying:**
@@ -119,28 +119,32 @@ git -C "${REPO_ROOT}/build/_deps/llama_cpp-src" worktree remove --force /tmp/lla
 
 ## 5. Mandatory Build, Packaging & Test Workflow
 
-### A. Full Top-Level Build & Debian Packaging (`scripts/build-deb.sh`)
-**Never stop after building sub-targets (`build/llama-server-rocm_v7_2`, `build/llama-server-local`, or `go build`) alone.** Always verify the full top-level superbuild + Debian package pipeline end-to-end from the repository root:
+### A. Build Prerequisites & Full Top-Level Debian Packaging (`scripts/install-build-deps.sh` & `scripts/build-deb.sh`)
+- **Host / CI Toolchain Setup (`scripts/install-build-deps.sh`):** Idempotently installs C/C++ build tools, Go `1.26.11`, `g++-13`/`libstdc++-13-dev` on Ubuntu 24.04, and (with `--with-rocm`) the required AMD ROCm `6.2.4` packages (`hip`, `hipblas`, `rocblas`, `rccl`, `comgr`) pinned at `Pin-Priority: 600` (`o=repo.radeon.com`) so Ubuntu `universe` `hipcc 5.7` never shadows `/opt/rocm-6.2.4/bin/hipcc`.
+- **Never stop after building sub-targets (`build/llama-server-rocm_v7_2`, `build/llama-server-local`, or `go build`) alone.** Always verify the full top-level superbuild + Debian package pipeline end-to-end from the repository root:
 
 ```bash
 rm -f ollama
 bash scripts/build-deb.sh --build
 ```
-This runs the top-level CMake ExternalProject patch/configure/build steps for `ollama-llama-server-local` (multi-ISA CPU backend) and `ollama-llama-server-rocm_v7_2` (ROCm HIP + RCCL backend when ROCm SDK is installed), compiles the `ollama` Go binary, and emits self-contained `< 95 MB` `.deb` packages under `./dist-deb/`.
+This runs the top-level CMake ExternalProject patch/configure/build steps for `ollama-llama-server-local` (multi-ISA CPU backend) and `ollama-llama-server-rocm_v7_2` (ROCm HIP + RCCL backend when ROCm SDK is installed), links `libglibc236_compat.a` (`-lm`) via `CMAKE_{SHARED,MODULE,EXE}_LINKER_FLAGS` (`libc6 >= 2.34`), pins `HIPCXX` to ROCm's `clang++` (`--gcc-install-dir` locked to GCC 13/12), compiles the `ollama` Go binary, and emits 5 self-contained `< 95 MB` `.deb` packages under `./dist-deb/` (`ollama` + `ollama-rocm-{hip,blas,rccl,comgr}`).
 
-### B. Building on Generic CUDA / ROCm / macOS / CPU Hosts
+### B. Automated GitHub Pages APT Pipeline (`.github/workflows/apt-repo.yml`)
+- Triggered on `v*` tag pushes and manual `workflow_dispatch` (`ubuntu-24.04` runner; upstream's `release.yaml` and `latest.yaml` are gated to `ollama/ollama`). Builds `./dist-deb/*.deb`, retains the latest 2 versions per `(Package, Architecture)`, signs `InRelease` + `Release.gpg` with SHA-512 via `secrets.APT_GPG_PRIVATE_KEY`, exports binary `pubkey.gpg`, and force-pushes a single-commit `--orphan gh-pages` branch.
+
+### C. Building on Generic CUDA / ROCm / macOS / CPU Hosts
 ```bash
 cmake -B build .
 cmake --build build --parallel
 go build .
 ```
 
-### C. Go Unit & Race Detector Tests (Required Before Every Commit)
+### D. Go Unit & Race Detector Tests (Required Before Every Commit)
 All Go scheduler, runner, and config changes MUST pass with `-race`:
 ```bash
 go test -race -count=1 ./envconfig/... ./llm/... ./server/...
 ```
 
-### D. Live Runtime Verification Notes
+### E. Live Runtime Verification Notes
 - When running live GPU integration tests with `./ollama serve`, always bind an isolated test port (`OLLAMA_HOST=127.0.0.1:<ephemeral_port>`) and isolated temporary `OLLAMA_HOST_KV_CACHE_DIR`, and ensure all spawned `ollama` / `llama-server` test processes are terminated on exit.
 - On multi-tenant GPU hosts where another workload may hold part of GPU VRAM, check `rocm-smi --showmeminfo vram` / `nvidia-smi` before running large-model full-VRAM tests.

@@ -511,6 +511,16 @@ function(ollama_add_llama_server_build name)
         ${_ggml_cache_args}
         ${_llama_cache_args}
     )
+    ollama_append_cache_arg_if_set(_cmake_args CMAKE_SHARED_LINKER_FLAGS)
+    ollama_append_cache_arg_if_set(_cmake_args CMAKE_MODULE_LINKER_FLAGS)
+    ollama_append_cache_arg_if_set(_cmake_args CMAKE_EXE_LINKER_FLAGS)
+
+    if(NOT DEFINED GGML_CCACHE)
+        find_program(_ollama_ccache_prog NAMES ccache sccache)
+        if(NOT _ollama_ccache_prog)
+            list(APPEND _cmake_args -DGGML_CCACHE=OFF)
+        endif()
+    endif()
 
     if(APPLE)
         if(CMAKE_OSX_ARCHITECTURES)
@@ -537,12 +547,14 @@ function(ollama_add_llama_server_build name)
         endif()
     endif()
     set(_configure_command ${CMAKE_COMMAND}
+        -Wno-dev
         ${_generator_args}
         -S ${CMAKE_SOURCE_DIR}/llama/server
         -B <BINARY_DIR>
         ${_cmake_args})
     if(ARG_PRESET)
         set(_configure_command ${CMAKE_COMMAND}
+            -Wno-dev
             ${_generator_args}
             -S ${CMAKE_SOURCE_DIR}/llama/server
             --preset ${ARG_PRESET}
