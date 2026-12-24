@@ -57,13 +57,19 @@ jobs:
 
       - name: Reclaim runner disk space for ROCm / C++ build
         run: |
+          sudo docker system prune -af >/dev/null 2>&1 || true
           sudo rm -rf \
             /usr/local/lib/android \
             /usr/share/dotnet \
             /opt/ghc \
             /usr/local/.ghcup \
-            /usr/local/share/boost
-          df -h
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/aws-cli \
+            /usr/local/share/chromium \
+            /opt/google \
+            /opt/microsoft
+          df -h /
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -73,13 +79,23 @@ jobs:
       - name: Install build tools, Go, APT/GPG utilities & ROCm SDK
         env:
           BACKEND_MODE: ${{ inputs.backend || 'rocm' }}
+          HIP_ARCH: ${{ inputs.hip_arch || 'gfx908' }}
         run: |
           set -euo pipefail
           if [[ "${BACKEND_MODE}" == "rocm" ]]; then
             bash scripts/install-build-deps.sh --with-rocm
+            # Prune non-target GPU Tensile kernels on the ephemeral runner before CMake
+            # install so intermediate staging never duplicates 3.2 GB of unused arches.
+            for libdir in /opt/rocm-*/lib/rocblas/library; do
+              if [[ -d "${libdir}" && ! -L "${libdir}" ]]; then
+                sudo find "${libdir}" -maxdepth 1 -type f \
+                  ! -name "*${HIP_ARCH}*" ! -name "*fallback.dat" -delete
+              fi
+            done
           else
             bash scripts/install-build-deps.sh
           fi
+          df -h /
 
       - name: Run Go static checks & race-detector test suite
         run: |
@@ -103,9 +119,9 @@ jobs:
           if [[ -n "${PKG_VER}" ]]; then
             ARGS+=(--version "${PKG_VER}")
           fi
-          LOG_FILE="$(mktemp)"
+          LOG_FILE="/dev/shm/build-deb.log"
           if ! bash scripts/build-deb.sh "${ARGS[@]}" 2>&1 | tee "${LOG_FILE}"; then
-            ERR_SUMMARY="$(grep -iE -A 3 'error:|fatal|undefined reference|CMake Error|FAILED:|No space left' "${LOG_FILE}" | tail -n 35 | tr '\n' ' ' | cut -c1-3500 || true)"
+            ERR_SUMMARY="$(grep -iE -A 3 'error:|fatal|undefined reference|CMake Error|FAILED:|No space left|Killed' "${LOG_FILE}" | tail -n 35 | tr '\n' ' ' | cut -c1-3500 || true)"
             if [[ -z "${ERR_SUMMARY}" ]]; then
               ERR_SUMMARY="$(tail -n 25 "${LOG_FILE}" | tr '\n' ' ' | cut -c1-3500)"
             fi
@@ -113,6 +129,7 @@ jobs:
             exit 1
           fi
           rm -f "${LOG_FILE}"
+          df -h /
           for deb in dist-deb/*.deb; do
             dpkg-deb -I "${deb}"
           done

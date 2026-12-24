@@ -48,7 +48,7 @@ Start building with open models. Access the latest releases locally or in the cl
 
 ### 6. AMD Instinct MI100 (`gfx908` / CDNA1) ROCm Port & Standalone `.deb` Packager
 - **Isolated `002-gfx908-mi100.patch`:** Restores ROCm 6.2+ support for `gfx908`, Wave64 DPP reductions, 32-row MFMA FlashAttention tiles (`head_dim <= 512` and `M=2..5` MTP verification threshold tuning), vectorized block dequantizers (`Q4_K`/`Q5_K`/`Q6_K`/`Q4_0`/`Q8_0`/`IQ4_NL`/`IQ4_XS`), 2-row MMVQ kernels, fused `IQ4_NL` gate+up+SwiGLU, and in-process rocBLAS Tensile GEMM autotuning (`GGML_HIP_GEMM_AUTOTUNE_GFX908`).
-- **Self-Contained Debian Package (`scripts/build_deb.sh`):** Builds `dist/ollama_<ver>-1_amd64.deb` bundling `ollama`, CPU + ROCm `llama-server`, `librccl`, and standalone `gfx908` ROCm/Tensile runtime libraries.
+- **Modular Self-Contained Debian Packages (`scripts/build-deb.sh` & `.github/workflows/apt-repo.yml`):** Builds sub-95 MB `.deb` packages in `./dist-deb/` (`ollama` core CLI/daemon + multi-ISA CPU `llama-server`, plus `ollama-rocm-hip`, `ollama-rocm-blas`, `ollama-rocm-rccl`, and `ollama-rocm-comgr`) linked against a `GLIBC 2.34` compatibility shim for Debian 12/13 and Ubuntu 22.04/24.04, and publishes a SHA-512 GPG-signed APT repository to the `gh-pages` branch on `v*` tags.
 
 ### Fork Configuration Reference
 
@@ -103,6 +103,7 @@ echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/ollama.gpg] https://gcoffland.
 sudo apt-get update && sudo apt-get install -y ollama
 ```
 
+- **Prebuilt APT target hardware:** The hosted GitHub Pages APT repository provides precompiled `amd64` packages for **all x86_64 CPUs** (14 ISA variants) + **AMD Instinct MI100 (`gfx908`) ROCm** (`libc6 >= 2.34`). NVIDIA CUDA, newer AMD ROCm architectures (`./scripts/build-deb.sh --build --arch <gfxXXXX>`), Vulkan, and Apple Metal remain fully supported when building from source.
 - **ROCm GPU LXCs (default):** `apt-get install -y ollama` installs `ollama` plus its recommended `ollama-rocm-hip`, `ollama-rocm-blas`, `ollama-rocm-rccl`, and `ollama-rocm-comgr` runtime packages.
 - **CPU-only LXCs:** Use `sudo apt-get install -y --no-install-recommends ollama` to install only the core 22 MB `ollama` + multi-ISA CPU `llama-server` package.
 - **First-install service activation:** Review `/etc/ollama/ollama.env` (protected in `DEBIAN/conffiles` across `apt upgrade`), replace `OLLAMA_INITIAL_SETUP=CHANGE_ME` with `ready`, and start the hardened systemd service:

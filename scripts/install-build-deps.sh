@@ -75,6 +75,7 @@ if [[ "${#MISSING_PKGS[@]}" -gt 0 ]]; then
     echo "[install-build-deps] Installing missing APT build packages: ${MISSING_PKGS[*]}"
     "${SUDO[@]}" apt-get update -qq
     "${SUDO[@]}" apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
+    "${SUDO[@]}" apt-get clean
 fi
 
 # Install Go toolchain if missing or older than required major.minor
@@ -115,11 +116,7 @@ if [[ "${WITH_ROCM}" -eq 1 ]]; then
         hip-dev
         hip-runtime-amd
         hipblas-dev
-        hipblaslt-dev
         hipcc
-        hipcub-dev
-        hiprand-dev
-        hipsparse-dev
         hsa-rocr-dev
         rccl
         rccl-dev
@@ -128,12 +125,7 @@ if [[ "${WITH_ROCM}" -eq 1 ]]; then
         rocm-device-libs
         rocm-llvm
         rocm-smi-lib
-        rocprim-dev
         rocprofiler-register
-        rocrand-dev
-        rocsolver-dev
-        rocsparse-dev
-        rocthrust-dev
     )
     MISSING_ROCM=()
     for pkg in "${ROCM_PKGS[@]}"; do
@@ -154,6 +146,7 @@ if [[ "${WITH_ROCM}" -eq 1 ]]; then
             | "${SUDO[@]}" tee /etc/apt/preferences.d/rocm-pin-600 >/dev/null
         "${SUDO[@]}" apt-get update -qq
         "${SUDO[@]}" apt-get install -y --allow-downgrades --no-install-recommends "${MISSING_ROCM[@]}"
+        "${SUDO[@]}" apt-get clean
     fi
 fi
 

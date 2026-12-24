@@ -33,6 +33,7 @@ BUNDLE_ROCM=1
 HIP_ARCH="${HIP_ARCH:-gfx908}"
 ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
 JOBS="$(nproc)"
+JOBS_SET=0
 PKG_VERSION=""
 DEB_REVISION="${DEB_REVISION:-1}"
 DEB_MAINTAINER="${DEB_MAINTAINER:-GCoffland <GCoffland@users.noreply.github.com>}"
@@ -53,7 +54,7 @@ while [[ $# -gt 0 ]]; do
         --rocm-path)      ROCM_PATH="$2"; shift 2 ;;
         --no-bundle-rocm) BUNDLE_ROCM=0; shift ;;
         --out-dir)        OUT_DIR="$2"; shift 2 ;;
-        --jobs|-j)        JOBS="$2"; shift 2 ;;
+        --jobs|-j)        JOBS="$2"; JOBS_SET=1; shift 2 ;;
         -h|--help)        usage; exit 0 ;;
         *) echo "ERROR: Unknown argument: $1" >&2; usage >&2; exit 1 ;;
     esac
@@ -199,6 +200,14 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
         -DCMAKE_EXE_LINKER_FLAGS="-Wl,--whole-archive ${COMPAT_ARCHIVE} -Wl,--no-whole-archive -lm"
     )
     if [[ "${EFFECTIVE_BACKEND}" == "rocm" ]]; then
+        if [[ "${JOBS_SET}" -eq 0 && -r /proc/meminfo ]]; then
+            MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+            # llama/server/CMakeLists.txt passes -parallel-jobs=4 to clang++; cap outer
+            # Ninja jobs to 2 on <= 24 GiB RAM runners so 2x4=8 device threads never OOM.
+            if [[ -n "${MEM_KB}" && "${MEM_KB}" -lt 24000000 && "${JOBS}" -gt 2 ]]; then
+                JOBS=2
+            fi
+        fi
         echo "[build-deb] Building Ollama ${VERSION} (CPU + ROCm ${HIP_ARCH}) using ${JOBS} jobs..."
         NO_VMM_FLAG="OFF"
         if [[ "${HIP_ARCH}" == *"gfx908"* ]]; then
@@ -313,6 +322,7 @@ build_one_deb() {
         exit 1
     fi
     printf "[build-deb] Built %-56s (%.2f MB)\n" "$(basename "${deb_out}")" "$(awk "BEGIN {print ${deb_bytes}/(1024*1024)}")"
+    rm -rf "${stage_dir}"
 }
 
 rm -rf "${STAGE_BASE}" "${OUT_DIR}"
