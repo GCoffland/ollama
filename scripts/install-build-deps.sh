@@ -50,6 +50,7 @@ BASE_PKGS=(
     libnuma-dev
     libtinfo-dev
     ninja-build
+    perl
     pkg-config
     xz-utils
     zlib1g-dev
@@ -114,6 +115,7 @@ if [[ "${WITH_ROCM}" -eq 1 ]]; then
         rccl
         rccl-dev
         rocblas-dev
+        rocm-core
         rocm-device-libs
         rocm-llvm
         rocm-smi-lib

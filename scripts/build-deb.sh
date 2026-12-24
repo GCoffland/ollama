@@ -59,6 +59,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ ! -d "${ROCM_PATH}" ]]; then
+    LATEST_ROCM="$(ls -d /opt/rocm-* 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -n "${LATEST_ROCM}" && -d "${LATEST_ROCM}" ]]; then
+        ROCM_PATH="${LATEST_ROCM}"
+    fi
+fi
+export ROCM_PATH
 export PATH="/usr/local/go/bin:${ROCM_PATH}/bin:${PATH}"
 
 case "${BACKEND_MODE}" in
@@ -165,9 +172,9 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
         -DCMAKE_BUILD_TYPE=Release
         -DCMAKE_INSTALL_PREFIX=/opt/ollama
         -DOLLAMA_VERSION="${VERSION}"
-        -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--whole-archive ${COMPAT_ARCHIVE} -Wl,--no-whole-archive"
-        -DCMAKE_MODULE_LINKER_FLAGS="-Wl,--whole-archive ${COMPAT_ARCHIVE} -Wl,--no-whole-archive"
-        -DCMAKE_EXE_LINKER_FLAGS="-Wl,--whole-archive ${COMPAT_ARCHIVE} -Wl,--no-whole-archive"
+        -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--whole-archive ${COMPAT_ARCHIVE} -Wl,--no-whole-archive -lm"
+        -DCMAKE_MODULE_LINKER_FLAGS="-Wl,--whole-archive ${COMPAT_ARCHIVE} -Wl,--no-whole-archive -lm"
+        -DCMAKE_EXE_LINKER_FLAGS="-Wl,--whole-archive ${COMPAT_ARCHIVE} -Wl,--no-whole-archive -lm"
     )
     if [[ "${EFFECTIVE_BACKEND}" == "rocm" ]]; then
         echo "[build-deb] Building Ollama ${VERSION} (CPU + ROCm ${HIP_ARCH}) using ${JOBS} jobs..."
