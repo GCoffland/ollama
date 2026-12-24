@@ -56,6 +56,10 @@ BASE_PKGS=(
     zlib1g-dev
 )
 
+if [[ -d /usr/lib/gcc/x86_64-linux-gnu/14 ]]; then
+    BASE_PKGS+=(libstdc++-14-dev)
+fi
+
 MISSING_PKGS=()
 for pkg in "${BASE_PKGS[@]}"; do
     if ! dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -q "install ok installed"; then
@@ -103,6 +107,7 @@ fi
 
 if [[ "${WITH_ROCM}" -eq 1 ]]; then
     ROCM_PKGS=(
+        comgr
         hip-dev
         hip-runtime-amd
         hipblas-dev

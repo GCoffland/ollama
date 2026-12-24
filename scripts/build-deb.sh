@@ -66,6 +66,7 @@ if [[ ! -d "${ROCM_PATH}" ]]; then
     fi
 fi
 export ROCM_PATH
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
 export PATH="/usr/local/go/bin:${ROCM_PATH}/bin:${PATH}"
 
 case "${BACKEND_MODE}" in

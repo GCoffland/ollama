@@ -103,7 +103,16 @@ jobs:
           if [[ -n "${PKG_VER}" ]]; then
             ARGS+=(--version "${PKG_VER}")
           fi
-          bash scripts/build-deb.sh "${ARGS[@]}"
+          LOG_FILE="$(mktemp)"
+          if ! bash scripts/build-deb.sh "${ARGS[@]}" 2>&1 | tee "${LOG_FILE}"; then
+            ERR_SUMMARY="$(grep -iE 'error:|fatal|undefined reference|CMake Error|FAILED:|No space left' "${LOG_FILE}" | tail -n 25 | tr '\n' ' ' | cut -c1-3500 || true)"
+            if [[ -z "${ERR_SUMMARY}" ]]; then
+              ERR_SUMMARY="$(tail -n 25 "${LOG_FILE}" | tr '\n' ' ' | cut -c1-3500)"
+            fi
+            echo "::error title=build-deb failed::${ERR_SUMMARY}"
+            exit 1
+          fi
+          rm -f "${LOG_FILE}"
           for deb in dist-deb/*.deb; do
             dpkg-deb -I "${deb}"
           done
