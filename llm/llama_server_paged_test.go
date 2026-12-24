@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/ml"
 )
@@ -257,8 +259,8 @@ func TestPredictServerVRAMHybridQuantizedAndRecurrentSlots(t *testing.T) {
 	got1Slot := PredictServerVRAM(hybridPath, hybridModel, 65536)
 	wantKV := uint64(65536) * 38912
 	wantRecurrentPerSlot := ComputeRecurrentBytesPerSlot(hybridModel)
-	if wantRecurrentPerSlot != 208_404_480 {
-		t.Fatalf("ComputeRecurrentBytesPerSlot(hybrid) = %d, want 208404480", wantRecurrentPerSlot)
+	if wantRecurrentPerSlot != 230_031_360 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(hybrid+MTP) = %d, want 230031360", wantRecurrentPerSlot)
 	}
 	want1Slot := weightsSize + wantKV + wantRecurrentPerSlot
 	if got1Slot != want1Slot {
@@ -324,8 +326,8 @@ func TestPredictServerVRAMQuantizedGGUFRecurrentLayersBoolArrayAndArchDefault(t 
 	if gotKV := ComputeKVBytesPerToken(quantSavedModel, "q8_0"); gotKV != 38912 {
 		t.Fatalf("ComputeKVBytesPerToken(recurrent_layers bool[]) = %d, want 38912", gotKV)
 	}
-	if gotRec := ComputeRecurrentBytesPerSlot(quantSavedModel); gotRec != 208_404_480 {
-		t.Fatalf("ComputeRecurrentBytesPerSlot(recurrent_layers bool[]) = %d, want 208404480", gotRec)
+	if gotRec := ComputeRecurrentBytesPerSlot(quantSavedModel); gotRec != 230_031_360 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(recurrent_layers bool[]) = %d, want 230031360", gotRec)
 	}
 
 	// qwen35.cpp also defaults full_attn_interval = 4 when both recurrent_layers and full_attention_interval are omitted.
@@ -347,7 +349,34 @@ func TestPredictServerVRAMQuantizedGGUFRecurrentLayersBoolArrayAndArchDefault(t 
 	if gotKV := ComputeKVBytesPerToken(archDefaultModel, "q8_0"); gotKV != 38912 {
 		t.Fatalf("ComputeKVBytesPerToken(qwen35 default interval=4) = %d, want 38912", gotKV)
 	}
-	if gotRec := ComputeRecurrentBytesPerSlot(archDefaultModel); gotRec != 208_404_480 {
-		t.Fatalf("ComputeRecurrentBytesPerSlot(qwen35 default interval=4) = %d, want 208404480", gotRec)
+	if gotRec := ComputeRecurrentBytesPerSlot(archDefaultModel); gotRec != 230_031_360 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(qwen35 default interval=4) = %d, want 230031360", gotRec)
+	}
+
+	// Legacy Ollama qwen35 GGUFs store MTP weights under "mtp.*" tensors without setting nextn_predict_layers.
+	_, legacyMTPModel := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":           "qwen35",
+		"qwen35.block_count":             uint32(64),
+		"qwen35.embedding_length":        uint32(5120),
+		"qwen35.attention.head_count":    uint32(24),
+		"qwen35.attention.head_count_kv": uint32(4),
+		"qwen35.attention.key_length":    uint32(256),
+		"qwen35.attention.value_length":  uint32(256),
+		"qwen35.ssm.conv_kernel":         uint32(4),
+		"qwen35.ssm.inner_size":          uint32(8192),
+		"qwen35.ssm.state_size":          uint32(128),
+		"qwen35.ssm.group_count":         uint32(16),
+		"qwen35.context_length":          uint32(262144),
+	}, []*gguftest.Tensor{
+		{Name: "mtp.0.attn_q.weight", Type: gguf.TensorTypeF32, Offset: 0, Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+	})
+	if gotNextN := EffectiveNextNPredictLayers(legacyMTPModel); gotNextN != 1 {
+		t.Fatalf("EffectiveNextNPredictLayers(legacy mtp.* tensors) = %d, want 1", gotNextN)
+	}
+	if gotKV := ComputeKVBytesPerToken(legacyMTPModel, "q8_0"); gotKV != 38912 {
+		t.Fatalf("ComputeKVBytesPerToken(legacy mtp.* tensors) = %d, want 38912", gotKV)
+	}
+	if gotRec := ComputeRecurrentBytesPerSlot(legacyMTPModel); gotRec != 230_031_360 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(legacy mtp.* tensors) = %d, want 230031360", gotRec)
 	}
 }

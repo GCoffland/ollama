@@ -389,6 +389,22 @@ func classifyModelRecurrentLayers(f *gguf.Model) []bool {
 	return isRecr
 }
 
+// EffectiveNextNPredictLayers returns the number of built-in Multi-Token Prediction (MTP)
+// draft layers in f, covering both standard nextn_predict_layers metadata and legacy
+// Ollama qwen35/qwen35moe GGUFs that store inline "mtp.*" tensors.
+func EffectiveNextNPredictLayers(f *gguf.Model) uint64 {
+	if f == nil {
+		return 0
+	}
+	if n := f.KV().Uint("nextn_predict_layers"); n > 0 {
+		return n
+	}
+	if hasMTPDraft(f) {
+		return 1
+	}
+	return 0
+}
+
 // ComputeKVBytesPerToken returns the GPU KV-cache bytes consumed per context token across all
 // KV-bearing attention layers (plus any built-in f16 Multi-Token Prediction draft layers),
 // honoring hybrid recurrent/attention architectures and the active KV cache quantization type.
@@ -477,7 +493,7 @@ func ComputeKVBytesPerToken(f *gguf.Model, kvCacheType string) uint64 {
 
 	targetBytesPerToken := float64(totalLayerKVHeads*(keyLen+valLen)) * bytesPerElem
 	// Account for built-in Multi-Token Prediction (MTP) draft KV layers (allocated in f16 by ctx_dft) when present.
-	if nextNLayers := f.KV().Uint("nextn_predict_layers"); nextNLayers > 0 {
+	if nextNLayers := EffectiveNextNPredictLayers(f); nextNLayers > 0 {
 		dftKVHeads := maxLayerKVHeads
 		if dftKVHeads == 0 {
 			dftKVHeads = max(totalLayerKVHeads/max(layers, 1), 1)
@@ -528,12 +544,20 @@ func ComputeRecurrentBytesPerSlot(f *gguf.Model) uint64 {
 		dState := f.KV().Uint("ssm.state_size")
 		dConv := f.KV().Uint("ssm.conv_kernel")
 		nGroup := f.KV().Uint("ssm.group_count")
+		dtRank := f.KV().Uint("ssm.time_step_rank")
 		var convCols uint64
 		if dConv > 1 {
 			convCols = dConv - 1
 		}
 		nEmbdR = convCols * (dInner + 2*nGroup*dState)
 		nEmbdS = dState * dInner
+		// When built-in MTP speculative decoding is active (default draft n_max=4 => n_pend=5),
+		// llama_memory_recurrent allocates rs_replay pending conv columns plus spk/spv/spgb per slot.
+		if EffectiveNextNPredictLayers(f) > 0 {
+			const nPend = uint64(5)
+			nEmbdR += nPend * (dInner + 2*nGroup*dState)
+			nEmbdS += nPend*(nGroup*dState) + nPend*dInner + 2*nPend*dtRank
+		}
 	case f.KV().Uint("shortconv.l_cache") > 1:
 		nEmbdR = f.KV().EmbeddingLength() * (f.KV().Uint("shortconv.l_cache") - 1)
 	}

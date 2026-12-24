@@ -683,7 +683,9 @@ func (runner *runnerRef) recordPrefixHashesLocked(hashes []uint64) {
 
 const (
 	DefaultPagedAutoParallelSlots = 16
-	recurrentAutoSlotCushion      = 512 * format.MebiByte
+	baseAutoFitRuntimeScratch     = 576 * format.MebiByte
+	multimodalComputeReserve      = 256 * format.MebiByte
+	mtpSpeculativeComputeReserve  = 192 * format.MebiByte
 )
 
 func predictModelVRAM(m *Model, f *gguf.Model, predictedCtx int, numParallel int) uint64 {
@@ -694,8 +696,27 @@ func predictModelVRAM(m *Model, f *gguf.Model, predictedCtx int, numParallel int
 	return predicted
 }
 
+// autoFitRuntimeReserve returns the GPU VRAM cushion reserved for dynamic forward-pass scratch
+// pools (ggml_cuda_pool_leg / rocBLAS / cuBLAS workspaces beyond gpu.MinimumMemory()), multimodal
+// vision encoder compute buffers (mtmd_context), and built-in MTP draft compute buffers whenever
+// auto-sizing optional recurrent parallel slots or auto-packing paged KV tokens.
+func autoFitRuntimeReserve(m *Model, f *gguf.Model, batchMemory uint64) uint64 {
+	reserve := uint64(baseAutoFitRuntimeScratch)
+	if (m != nil && len(m.ProjectorPaths) > 0) || (f != nil && len(f.Tensors().Items("v.")) > 0) {
+		reserve += multimodalComputeReserve
+	}
+	if llm.EffectiveNextNPredictLayers(f) > 0 {
+		reserve += mtpSpeculativeComputeReserve
+	}
+	if reserve > batchMemory {
+		return reserve - batchMemory
+	}
+	return 0
+}
+
 // capAutoParallelSlotsForVRAM caps automatic parallel slot count (when OLLAMA_NUM_PARALLEL is unset/0)
-// so per-slot FP32 recurrent state buffers on hybrid/SSM/DeltaNet models never overflow GPU VRAM.
+// so per-slot FP32 recurrent state buffers on hybrid/SSM/DeltaNet models never overflow GPU VRAM
+// or starve runtime forward-pass compute scratch buffers.
 // Pure-attention transformers return currentParallel unchanged because unified paged KV is slot-invariant.
 func capAutoParallelSlotsForVRAM(m *Model, f *gguf.Model, predictedCtx int, batchMemory uint64, currentParallel int, capBytes uint64) int {
 	if currentParallel <= 1 || capBytes == 0 || f == nil {
@@ -706,13 +727,11 @@ func capAutoParallelSlotsForVRAM(m *Model, f *gguf.Model, predictedCtx int, batc
 		return currentParallel
 	}
 	oneSlot := predictModelVRAM(m, f, predictedCtx, 1) + batchMemory
-	if oneSlot >= capBytes {
+	reserve := autoFitRuntimeReserve(m, f, batchMemory)
+	if capBytes <= oneSlot+reserve {
 		return 1
 	}
-	effectiveCap := capBytes
-	if capBytes > oneSlot+recurrentAutoSlotCushion {
-		effectiveCap = capBytes - recurrentAutoSlotCushion
-	}
+	effectiveCap := capBytes - reserve
 	extra := (effectiveCap - oneSlot) / perSlot
 	if extra >= uint64(currentParallel-1) {
 		return currentParallel
@@ -721,20 +740,26 @@ func capAutoParallelSlotsForVRAM(m *Model, f *gguf.Model, predictedCtx int, batc
 }
 
 // maxFittingPagedKVTokens computes the largest 16-token-aligned KV pool that fits within capBytes
-// after subtracting non-KV model weights, projectors, recurrent slots, and batch scratch buffers.
+// after subtracting runtime forward-pass scratch reserves, non-KV model weights, projectors,
+// recurrent slots, and batch scratch buffers.
 func maxFittingPagedKVTokens(m *Model, f *gguf.Model, numParallel int, batchMemory uint64, capBytes uint64) int {
 	if f == nil || capBytes == 0 {
 		return 0
 	}
+	reserve := autoFitRuntimeReserve(m, f, batchMemory)
+	if capBytes <= reserve {
+		return 0
+	}
+	safeCap := capBytes - reserve
 	nonKV := predictModelVRAM(m, f, 0, numParallel) + batchMemory
-	if capBytes <= nonKV {
+	if safeCap <= nonKV {
 		return 0
 	}
 	bytesPerTok := llm.ComputeKVBytesPerToken(f, envconfig.KvCacheType())
 	if bytesPerTok == 0 {
 		return 0
 	}
-	rawUint := (capBytes - nonKV) / bytesPerTok
+	rawUint := (safeCap - nonKV) / bytesPerTok
 	if trainCtx := f.KV().ContextLength(); trainCtx > 0 && rawUint > trainCtx {
 		rawUint = trainCtx
 	}

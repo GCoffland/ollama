@@ -950,35 +950,45 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						recomputeLoadPrediction()
 					}
 				}
+				exceedsSafeCap := func() bool {
+					reserve := autoFitRuntimeReserve(req.model, f, batchMemory)
+					return predictedForLoad > capBytes || capBytes <= reserve || predictedForLoad > capBytes-reserve
+				}
 				// For unified block-paged KV pools without an explicit user byte budget,
 				// right-size multi-slot pool surplus down toward a single request's context
-				// before failing admission — concurrent slots dynamically share paged KV + L2.
-				if completion && s.KVVRAMBudget() == "" && predictedForLoad > capBytes {
+				// while preserving runtime forward-pass/vision/MTP scratch headroom —
+				// concurrent slots dynamically share paged KV + L2.
+				if completion && s.KVVRAMBudget() == "" && exceedsSafeCap() {
 					minSingleCtx := llm.AlignPagedKVTokens(effectiveModelContext(req.opts.NumCtx, f))
 					if predictedCtx > minSingleCtx {
-						if fitted := maxFittingPagedKVTokens(req.model, f, numParallel, batchMemory, capBytes); fitted >= minSingleCtx && fitted < predictedCtx {
-							predictedCtx = fitted
+						fitted := maxFittingPagedKVTokens(req.model, f, numParallel, batchMemory, capBytes)
+						targetPool := max(fitted, minSingleCtx)
+						if targetPool < predictedCtx {
+							predictedCtx = targetPool
 							recomputeLoadPrediction()
 						}
 					}
 				}
-				// When num_ctx is automatic, first fit to the exact 16-token page capacity of remaining VRAM
-				// (>= 4096 floor) so tight models do not lose half their KV headroom to power-of-two cliff drops.
-				if req.numCtxAuto && predictedForLoad > capBytes && completion && s.KVVRAMBudget() == "" {
+				// When num_ctx is automatic, fit monotonically to the exact 16-token page capacity of remaining VRAM
+				// (preserving runtime scratch headroom down to the 4096 floor) so tight models neither lose KV
+				// headroom to power-of-two cliffs nor jump upward across the 4096 boundary.
+				if req.numCtxAuto && exceedsSafeCap() && completion && s.KVVRAMBudget() == "" {
 					if autoParallel && numParallel > 1 {
 						numParallel = 1
 						recomputeLoadPrediction()
 					}
-					if predictedForLoad > capBytes {
-						if fitted := maxFittingPagedKVTokens(req.model, f, numParallel, batchMemory, capBytes); fitted >= 4096 && fitted < req.opts.NumCtx {
-							req.opts.NumCtx = fitted
-							launchOpts.NumCtx = fitted
-							predictedCtx = min(s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion), fitted)
+					if exceedsSafeCap() {
+						fitted := maxFittingPagedKVTokens(req.model, f, numParallel, batchMemory, capBytes)
+						targetAutoCtx := max(fitted, 4096)
+						if targetAutoCtx < req.opts.NumCtx {
+							req.opts.NumCtx = targetAutoCtx
+							launchOpts.NumCtx = targetAutoCtx
+							predictedCtx = min(s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion), targetAutoCtx)
 							recomputeLoadPrediction()
 						}
 					}
 				}
-				for req.numCtxAuto && predictedForLoad > capBytes {
+				for req.numCtxAuto && exceedsSafeCap() {
 					nextCtx, ok := nextLowerAutoNumCtx(effectiveModelContext(req.opts.NumCtx, f))
 					if !ok || nextCtx >= req.opts.NumCtx {
 						break
@@ -1033,11 +1043,16 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						s.loadedMu.Unlock()
 						return false
 					}
-				} else if autoParallel && placeFree > 0 {
-					if capped := capAutoParallelSlotsForVRAM(req.model, f, predictedCtx, batchMemory, numParallel, placeFree); capped != numParallel {
-						numParallel = capped
-						recomputeLoadPrediction()
+				} else if placeFree > 0 {
+					freeReserve := autoFitRuntimeReserve(req.model, f, batchMemory)
+					if (placeFree <= freeReserve || predictedForLoad > placeFree-freeReserve) && requireFull && len(s.loaded) > 0 && s.hasIdleLoadedRunnerLocked() {
+						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM for runtime scratch reserve, evicting idle runner before loading",
+							"required", format.HumanBytes2(predictedForLoad+freeReserve),
+							"available", format.HumanBytes2(placeFree))
+						s.loadedMu.Unlock()
+						return true
 					}
+					fitToVRAMCap(placementGpus, placeFree)
 				}
 			} else if autoParallel {
 				placementGpus := gpusForPlacement(loadGpus, launchOpts)
