@@ -692,7 +692,7 @@ index 8fdb1edd4..09ae64e20 100644
              const int ti = warp + j * warps;
              const int r = (ti / (V / N)) * 16;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 22a3069a0..03d1c26e0 100644
+index 22a3069a0..1bdb27b39 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,4 +1,6 @@
@@ -710,7 +710,7 @@ index 22a3069a0..03d1c26e0 100644
  #include "ggml-cuda/mmvf.cuh"
  #include "ggml-cuda/mmvq.cuh"
  #include "ggml-cuda/norm.cuh"
-@@ -1920,6 +1923,432 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
+@@ -1920,6 +1923,470 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
      static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
  };
  
@@ -827,11 +827,15 @@ index 22a3069a0..03d1c26e0 100644
 +    if (rocblas_get_version_string(ver, sizeof(ver)) != rocblas_status_success) {
 +        snprintf(ver, sizeof(ver), "unknown");
 +    }
-+    hipDeviceProp_t prop;
++    hipDeviceProp_t prop = {};
 +    int dev = 0;
-+    hipGetDevice(&dev);
-+    hipGetDeviceProperties(&prop, dev);
-+    return std::string("rocblas=") + ver + " gcn=" + prop.gcnArchName;
++    const char * arch = "unknown";
++    if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess) {
++        arch = prop.gcnArchName;
++    } else {
++        (void) hipGetLastError();
++    }
++    return std::string("rocblas=") + ver + " gcn=" + arch;
 +}
 +
 +static std::string ggml_cuda_gfx908_gemm_cache_path() {
@@ -922,7 +926,7 @@ index 22a3069a0..03d1c26e0 100644
 +
 +    void * scratch = nullptr;
 +    if (hipMalloc(&scratch, (size_t) ldd * n * sizeof(float)) != hipSuccess) {
-+        hipGetLastError();
++        (void) hipGetLastError();
 +        GGML_LOG_WARN("%s: gfx908 gemm autotune skipped for M=%lld N=%lld K=%lld (no scratch)\n",
 +                      __func__, (long long) m, (long long) n, (long long) k);
 +        return { 0, 0.0f };
@@ -943,38 +947,59 @@ index 22a3069a0..03d1c26e0 100644
 +    // compute stream. Events must be recorded on that same stream or they
 +    // measure an empty null stream and report absurd throughput.
 +    hipStream_t stream = nullptr;
-+    rocblas_get_stream(rb, &stream);
++    if (rocblas_get_stream(rb, &stream) != rocblas_status_success) {
++        (void) hipFree(scratch);
++        return { 0, 0.0f };
++    }
 +
 +    auto measure = [&](rocblas_gemm_algo algo, int32_t sol, int iters) -> float {
 +        if (issue(algo, sol) != rocblas_status_success) {
++            (void) hipGetLastError();
 +            return -1.0f;
 +        }
 +        if (hipStreamSynchronize(stream) != hipSuccess) {
-+            hipGetLastError();
++            (void) hipGetLastError();
 +            return -1.0f;
 +        }
-+        hipEvent_t t0, t1;
-+        hipEventCreate(&t0);
-+        hipEventCreate(&t1);
-+        hipEventRecord(t0, stream);
++        hipEvent_t t0 = nullptr;
++        hipEvent_t t1 = nullptr;
++        if (hipEventCreate(&t0) != hipSuccess) {
++            (void) hipGetLastError();
++            return -1.0f;
++        }
++        if (hipEventCreate(&t1) != hipSuccess) {
++            (void) hipGetLastError();
++            (void) hipEventDestroy(t0);
++            return -1.0f;
++        }
++        if (hipEventRecord(t0, stream) != hipSuccess) {
++            (void) hipGetLastError();
++            (void) hipEventDestroy(t0);
++            (void) hipEventDestroy(t1);
++            return -1.0f;
++        }
 +        for (int i = 0; i < iters; ++i) {
 +            if (issue(algo, sol) != rocblas_status_success) {
-+                hipEventDestroy(t0);
-+                hipEventDestroy(t1);
++                (void) hipGetLastError();
++                (void) hipEventDestroy(t0);
++                (void) hipEventDestroy(t1);
 +                return -1.0f;
 +            }
 +        }
-+        hipEventRecord(t1, stream);
-+        if (hipEventSynchronize(t1) != hipSuccess) {
-+            hipGetLastError();
-+            hipEventDestroy(t0);
-+            hipEventDestroy(t1);
++        if (hipEventRecord(t1, stream) != hipSuccess || hipEventSynchronize(t1) != hipSuccess) {
++            (void) hipGetLastError();
++            (void) hipEventDestroy(t0);
++            (void) hipEventDestroy(t1);
 +            return -1.0f;
 +        }
 +        float ms = 0.0f;
-+        hipEventElapsedTime(&ms, t0, t1);
-+        hipEventDestroy(t0);
-+        hipEventDestroy(t1);
++        const hipError_t elapsed_err = hipEventElapsedTime(&ms, t0, t1);
++        (void) hipEventDestroy(t0);
++        (void) hipEventDestroy(t1);
++        if (elapsed_err != hipSuccess) {
++            (void) hipGetLastError();
++            return -1.0f;
++        }
 +        // Guard against a bogus near-zero reading rather than trusting it.
 +        const double per_iter_ms = (double) ms / iters;
 +        if (!(per_iter_ms > 1e-4)) {
@@ -986,19 +1011,11 @@ index 22a3069a0..03d1c26e0 100644
 +    const float default_tf = measure(rocblas_gemm_algo_standard, 0, 3);
 +
 +    rocblas_int count = 0;
-+    rocblas_gemm_ex_get_solutions(
-+        rb, rocblas_operation_transpose, rocblas_operation_none,
-+        m, n, k, alpha,
-+        a, rocblas_datatype_f16_r, lda,
-+        b, rocblas_datatype_f16_r, ldb, beta,
-+        scratch, rocblas_datatype_f32_r, ldd,
-+        scratch, rocblas_datatype_f32_r, ldd,
-+        rocblas_datatype_f32_r, rocblas_gemm_algo_standard,
-+        rocblas_gemm_flags_none, nullptr, &count);
-+
-+    std::vector<rocblas_int> solutions(count > 0 ? count : 0);
-+    if (count > 0) {
-+        rocblas_gemm_ex_get_solutions(
++#if defined(__clang__) || defined(__GNUC__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++#endif
++    if (rocblas_gemm_ex_get_solutions(
 +            rb, rocblas_operation_transpose, rocblas_operation_none,
 +            m, n, k, alpha,
 +            a, rocblas_datatype_f16_r, lda,
@@ -1006,8 +1023,29 @@ index 22a3069a0..03d1c26e0 100644
 +            scratch, rocblas_datatype_f32_r, ldd,
 +            scratch, rocblas_datatype_f32_r, ldd,
 +            rocblas_datatype_f32_r, rocblas_gemm_algo_standard,
-+            rocblas_gemm_flags_none, solutions.data(), &count);
++            rocblas_gemm_flags_none, nullptr, &count) != rocblas_status_success) {
++        count = 0;
 +    }
++
++    std::vector<rocblas_int> solutions(count > 0 ? count : 0);
++    if (count > 0) {
++        if (rocblas_gemm_ex_get_solutions(
++                rb, rocblas_operation_transpose, rocblas_operation_none,
++                m, n, k, alpha,
++                a, rocblas_datatype_f16_r, lda,
++                b, rocblas_datatype_f16_r, ldb, beta,
++                scratch, rocblas_datatype_f32_r, ldd,
++                scratch, rocblas_datatype_f32_r, ldd,
++                rocblas_datatype_f32_r, rocblas_gemm_algo_standard,
++                rocblas_gemm_flags_none, solutions.data(), &count) != rocblas_status_success) {
++            solutions.clear();
++        } else if ((size_t) count < solutions.size()) {
++            solutions.resize(count);
++        }
++    }
++#if defined(__clang__) || defined(__GNUC__)
++#pragma GCC diagnostic pop
++#endif
 +
 +    // Two-phase search. Timing all ~175 solutions at 3 iterations each costs
 +    // roughly 700 kernel launches per shape, which showed up as multi-second
@@ -1037,7 +1075,7 @@ index 22a3069a0..03d1c26e0 100644
 +        }
 +    }
 +
-+    hipFree(scratch);
++    (void) hipFree(scratch);
 +
 +    if (best.solution != 0 && default_tf > 0.0f && best.tflops < default_tf * GFX908_GEMM_AUTOTUNE_MIN_GAIN) {
 +        best = { 0, default_tf };   // not worth deviating from the default
@@ -1143,7 +1181,7 @@ index 22a3069a0..03d1c26e0 100644
  template<ggml_type compute_type>
  static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      using traits = batched_mul_mat_traits<compute_type>;
-@@ -1956,6 +2385,26 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -1956,6 +2423,26 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      ggml_cuda_pool_alloc<cuda_t> src0_alloc(ctx.pool());
      ggml_cuda_pool_alloc<cuda_t> src1_alloc(ctx.pool());
  
@@ -1170,7 +1208,7 @@ index 22a3069a0..03d1c26e0 100644
      bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
      bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
  
-@@ -2063,14 +2512,25 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2063,14 +2550,25 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                             (const float *) src1_ptr, s11,
                      (const float *) beta,  (float       *)  dst_ptr, ldc));
      } else if (ne12 == 1 && ne13 == 1) {
@@ -1204,7 +1242,7 @@ index 22a3069a0..03d1c26e0 100644
      } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
          // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
          const int64_t sma = ne02 == 1 ? s03 : s02;
-@@ -2277,7 +2737,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -2277,7 +2775,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
          return false;
      }

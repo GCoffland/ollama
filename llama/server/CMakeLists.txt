@@ -96,6 +96,7 @@ endif()
 if(GGML_HIP AND OLLAMA_RUNNER_DIR MATCHES "^rocm_v")
     ollama_set_cache_default(CMAKE_HIP_FLAGS STRING
         "-parallel-jobs=4" "HIP compiler flags")
+    ollama_append_cache_flags(CMAKE_HIP_FLAGS -Wno-pass-failed)
     if(NOT WIN32)
         ollama_set_cache_default(GGML_HIP_RCCL BOOL ON
             "Enable RCCL collectives for ROCm Tensor Parallelism")

@@ -150,10 +150,10 @@ fi
 # Build tiny hidden C11 shim redirecting Ubuntu 24.04 C23 __isoc23_strto*/scanf
 # calls to GLIBC_2.2.5 / GLIBC_2.7 symbols so binaries run on Debian 12 (glibc 2.36)+
 prepare_glibc_compat_shim() {
-    mkdir -p "${REPO_ROOT}/build-tmp/glibc-compat"
-    local c_file="${REPO_ROOT}/build-tmp/glibc-compat/glibc236_compat.c"
-    local o_file="${REPO_ROOT}/build-tmp/glibc-compat/glibc236_compat.o"
-    local a_file="${REPO_ROOT}/build-tmp/glibc-compat/libglibc236_compat.a"
+    mkdir -p "${BUILD_DIR}/glibc-compat"
+    local c_file="${BUILD_DIR}/glibc-compat/glibc236_compat.c"
+    local o_file="${BUILD_DIR}/glibc-compat/glibc236_compat.o"
+    local a_file="${BUILD_DIR}/glibc-compat/libglibc236_compat.a"
     cat > "${c_file}" <<'CEOF'
 #undef _GNU_SOURCE
 #undef _ISOC2X_SOURCE
