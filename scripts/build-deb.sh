@@ -188,6 +188,18 @@ CEOF
 
 if [[ "${DO_BUILD}" -eq 1 ]]; then
     COMPAT_ARCHIVE="$(prepare_glibc_compat_shim)"
+    OUTER_JOBS="${JOBS}"
+    LOW_MEM_HOST=0
+    if [[ -r /proc/meminfo ]]; then
+        MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+        if [[ -n "${MEM_KB}" && "${MEM_KB}" -lt 24000000 ]]; then
+            LOW_MEM_HOST=1
+            # Serialize outer ExternalProject subbuilds (CPU first, then ROCm, then Go)
+            # so 16 GiB CI runners never run two subbuild trees simultaneously.
+            OUTER_JOBS=1
+        fi
+    fi
+
     CMAKE_ARGS=(
         -S "${REPO_ROOT}"
         -B "${BUILD_DIR}"
@@ -200,20 +212,19 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
         -DCMAKE_EXE_LINKER_FLAGS="-Wl,--whole-archive ${COMPAT_ARCHIVE} -Wl,--no-whole-archive -lm"
     )
     if [[ "${EFFECTIVE_BACKEND}" == "rocm" ]]; then
-        if [[ "${JOBS_SET}" -eq 0 && -r /proc/meminfo ]]; then
-            MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
-            # llama/server/CMakeLists.txt passes -parallel-jobs=4 to clang++; cap outer
-            # Ninja jobs to 2 on <= 24 GiB RAM runners so 2x4=8 device threads never OOM.
-            if [[ -n "${MEM_KB}" && "${MEM_KB}" -lt 24000000 && "${JOBS}" -gt 2 ]]; then
+        if [[ "${LOW_MEM_HOST}" -eq 1 ]]; then
+            if [[ "${JOBS_SET}" -eq 0 && "${JOBS}" -gt 2 ]]; then
                 JOBS=2
             fi
+            CMAKE_ARGS+=(-DCMAKE_HIP_FLAGS="-parallel-jobs=2 -Wno-pass-failed")
         fi
-        echo "[build-deb] Building Ollama ${VERSION} (CPU + ROCm ${HIP_ARCH}) using ${JOBS} jobs..."
+        echo "[build-deb] Building Ollama ${VERSION} (CPU + ROCm ${HIP_ARCH}) using ${JOBS} inner / ${OUTER_JOBS} outer jobs..."
         NO_VMM_FLAG="OFF"
         if [[ "${HIP_ARCH}" == *"gfx908"* ]]; then
             NO_VMM_FLAG="ON"
         fi
         CMAKE_ARGS+=(
+            -DOLLAMA_BUILD_PARALLEL="${JOBS}"
             -DOLLAMA_LLAMA_BACKENDS="rocm_v7_2"
             -DCMAKE_PREFIX_PATH="${ROCM_PATH}"
             -DCMAKE_HIP_ARCHITECTURES="${HIP_ARCH}"
@@ -224,14 +235,16 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
             -DGGML_HIP_RCCL=ON
         )
     else
-        echo "[build-deb] Building Ollama ${VERSION} (CPU multi-ISA backend) using ${JOBS} jobs..."
+        echo "[build-deb] Building Ollama ${VERSION} (CPU multi-ISA backend) using ${JOBS} inner / ${OUTER_JOBS} outer jobs..."
         CMAKE_ARGS+=(
+            -DOLLAMA_BUILD_PARALLEL="${JOBS}"
             -DOLLAMA_LLAMA_BACKENDS=""
         )
     fi
 
+    export CMAKE_BUILD_PARALLEL_LEVEL="${JOBS}"
     "${CMAKE_BIN}" "${CMAKE_ARGS[@]}"
-    "${CMAKE_BIN}" --build "${BUILD_DIR}" -j "${JOBS}"
+    "${CMAKE_BIN}" --build "${BUILD_DIR}" -j "${OUTER_JOBS}"
 
     echo "[build-deb] Compiling Go CLI/server binary..."
     (
