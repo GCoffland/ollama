@@ -67,7 +67,21 @@ if [[ ! -d "${ROCM_PATH}" ]]; then
 fi
 export ROCM_PATH
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
-export PATH="/usr/local/go/bin:${ROCM_PATH}/bin:${PATH}"
+ROCM_REAL="$(realpath "${ROCM_PATH}" 2>/dev/null || echo "${ROCM_PATH}")"
+if [[ -x "${ROCM_REAL}/lib/llvm/bin/clang++" ]]; then
+    export HIPCXX="${ROCM_REAL}/lib/llvm/bin/clang++"
+    export PATH="/usr/local/go/bin:${ROCM_REAL}/lib/llvm/bin:${ROCM_REAL}/bin:${PATH}"
+elif [[ -x "${ROCM_REAL}/llvm/bin/clang++" ]]; then
+    export HIPCXX="${ROCM_REAL}/llvm/bin/clang++"
+    export PATH="/usr/local/go/bin:${ROCM_REAL}/llvm/bin:${ROCM_REAL}/bin:${PATH}"
+else
+    export PATH="/usr/local/go/bin:${ROCM_PATH}/bin:${PATH}"
+fi
+
+CMAKE_BIN="cmake"
+if [[ -x /usr/bin/cmake ]]; then
+    CMAKE_BIN="/usr/bin/cmake"
+fi
 
 case "${BACKEND_MODE}" in
     auto)
@@ -200,8 +214,8 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
         )
     fi
 
-    cmake "${CMAKE_ARGS[@]}"
-    cmake --build "${BUILD_DIR}" -j "${JOBS}"
+    "${CMAKE_BIN}" "${CMAKE_ARGS[@]}"
+    "${CMAKE_BIN}" --build "${BUILD_DIR}" -j "${JOBS}"
 
     echo "[build-deb] Compiling Go CLI/server binary..."
     (
