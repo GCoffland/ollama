@@ -311,12 +311,89 @@ func ParseKVVRAMBudgetBytes(raw string, gpus []ml.DeviceInfo) (uint64, bool) {
 	return 0, false
 }
 
-// ComputePagedKVTokensFromBudget converts a GPU KV byte budget into a 16-token aligned
-// unified KV pool size based on the model's attention layers, KV heads, head dim, and KV quantization type.
-// Accurately handles both standard transformers and hybrid architectures (e.g. Qwen3.5/Qwen3.8 Gated DeltaNet
-// with per-layer attention.head_count_kv arrays or full_attention_interval, and explicit key/value head lengths).
-func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetBytes uint64, minCtx int) int {
-	if f == nil || budgetBytes == 0 {
+// classifyModelRecurrentLayers returns a per-trunk-layer boolean slice (length == BlockCount())
+// marking which trunk layers use recurrent/linear-attention state instead of a per-token KV cache,
+// matching llama.cpp's hparams.is_recr_impl loading rules (including llama-model-saver's
+// attention.recurrent_layers array/scalar, zero-KV-head layer arrays, full_attention_interval,
+// and qwen35/qwen35moe/qwen3next default interval=4).
+func classifyModelRecurrentLayers(f *gguf.Model) []bool {
+	if f == nil {
+		return nil
+	}
+	layers := int(f.KV().BlockCount())
+	if layers <= 0 {
+		return nil
+	}
+	isRecr := make([]bool, layers)
+
+	recKV := f.KV().KeyValue("attention.recurrent_layers")
+	if recKV.Valid() {
+		if bools := recKV.Bools(); len(bools) > 0 {
+			for i := 0; i < min(len(bools), layers); i++ {
+				isRecr[i] = bools[i]
+			}
+			return isRecr
+		}
+		if uints := recKV.Uints(); len(uints) > 0 {
+			for i := 0; i < min(len(uints), layers); i++ {
+				isRecr[i] = uints[i] != 0
+			}
+			return isRecr
+		}
+		if ints := recKV.Ints(); len(ints) > 0 {
+			for i := 0; i < min(len(ints), layers); i++ {
+				isRecr[i] = ints[i] != 0
+			}
+			return isRecr
+		}
+		if b, ok := recKV.Any().(bool); ok {
+			for i := range isRecr {
+				isRecr[i] = b
+			}
+			return isRecr
+		}
+	}
+
+	if kvArr := f.KV().KeyValue("attention.head_count_kv").Uints(); len(kvArr) > 0 {
+		hasZero := false
+		for i := 0; i < min(len(kvArr), layers); i++ {
+			if kvArr[i] == 0 {
+				hasZero = true
+				isRecr[i] = true
+			}
+		}
+		if hasZero {
+			return isRecr
+		}
+	}
+
+	interval := int(f.KV().Uint("full_attention_interval"))
+	if interval == 0 {
+		switch strings.ToLower(strings.TrimSpace(f.KV().Architecture())) {
+		case "qwen35", "qwen35moe", "qwen3next":
+			interval = 4
+		}
+	}
+	if interval > 1 && layers >= interval {
+		for i := 0; i < layers; i++ {
+			isRecr[i] = (i+1)%interval != 0
+		}
+		return isRecr
+	}
+
+	if f.KV().HeadCountMax() == 0 && (f.KV().Uint("ssm.inner_size") > 0 || f.KV().Uint("wkv.head_size") > 0 || f.KV().Uint("kda.head_dim") > 0) {
+		for i := range isRecr {
+			isRecr[i] = true
+		}
+	}
+	return isRecr
+}
+
+// ComputeKVBytesPerToken returns the GPU KV-cache bytes consumed per context token across all
+// KV-bearing attention layers (plus any built-in f16 Multi-Token Prediction draft layers),
+// honoring hybrid recurrent/attention architectures and the active KV cache quantization type.
+func ComputeKVBytesPerToken(f *gguf.Model, kvCacheType string) uint64 {
+	if f == nil {
 		return 0
 	}
 	layers := f.KV().BlockCount()
@@ -340,17 +417,23 @@ func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetByt
 		return 0
 	}
 
+	isRecr := classifyModelRecurrentLayers(f)
+
 	var totalLayerKVHeads uint64
 	var maxLayerKVHeads uint64
 	if kvArr := f.KV().KeyValue("attention.head_count_kv").Uints(); len(kvArr) > 0 {
-		for _, h := range kvArr {
-			totalLayerKVHeads += h
+		limit := min(len(kvArr), int(layers))
+		for i := 0; i < limit; i++ {
+			h := kvArr[i]
 			if h > maxLayerKVHeads {
 				maxLayerKVHeads = h
 			}
+			if i < len(isRecr) && isRecr[i] {
+				continue
+			}
+			totalLayerKVHeads += h
 		}
-	}
-	if totalLayerKVHeads == 0 {
+	} else {
 		kvHeads := f.KV().HeadCountKVMin()
 		if kvHeads == 0 {
 			_, kvMax := f.KV().KeyValue("attention.head_count_kv").UintOK()
@@ -362,9 +445,11 @@ func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetByt
 			kvHeads = 1
 		}
 		maxLayerKVHeads = kvHeads
-		attnLayers := layers
-		if interval := f.KV().Uint("full_attention_interval"); interval > 1 && layers >= interval {
-			attnLayers = layers / interval
+		var attnLayers uint64
+		for i := 0; i < int(layers); i++ {
+			if i >= len(isRecr) || !isRecr[i] {
+				attnLayers++
+			}
 		}
 		totalLayerKVHeads = attnLayers * kvHeads
 	}
@@ -399,7 +484,74 @@ func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetByt
 		}
 		targetBytesPerToken += float64(nextNLayers*dftKVHeads*(keyLen+valLen)) * 2.0
 	}
-	bytesPerToken := uint64(math.Ceil(targetBytesPerToken))
+	return uint64(math.Ceil(targetBytesPerToken))
+}
+
+// ComputeRecurrentBytesPerSlot estimates the FP32 recurrent/SSM/DeltaNet state buffer bytes
+// allocated per parallel sequence slot (cparams.n_seq_max) across all recurrent layers.
+// Returns 0 for pure-attention transformers.
+func ComputeRecurrentBytesPerSlot(f *gguf.Model) uint64 {
+	if f == nil {
+		return 0
+	}
+	isRecr := classifyModelRecurrentLayers(f)
+	var recurrentLayers uint64
+	for _, r := range isRecr {
+		if r {
+			recurrentLayers++
+		}
+	}
+	if recurrentLayers == 0 {
+		return 0
+	}
+
+	var nEmbdR, nEmbdS uint64
+	switch {
+	case f.KV().Uint("wkv.head_size") > 0:
+		wkvHead := f.KV().Uint("wkv.head_size")
+		shift := max(f.KV().Uint("token_shift_count"), 1)
+		embd := f.KV().EmbeddingLength()
+		nEmbdR = shift * embd
+		nEmbdS = embd * wkvHead
+	case f.KV().Uint("kda.head_dim") > 0:
+		kdaHead := f.KV().Uint("kda.head_dim")
+		dConv := f.KV().Uint("ssm.conv_kernel")
+		convHist := uint64(3)
+		if dConv > 0 {
+			convHist = dConv - 1
+		}
+		nHead := f.KV().HeadCountMax()
+		nEmbdR = 3 * convHist * nHead * kdaHead
+		nEmbdS = kdaHead * kdaHead * nHead
+	case f.KV().Uint("ssm.inner_size") > 0:
+		dInner := f.KV().Uint("ssm.inner_size")
+		dState := f.KV().Uint("ssm.state_size")
+		dConv := f.KV().Uint("ssm.conv_kernel")
+		nGroup := f.KV().Uint("ssm.group_count")
+		var convCols uint64
+		if dConv > 1 {
+			convCols = dConv - 1
+		}
+		nEmbdR = convCols * (dInner + 2*nGroup*dState)
+		nEmbdS = dState * dInner
+	case f.KV().Uint("shortconv.l_cache") > 1:
+		nEmbdR = f.KV().EmbeddingLength() * (f.KV().Uint("shortconv.l_cache") - 1)
+	}
+	if nEmbdR+nEmbdS == 0 {
+		return 0
+	}
+	return recurrentLayers * (nEmbdR + nEmbdS) * 4
+}
+
+// ComputePagedKVTokensFromBudget converts a GPU KV byte budget into a 16-token aligned
+// unified KV pool size based on the model's attention layers, KV heads, head dim, and KV quantization type.
+// Accurately handles both standard transformers and hybrid architectures (e.g. Qwen3.5/Qwen3.8 Gated DeltaNet
+// with per-layer attention.head_count_kv arrays or full_attention_interval, and explicit key/value head lengths).
+func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetBytes uint64, minCtx int) int {
+	if f == nil || budgetBytes == 0 {
+		return 0
+	}
+	bytesPerToken := ComputeKVBytesPerToken(f, kvCacheType)
 	if bytesPerToken == 0 {
 		return 0
 	}
@@ -3460,25 +3612,27 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	return total, vram
 }
 
-// PredictServerVRAM estimates VRAM usage for a model without spawning llama-server.
-// Uses model file size as a proxy for weights plus a rough KV cache estimate.
-// This is intentionally conservative — it overestimates to avoid VRAM contention.
+// PredictServerVRAM estimates VRAM usage for a model without spawning llama-server,
+// honoring hybrid recurrent/attention architectures and the active KV cache quantization type.
 func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
+	return PredictServerVRAMForParallel(modelPath, f, numCtx, 1)
+}
+
+// PredictServerVRAMForParallel estimates VRAM usage for a model with unified KV pool size numCtx
+// and numParallel concurrent sequence slots (accounting for per-slot FP32 recurrent state buffers
+// on hybrid/SSM/DeltaNet architectures while keeping pure-attention unified KV slot-invariant).
+func PredictServerVRAMForParallel(modelPath string, f *gguf.Model, numCtx int, numParallel int) uint64 {
 	weights := modelFileSize(modelPath, f)
-
-	// KV cache: 2 (K+V) * layers * kv_heads * head_dim * context * 2 bytes (f16)
-	layers := f.KV().BlockCount()
-	kvHeads := f.KV().HeadCountKVMin()
-	if kvHeads == 0 {
-		kvHeads = 1
+	if f == nil {
+		return weights
 	}
-	headDim := uint64(0)
-	if f.KV().HeadCountMax() > 0 {
-		headDim = f.KV().EmbeddingLength() / f.KV().HeadCountMax()
+	var kvCache uint64
+	if numCtx > 0 {
+		kvCache = ComputeKVBytesPerToken(f, envconfig.KvCacheType()) * uint64(numCtx)
 	}
-	kvCache := 2 * layers * kvHeads * headDim * uint64(numCtx) * 2
-
-	return weights + kvCache
+	slots := uint64(max(numParallel, 1))
+	recurrent := ComputeRecurrentBytesPerSlot(f) * slots
+	return weights + kvCache + recurrent
 }
 
 // memoryParsingWriter wraps an io.Writer and parses llama-server log output

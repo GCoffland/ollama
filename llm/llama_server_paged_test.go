@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"testing"
@@ -213,5 +214,140 @@ func TestComputePagedKVTokensFromBudgetStandardAndHybrid(t *testing.T) {
 	gotHybridMTP := ComputePagedKVTokensFromBudget(hybridMTPModel, "q8_0", 38912*32768, 4096)
 	if gotHybridMTP != 32768 {
 		t.Fatalf("hybrid+MTP q8_0 budget tokens = %d, want 32768", gotHybridMTP)
+	}
+}
+
+func TestPredictServerVRAMHybridQuantizedAndRecurrentSlots(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+
+	// Hybrid Gated DeltaNet + MTP model using scalar head_count_kv + full_attention_interval=4
+	// (16 causal full-attention layers + 48 recurrent layers + 1 f16 MTP draft layer).
+	hybridPath, hybridModel := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":           "qwen35",
+		"qwen35.block_count":             uint32(64),
+		"qwen35.embedding_length":        uint32(5120),
+		"qwen35.attention.head_count":    uint32(24),
+		"qwen35.attention.head_count_kv": uint32(4),
+		"qwen35.attention.key_length":    uint32(256),
+		"qwen35.attention.value_length":  uint32(256),
+		"qwen35.full_attention_interval": uint32(4),
+		"qwen35.nextn_predict_layers":    uint32(1),
+		"qwen35.ssm.conv_kernel":         uint32(4),
+		"qwen35.ssm.inner_size":          uint32(8192),
+		"qwen35.ssm.state_size":          uint32(128),
+		"qwen35.ssm.group_count":         uint32(16),
+		"qwen35.context_length":          uint32(262144),
+	}, nil)
+
+	const weightsSize = uint64(30_201_577_088) // ~28.13 GiB
+	if err := os.Truncate(hybridPath, int64(weightsSize)); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	hybridModel, err = LoadModel(hybridPath, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// At 65,536 context with q8_0 KV:
+	// KV = 65,536 * 38,912 B/tok = 2,550,136,832 B (~2.375 GiB)
+	// 1 recurrent slot across 48 layers = 48 * ((3 * (8192 + 2*16*128)) + (128 * 8192)) * 4 B = 208,404,480 B (~198.75 MiB)
+	// Total for 1 slot must fit comfortably inside 31.5 GiB usable VRAM (not 41.4 GiB from naive 64-layer f16 math).
+	const usable32GiBGPU = uint64(33_863_761_920)
+	got1Slot := PredictServerVRAM(hybridPath, hybridModel, 65536)
+	wantKV := uint64(65536) * 38912
+	wantRecurrentPerSlot := ComputeRecurrentBytesPerSlot(hybridModel)
+	if wantRecurrentPerSlot != 208_404_480 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(hybrid) = %d, want 208404480", wantRecurrentPerSlot)
+	}
+	want1Slot := weightsSize + wantKV + wantRecurrentPerSlot
+	if got1Slot != want1Slot {
+		t.Fatalf("PredictServerVRAM(1 slot) = %d, want %d", got1Slot, want1Slot)
+	}
+	if got1Slot >= usable32GiBGPU {
+		t.Fatalf("PredictServerVRAM(1 slot) = %d exceeds 31.5 GiB usable cap %d", got1Slot, usable32GiBGPU)
+	}
+
+	// 16 parallel slots multiply recurrent state by 16 (~3.11 GiB), exceeding 31.5 GiB so auto-parallel knows to cap slots.
+	got16Slots := PredictServerVRAMForParallel(hybridPath, hybridModel, 65536, 16)
+	want16Slots := weightsSize + wantKV + 16*wantRecurrentPerSlot
+	if got16Slots != want16Slots {
+		t.Fatalf("PredictServerVRAMForParallel(16 slots) = %d, want %d", got16Slots, want16Slots)
+	}
+	if got16Slots <= usable32GiBGPU {
+		t.Fatalf("expected 16 recurrent slots (%d B) to exceed 31.5 GiB usable cap (%d B)", got16Slots, usable32GiBGPU)
+	}
+
+	// Pure-attention transformer has 0 recurrent slot overhead regardless of parallel slot count.
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "f16")
+	stdPath, stdModel := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":          "llama",
+		"llama.block_count":             uint32(32),
+		"llama.embedding_length":        uint32(4096),
+		"llama.attention.head_count":    uint32(32),
+		"llama.attention.head_count_kv": uint32(8),
+		"llama.context_length":          uint32(131072),
+	}, nil)
+	if rec := ComputeRecurrentBytesPerSlot(stdModel); rec != 0 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(pure-attn) = %d, want 0", rec)
+	}
+	if PredictServerVRAMForParallel(stdPath, stdModel, 8192, 16) != PredictServerVRAM(stdPath, stdModel, 8192) {
+		t.Fatalf("pure-attention unified paged KV VRAM must not scale with slot descriptors")
+	}
+}
+
+func TestPredictServerVRAMQuantizedGGUFRecurrentLayersBoolArrayAndArchDefault(t *testing.T) {
+	// llama-quantize (llama-model-saver.cpp) omits full_attention_interval, collapses uniform
+	// head_count_kv to a scalar (4), and writes attention.recurrent_layers as a bool array of length n_layer_all (65).
+	recFlags := make([]bool, 65)
+	for i := 0; i < 64; i++ {
+		recFlags[i] = (i+1)%4 != 0
+	}
+	recFlags[64] = false // MTP layer is non-recurrent
+
+	quantSavedModel := loadTestGGUF(t, gguftest.KV{
+		"general.architecture":               "qwen35",
+		"qwen35.block_count":                 uint32(64),
+		"qwen35.embedding_length":            uint32(5120),
+		"qwen35.attention.head_count":        uint32(24),
+		"qwen35.attention.head_count_kv":     uint32(4),
+		"qwen35.attention.key_length":        uint32(256),
+		"qwen35.attention.value_length":      uint32(256),
+		"qwen35.attention.recurrent_layers":  recFlags,
+		"qwen35.nextn_predict_layers":        uint32(1),
+		"qwen35.ssm.conv_kernel":             uint32(4),
+		"qwen35.ssm.inner_size":              uint32(8192),
+		"qwen35.ssm.state_size":              uint32(128),
+		"qwen35.ssm.group_count":             uint32(16),
+		"qwen35.context_length":              uint32(262144),
+	})
+	if gotKV := ComputeKVBytesPerToken(quantSavedModel, "q8_0"); gotKV != 38912 {
+		t.Fatalf("ComputeKVBytesPerToken(recurrent_layers bool[]) = %d, want 38912", gotKV)
+	}
+	if gotRec := ComputeRecurrentBytesPerSlot(quantSavedModel); gotRec != 208_404_480 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(recurrent_layers bool[]) = %d, want 208404480", gotRec)
+	}
+
+	// qwen35.cpp also defaults full_attn_interval = 4 when both recurrent_layers and full_attention_interval are omitted.
+	archDefaultModel := loadTestGGUF(t, gguftest.KV{
+		"general.architecture":           "qwen35",
+		"qwen35.block_count":             uint32(64),
+		"qwen35.embedding_length":        uint32(5120),
+		"qwen35.attention.head_count":    uint32(24),
+		"qwen35.attention.head_count_kv": uint32(4),
+		"qwen35.attention.key_length":    uint32(256),
+		"qwen35.attention.value_length":  uint32(256),
+		"qwen35.nextn_predict_layers":    uint32(1),
+		"qwen35.ssm.conv_kernel":         uint32(4),
+		"qwen35.ssm.inner_size":          uint32(8192),
+		"qwen35.ssm.state_size":          uint32(128),
+		"qwen35.ssm.group_count":         uint32(16),
+		"qwen35.context_length":          uint32(262144),
+	})
+	if gotKV := ComputeKVBytesPerToken(archDefaultModel, "q8_0"); gotKV != 38912 {
+		t.Fatalf("ComputeKVBytesPerToken(qwen35 default interval=4) = %d, want 38912", gotKV)
+	}
+	if gotRec := ComputeRecurrentBytesPerSlot(archDefaultModel); gotRec != 208_404_480 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(qwen35 default interval=4) = %d, want 208404480", gotRec)
 	}
 }
