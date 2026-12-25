@@ -1,0 +1,389 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 84c413878..d29aa836c 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2873,13 +2873,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         }
+     ).set_env("LLAMA_ARG_MAIN_GPU"));
+     add_opt(common_arg(
+-        { "-fit", "--fit" }, "[on|off]",
+-        string_format("whether to adjust unset arguments to fit in device memory ('on' or 'off', default: '%s')", params.fit_params ? "on" : "off"),
++        { "-fit", "--fit" }, "[on|off|gpu-only]",
++        string_format("whether to adjust arguments to fit in device memory ('on', 'off', or 'gpu-only', default: '%s')", params.fit_params ? "on" : "off"),
+         [](common_params & params, const std::string & value) {
+-            if (is_truthy(value)) {
++            if (value == "gpu-only" || value == "gpu_only") {
++                params.fit_params = true;
++                params.fit_params_gpu_only = true;
++            } else if (is_truthy(value)) {
+                 params.fit_params = true;
++                params.fit_params_gpu_only = false;
+             } else if (is_falsey(value)) {
+                 params.fit_params = false;
++                params.fit_params_gpu_only = false;
+             } else {
+                 throw std::runtime_error(
+                     string_format("error: unknown value for --fit: '%s'\n", value.c_str()));
+@@ -2932,6 +2937,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.fit_params_min_ctx = value;
+         }
+     ).set_env("LLAMA_ARG_FIT_CTX"));
++    add_opt(common_arg(
++        { "--fit-min-slots" }, "N",
++        string_format("minimum parallel slot count that can be set by --fit gpu-only, default: %" PRId32, params.fit_params_min_slots),
++        [](common_params & params, int value) {
++            params.fit_params_min_slots = std::max(1, value);
++        }
++    ).set_env("LLAMA_ARG_FIT_MIN_SLOTS"));
+     add_opt(common_arg(
+         {"--check-tensors"},
+         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
+diff --git a/common/common.cpp b/common/common.cpp
+index 5cd1fcbb9..4f3817a06 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1239,9 +1239,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+     return info;
+ }
+ 
+-void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
++bool common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+     if (!params.fit_params) {
+-        return;
++        return true;
+     }
+ 
+     COM_TRC("%s", "fitting params to device memory ...\n");
+@@ -1268,6 +1268,23 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+     };
+ 
++    if (params.fit_params_gpu_only) {
++        const auto status = common_fit_params_gpu_only(
++            params.model.get_paths(), &mparams, &cparams,
++            params.fit_params_target.data(),
++            params.fit_params_min_ctx,
++            static_cast<uint32_t>(std::max<int32_t>(1, params.fit_params_min_slots)),
++            has_draft || spec_mtp ? &extra : nullptr,
++            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
++        if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
++            return false;
++        }
++        params.n_ctx        = static_cast<int32_t>(cparams.n_ctx);
++        params.n_parallel   = static_cast<int32_t>(cparams.n_seq_max);
++        params.n_gpu_layers = mparams.n_gpu_layers;
++        return true;
++    }
++
+     common_fit_params(params.model.get_paths(), &mparams, &cparams,
+         params.tensor_split,
+         params.tensor_buft_overrides.data(),
+@@ -1275,6 +1292,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+         params.fit_params_min_ctx,
+         has_draft || spec_mtp ? &extra : nullptr,
+         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
++    return true;
+ }
+ 
+ common_init_result::common_init_result(common_params & params, bool model_only) :
+@@ -1282,7 +1300,9 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+     auto mparams = common_model_params_to_llama(params);
+     auto cparams = common_context_params_to_llama(params);
+ 
+-    common_fit_apply(params, mparams, cparams);
++    if (!common_fit_apply(params, mparams, cparams)) {
++        return;
++    }
+ 
+     llama_model * model = common_model_load(params.model.get_paths(), mparams);
+     if (model == NULL) {
+diff --git a/common/common.h b/common/common.h
+index 84b507d8d..040c59928 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -507,9 +507,11 @@ struct common_params {
+     int32_t n_gpu_layers       = -1;    // number of layers to store in VRAM, -1 is auto, <= -2 is all
+     int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors
+     float   tensor_split[128]  = {0};   // how split tensors should be distributed across GPUs
+-    bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
+-    bool    fit_params_print   = false; // print the estimated required memory to run the model
+-    int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
++    bool    fit_params           = true;  // whether to fit unset model/context parameters to free device memory
++    bool    fit_params_gpu_only  = false; // fit slots/KV strictly on GPU using exact C++ dry-run, failing instead of spilling layers to CPU
++    bool    fit_params_print     = false; // print the estimated required memory to run the model
++    int32_t fit_params_min_ctx   = 4096;  // minimum context size to set when trying to reduce memory use
++    int32_t fit_params_min_slots = 1;     // minimum parallel slot count when --fit gpu-only steps down recurrent slots
+ 
+     // margin per device in bytes for fitting parameters to free memory:
+     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
+@@ -1053,8 +1055,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+ struct llama_model_params   common_model_params_to_llama  (      common_params & params);
+ struct llama_context_params common_context_params_to_llama(const common_params & params);
+ 
+-// apply --fit to mparams and cparams, no-op if params.fit_params is false
+-void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
++// apply --fit to mparams and cparams, no-op if params.fit_params is false; returns false on hard fit failure (gpu-only)
++bool common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
+ 
+ struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
+ 
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7ab89cc09..b9805b465 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -1004,6 +1004,217 @@ enum common_params_fit_status common_fit_params(
+     return status;
+ }
+ 
++enum common_params_fit_status common_fit_params_gpu_only(
++        const std::vector<std::string> & paths_model,
++        llama_model_params * mparams,
++        llama_context_params * cparams,
++        size_t * margins,
++        uint32_t n_ctx_min,
++        uint32_t n_slots_min,
++        const common_fit_extra_model * extra,
++        ggml_log_level log_level) {
++    constexpr double MiB = 1024.0 * 1024.0;
++    using dmds_t = std::vector<llama_device_memory_data>;
++
++    if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
++        LOG_ERR("%s", "OLLAMA_GPU_ONLY: --fit gpu-only is not supported for SPLIT_MODE_TENSOR\n");
++        return COMMON_PARAMS_FIT_STATUS_ERROR;
++    }
++
++    if (mparams->n_gpu_layers < 0) {
++        mparams->n_gpu_layers = INT32_MAX;
++    }
++    if (extra != nullptr && extra->mparams != nullptr && extra->mparams->n_gpu_layers < 0) {
++        extra->mparams->n_gpu_layers = INT32_MAX;
++    }
++
++    std::vector<ggml_backend_dev_t> devs;
++    uint32_t hp_ngl = 0;
++    uint32_t hp_nsk = 0;
++    uint32_t hp_nct = 0;
++    uint32_t hp_nex = 0;
++
++    auto measure_state = [&](uint32_t try_ctx, uint32_t try_slots, dmds_t & out_dmds, int64_t & out_min_surplus) -> bool {
++        cparams->n_ctx     = try_ctx;
++        cparams->n_seq_max = try_slots;
++        devs.clear();
++        out_dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
++        if (devs.empty()) {
++            throw common_params_fit_exception("no GPU backend devices available");
++        }
++        if (extra != nullptr && extra->mparams != nullptr && extra->cparams != nullptr) {
++            std::vector<ggml_backend_dev_t> devs_extra;
++            uint32_t ngl_e = 0, nsk_e = 0, nct_e = 0, nex_e = 0;
++            extra->cparams->n_ctx     = try_ctx;
++            extra->cparams->n_seq_max = try_slots;
++            try {
++                dmds_t dmds_e = common_get_device_memory_data_impl(
++                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_e, nsk_e, nct_e, nex_e, log_level);
++                for (size_t je = 0; je < devs_extra.size(); ++je) {
++                    for (size_t id = 0; id < devs.size(); ++id) {
++                        if (devs_extra[je] == devs[id]) {
++                            if (!extra->shares_model) {
++                                out_dmds[id].mb.model += dmds_e[je].mb.model;
++                            }
++                            out_dmds[id].mb.context += dmds_e[je].mb.context;
++                            out_dmds[id].mb.compute += dmds_e[je].mb.compute;
++                            break;
++                        }
++                    }
++                }
++            } catch (const std::runtime_error & e) {
++                LOG_WRN("%s: failed to measure speculative/extra context memory, continuing with main model: %s\n", __func__, e.what());
++            }
++        }
++
++        out_min_surplus = INT64_MAX;
++        for (size_t id = 0; id < devs.size(); ++id) {
++            const int64_t free_b   = static_cast<int64_t>(out_dmds[id].free);
++            const int64_t used_b   = static_cast<int64_t>(out_dmds[id].mb.total());
++            const int64_t margin_b = margins != nullptr ? static_cast<int64_t>(margins[id]) : 0;
++            const int64_t surplus  = free_b - used_b - margin_b;
++            out_min_surplus = std::min(out_min_surplus, surplus);
++        }
++        return out_min_surplus >= 0;
++    };
++
++    auto sum_gpu_used = [&](const dmds_t & dmds) -> uint64_t {
++        uint64_t total = 0;
++        for (size_t id = 0; id < devs.size(); ++id) {
++            total += dmds[id].mb.total();
++        }
++        return total;
++    };
++    auto sum_gpu_free = [&](const dmds_t & dmds) -> uint64_t {
++        uint64_t total = 0;
++        for (size_t id = 0; id < devs.size(); ++id) {
++            total += dmds[id].free;
++        }
++        return total;
++    };
++    auto sum_gpu_margins = [&]() -> uint64_t {
++        uint64_t total = 0;
++        if (margins != nullptr) {
++            for (size_t id = 0; id < devs.size(); ++id) {
++                total += margins[id];
++            }
++        }
++        return total;
++    };
++
++    try {
++        uint32_t cur_slots = std::max<uint32_t>(1u, cparams->n_seq_max);
++        uint32_t cur_ctx   = cparams->n_ctx;
++        dmds_t dmds_cur;
++        int64_t min_surplus = 0;
++
++        if (cur_ctx == 0) {
++            measure_state(4096, cur_slots, dmds_cur, min_surplus);
++            const uint32_t n_streams = cparams->kv_unified ? 1u : cur_slots;
++            cur_ctx = static_cast<uint32_t>(std::min<uint64_t>(uint64_t(hp_nct) * n_streams, UINT32_MAX));
++        }
++
++        const uint32_t eff_min_slots = std::min<uint32_t>(std::max<uint32_t>(1u, n_slots_min), cur_slots);
++        const uint32_t align         = cparams->kv_unified ? 16u : 16u * eff_min_slots;
++        const uint32_t eff_min_ctx   = std::min<uint32_t>(std::max<uint32_t>(align, n_ctx_min == UINT32_MAX ? cur_ctx : n_ctx_min), cur_ctx);
++
++        if (measure_state(cur_ctx, cur_slots, dmds_cur, min_surplus)) {
++            LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
++                cur_ctx, cur_slots, sum_gpu_used(dmds_cur) / MiB, sum_gpu_free(dmds_cur) / MiB, sum_gpu_margins() / MiB);
++            return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++        }
++
++        // Step 1: If auto-parallel recurrent slots (> eff_min_slots) consume GPU state memory, step down slots first.
++        if (cur_slots > eff_min_slots) {
++            const uint64_t used_high = sum_gpu_used(dmds_cur);
++            dmds_t dmds_low_slots;
++            int64_t surplus_low_slots = 0;
++            const bool fits_low_slots = measure_state(cur_ctx, eff_min_slots, dmds_low_slots, surplus_low_slots);
++            const uint64_t used_low = sum_gpu_used(dmds_low_slots);
++
++            if (used_high > used_low) {
++                if (fits_low_slots) {
++                    const uint64_t per_slot = std::max<uint64_t>(1ULL, (used_high - used_low) / (cur_slots - eff_min_slots));
++                    uint32_t cand_slots = eff_min_slots + static_cast<uint32_t>(
++                        std::min<uint64_t>(cur_slots - 1 - eff_min_slots, static_cast<uint64_t>(surplus_low_slots) / per_slot));
++                    while (cand_slots > eff_min_slots) {
++                        if (measure_state(cur_ctx, cand_slots, dmds_cur, min_surplus)) {
++                            LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
++                                cur_ctx, cand_slots, sum_gpu_used(dmds_cur) / MiB, sum_gpu_free(dmds_cur) / MiB, sum_gpu_margins() / MiB);
++                            return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++                        }
++                        --cand_slots;
++                    }
++                    measure_state(cur_ctx, eff_min_slots, dmds_cur, min_surplus);
++                    LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
++                        cur_ctx, eff_min_slots, sum_gpu_used(dmds_cur) / MiB, sum_gpu_free(dmds_cur) / MiB, sum_gpu_margins() / MiB);
++                    return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++                }
++                cur_slots   = eff_min_slots;
++                dmds_cur    = std::move(dmds_low_slots);
++                min_surplus = surplus_low_slots;
++            } else {
++                // Pure-attention unified KV is slot-invariant; keep requested cur_slots.
++                cparams->n_seq_max = cur_slots;
++            }
++        }
++
++        // Step 2: Right-size unified paged KV pool down toward eff_min_ctx on exact 16-token page boundaries.
++        const uint32_t ctx_align = cparams->kv_unified ? 16u : 16u * cur_slots;
++        if (cur_ctx > eff_min_ctx) {
++            dmds_t dmds_min;
++            int64_t surplus_min = 0;
++            if (!measure_state(eff_min_ctx, cur_slots, dmds_min, surplus_min)) {
++                LOG_ERR("OLLAMA_GPU_ONLY: exact C++ dry-run requires %.2f MiB (+ %.2f MiB margin) at min_ctx=%u, slots=%u, exceeding %.2f MiB free GPU VRAM\n",
++                    sum_gpu_used(dmds_min) / MiB, sum_gpu_margins() / MiB, eff_min_ctx, cur_slots, sum_gpu_free(dmds_min) / MiB);
++                return COMMON_PARAMS_FIT_STATUS_FAILURE;
++            }
++
++            uint32_t cand_ctx = cur_ctx;
++            for (size_t id = 0; id < devs.size(); ++id) {
++                const int64_t used_hi  = static_cast<int64_t>(dmds_cur[id].mb.total());
++                const int64_t used_lo  = static_cast<int64_t>(dmds_min[id].mb.total());
++                const int64_t margin_b = margins != nullptr ? static_cast<int64_t>(margins[id]) : 0;
++                const int64_t avail_hi = static_cast<int64_t>(dmds_min[id].free) - margin_b - used_lo;
++                if (used_hi > used_lo && avail_hi >= 0) {
++                    const uint64_t span = cur_ctx - eff_min_ctx;
++                    const uint32_t dev_ctx = eff_min_ctx + static_cast<uint32_t>(
++                        (span * static_cast<uint64_t>(avail_hi)) / static_cast<uint64_t>(used_hi - used_lo));
++                    cand_ctx = std::min(cand_ctx, dev_ctx);
++                }
++            }
++            if (cand_ctx >= cur_ctx) {
++                cand_ctx = cur_ctx > ctx_align ? cur_ctx - ctx_align : eff_min_ctx;
++            }
++            cand_ctx = std::max(eff_min_ctx, cand_ctx - (cand_ctx % ctx_align));
++
++            while (cand_ctx > eff_min_ctx) {
++                if (measure_state(cand_ctx, cur_slots, dmds_cur, min_surplus)) {
++                    LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
++                        cand_ctx, cur_slots, sum_gpu_used(dmds_cur) / MiB, sum_gpu_free(dmds_cur) / MiB, sum_gpu_margins() / MiB);
++                    return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++                }
++                cand_ctx = cand_ctx > eff_min_ctx + ctx_align ? cand_ctx - ctx_align : eff_min_ctx;
++            }
++
++            measure_state(eff_min_ctx, cur_slots, dmds_cur, min_surplus);
++            LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
++                eff_min_ctx, cur_slots, sum_gpu_used(dmds_cur) / MiB, sum_gpu_free(dmds_cur) / MiB, sum_gpu_margins() / MiB);
++            return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++        }
++
++        LOG_ERR("OLLAMA_GPU_ONLY: exact C++ dry-run requires %.2f MiB (+ %.2f MiB margin) at ctx=%u, slots=%u, exceeding %.2f MiB free GPU VRAM\n",
++            sum_gpu_used(dmds_cur) / MiB, sum_gpu_margins() / MiB, cur_ctx, cur_slots, sum_gpu_free(dmds_cur) / MiB);
++        return COMMON_PARAMS_FIT_STATUS_FAILURE;
++    } catch (const common_params_fit_exception & e) {
++        LOG_ERR("OLLAMA_GPU_ONLY: %s\n", e.what());
++        return COMMON_PARAMS_FIT_STATUS_FAILURE;
++    } catch (const std::runtime_error & e) {
++        LOG_ERR("OLLAMA_GPU_ONLY: error during exact C++ GPU memory dry-run: %s\n", e.what());
++        return COMMON_PARAMS_FIT_STATUS_ERROR;
++    }
++}
++
+ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {
+     const auto * model = llama_get_model(ctx);
+ 
+diff --git a/common/fit.h b/common/fit.h
+index 431c41836..e6d2db153 100644
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -38,6 +38,18 @@ common_params_fit_status common_fit_params(
+        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
+                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+ 
++// fits cparams (slots and 16-token paged KV pool) strictly onto GPU devices using exact C++ no_alloc graph dry-runs,
++// returning COMMON_PARAMS_FIT_STATUS_FAILURE instead of spilling any layers to CPU memory.
++common_params_fit_status common_fit_params_gpu_only(
++     const std::vector<std::string> & paths_model,
++                 llama_model_params * mparams,
++               llama_context_params * cparams,
++                             size_t * margins,
++                           uint32_t   n_ctx_min,
++                           uint32_t   n_slots_min,
++       const common_fit_extra_model * extra,
++                     ggml_log_level   log_level);
++
+ // print estimated memory to stdout
+ void common_fit_print(
+      const std::vector<std::string> & paths_model,
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index 920552711..6d7f8971a 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -4564,6 +4564,10 @@ struct mtmd_model_loader {
+             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+             // read the weight from file
+             if (!no_alloc) {
++                if (model.buf) {
++                    LOG_INF("mtmd_model: %12s model buffer size = %8.2f MiB\n",
++                        ggml_backend_buft_name(buft), ggml_backend_buffer_get_size(model.buf.get()) / 1024.0 / 1024.0);
++                }
+                 size_t data_loaded = 0;
+                 for (auto & t : tensors_to_load) {
+                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);

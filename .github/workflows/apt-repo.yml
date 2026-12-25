@@ -83,13 +83,14 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${BACKEND_MODE}" == "rocm" ]]; then
-            bash scripts/install-build-deps.sh --with-rocm
-            # Prune non-target GPU Tensile kernels on the ephemeral runner before CMake
-            # install so intermediate staging never duplicates 3.2 GB of unused arches.
-            for libdir in /opt/rocm-*/lib/rocblas/library; do
+            bash scripts/install-build-deps.sh --with-rocm --arch "${HIP_ARCH}"
+            # Prune non-target GPU Tensile kernels if a monolithic ROCm layout is present
+            for libdir in /opt/rocm-*/lib/rocblas/library /opt/rocm/core-*/lib/rocblas/library; do
               if [[ -d "${libdir}" && ! -L "${libdir}" ]]; then
+                sudo find "${libdir}" -maxdepth 1 -mindepth 1 -type d \
+                  ! -name "${HIP_ARCH%%:*}" -exec rm -rf {} +
                 sudo find "${libdir}" -maxdepth 1 -type f \
-                  ! -name "*${HIP_ARCH}*" ! -name "*fallback.dat" -delete
+                  ! -name "*${HIP_ARCH%%:*}*" ! -name "*fallback.dat" -delete
               fi
             done
           else

@@ -4382,16 +4382,63 @@ func TestLlamaServerPreservesNestedToolHistory(t *testing.T) {
 }
 
 func TestLlamaServerGPUOnlyEnforcement(t *testing.T) {
-	t.Run("appendGPUOffloadArgs forces -ngl all and --fit off in GPUOnly mode", func(t *testing.T) {
+	t.Run("appendGPUOffloadArgs enables C++ exact --fit gpu-only with 256 MiB target in GPUOnly mode", func(t *testing.T) {
+		t.Setenv("LLAMA_ARG_FIT_TARGET", "")
+		_ = os.Unsetenv("LLAMA_ARG_FIT_TARGET")
 		opts := api.DefaultOptions() // NumGPU = -1
 		launch := llamaServerLaunchConfig{
-			opts:   opts,
-			config: LlamaServerConfig{GPUOnly: true},
+			opts: opts,
+			config: LlamaServerConfig{
+				GPUOnly:     true,
+				FitMinCtx:   65536,
+				FitMinSlots: 1,
+			},
 		}
 		got := appendGPUOffloadArgs(nil, launch)
-		want := []string{"-ngl", "all", "--fit", "off"}
+		want := []string{"-ngl", "all", "--fit", "gpu-only", "--fit-target", "256", "--fit-ctx", "65536", "--fit-min-slots", "1"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("appendGPUOffloadArgs = %v, want %v", got, want)
+		}
+
+		// User-supplied LLAMA_ARG_FIT_TARGET overrides the default 256 MiB CLI flag.
+		t.Setenv("LLAMA_ARG_FIT_TARGET", "384")
+		gotCustom := appendGPUOffloadArgs(nil, launch)
+		wantCustom := []string{"-ngl", "all", "--fit", "gpu-only", "--fit-ctx", "65536", "--fit-min-slots", "1"}
+		if !slices.Equal(gotCustom, wantCustom) {
+			t.Fatalf("appendGPUOffloadArgs(custom LLAMA_ARG_FIT_TARGET) = %v, want %v", gotCustom, wantCustom)
+		}
+	})
+
+	t.Run("GPUOnly tensor-parallel split mode overrides --fit back to off and extraEnvsForStart avoids double-counting mmproj", func(t *testing.T) {
+		_ = os.Unsetenv("LLAMA_ARG_FIT_TARGET")
+		opts := api.DefaultOptions()
+		opts.NumCtx = 8192
+		launchTP := llamaServerLaunchConfig{
+			modelPath:    "model.gguf",
+			modelArch:    "qwen35",
+			projectors:   []string{"mmproj.gguf"},
+			mmprojMemory: 900 << 20,
+			opts:         opts,
+			numParallel:  2,
+			gpus: []ml.DeviceInfo{
+				{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, Name: "ROCm0", TotalMemory: 32 << 30, FreeMemory: 32 << 30},
+				{DeviceID: ml.DeviceID{ID: "1", Library: "ROCm"}, Name: "ROCm1", TotalMemory: 32 << 30, FreeMemory: 32 << 30},
+			},
+			config: LlamaServerConfig{
+				GPUOnly:     true,
+				SplitMode:   "tp",
+				FitMinCtx:   8192,
+				FitMinSlots: 1,
+			},
+		}
+		cliTP := buildLlamaServerCLIParams(launchTP, 12345)
+		fitIdx := slices.Index(cliTP, "--fit")
+		if fitIdx < 0 || fitIdx+1 >= len(cliTP) || cliTP[fitIdx+1] != "off" {
+			t.Fatalf("TP CLI params must force --fit off, got: %v", cliTP)
+		}
+		envs := launchTP.extraEnvsForStart()
+		if v, exists := envs["LLAMA_ARG_FIT_TARGET"]; exists {
+			t.Fatalf("GPUOnly extraEnvsForStart must not double-count mmproj in LLAMA_ARG_FIT_TARGET, got %q", v)
 		}
 	})
 

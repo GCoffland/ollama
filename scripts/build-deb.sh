@@ -60,8 +60,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ ! -d "${ROCM_PATH}" ]]; then
-    LATEST_ROCM="$(ls -d /opt/rocm-* 2>/dev/null | sort -V | tail -n 1 || true)"
+if [[ "${ROCM_PATH}" == "/opt/rocm" && ! -x "/opt/rocm/bin/hipcc" ]]; then
+    LATEST_CORE_ROCM="$(ls -d /opt/rocm/core-* 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -n "${LATEST_CORE_ROCM}" && -d "${LATEST_CORE_ROCM}" ]]; then
+        ROCM_PATH="${LATEST_CORE_ROCM}"
+    fi
+fi
+if [[ ! -d "${ROCM_PATH}" || ! -x "${ROCM_PATH}/bin/hipcc" ]]; then
+    LATEST_ROCM="$(ls -d /opt/rocm/core-* /opt/rocm-* 2>/dev/null | sort -V | tail -n 1 || true)"
     if [[ -n "${LATEST_ROCM}" && -d "${LATEST_ROCM}" ]]; then
         ROCM_PATH="${LATEST_ROCM}"
     fi
@@ -69,6 +75,12 @@ fi
 export ROCM_PATH
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
 ROCM_REAL="$(realpath "${ROCM_PATH}" 2>/dev/null || echo "${ROCM_PATH}")"
+HIP_CLANG_BIN=""
+if [[ -x "${ROCM_REAL}/lib/llvm/bin/clang++" ]]; then
+    HIP_CLANG_BIN="${ROCM_REAL}/lib/llvm/bin/clang++"
+elif [[ -x "${ROCM_REAL}/llvm/bin/clang++" ]]; then
+    HIP_CLANG_BIN="${ROCM_REAL}/llvm/bin/clang++"
+fi
 HIP_GCC_DIR_FLAG=""
 for ver in 13 12 14; do
     if [[ -d "/usr/lib/gcc/x86_64-linux-gnu/${ver}" && -d "/usr/include/c++/${ver}" ]]; then
@@ -76,12 +88,9 @@ for ver in 13 12 14; do
         break
     fi
 done
-if [[ -x "${ROCM_REAL}/lib/llvm/bin/clang++" ]]; then
-    export HIPCXX="${ROCM_REAL}/lib/llvm/bin/clang++${HIP_GCC_DIR_FLAG}"
-    export PATH="/usr/local/go/bin:${ROCM_REAL}/lib/llvm/bin:${ROCM_REAL}/bin:${PATH}"
-elif [[ -x "${ROCM_REAL}/llvm/bin/clang++" ]]; then
-    export HIPCXX="${ROCM_REAL}/llvm/bin/clang++${HIP_GCC_DIR_FLAG}"
-    export PATH="/usr/local/go/bin:${ROCM_REAL}/llvm/bin:${ROCM_REAL}/bin:${PATH}"
+if [[ -n "${HIP_CLANG_BIN}" ]]; then
+    export HIPCXX="${HIP_CLANG_BIN}${HIP_GCC_DIR_FLAG}"
+    export PATH="/usr/local/go/bin:$(dirname "${HIP_CLANG_BIN}"):${ROCM_REAL}/bin:${PATH}"
 else
     export PATH="/usr/local/go/bin:${ROCM_PATH}/bin:${PATH}"
 fi
@@ -218,10 +227,10 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
             fi
             CMAKE_ARGS+=(-DCMAKE_HIP_FLAGS="-parallel-jobs=2 -Wno-pass-failed")
         fi
-        echo "[build-deb] Building Ollama ${VERSION} (CPU + ROCm ${HIP_ARCH}) using ${JOBS} inner / ${OUTER_JOBS} outer jobs..."
-        NO_VMM_FLAG="OFF"
-        if [[ "${HIP_ARCH}" == *"gfx908"* ]]; then
-            NO_VMM_FLAG="ON"
+        echo "[build-deb] Building Ollama ${VERSION} (CPU + ROCm ${HIP_ARCH} via ${ROCM_PATH}) using ${JOBS} inner / ${OUTER_JOBS} outer jobs..."
+        NO_VMM_FLAG="${GGML_HIP_NO_VMM:-OFF}"
+        if [[ -n "${HIP_CLANG_BIN}" ]]; then
+            CMAKE_ARGS+=(-DCMAKE_HIP_COMPILER="${HIP_CLANG_BIN}")
         fi
         CMAKE_ARGS+=(
             -DOLLAMA_BUILD_PARALLEL="${JOBS}"
@@ -286,6 +295,10 @@ strip_elf_tree() {
     local root_dir="$1"
     while IFS= read -r -d '' f; do
         if [[ ! -L "${f}" ]] && head -c 4 "${f}" 2>/dev/null | grep -q $'\x7fELF'; then
+            # Preserve custom PT_LOAD alignment injected by AMD's rocm-kpack post-linker
+            if readelf -S "${f}" 2>/dev/null | grep -q '\.rocm_kpack_ref'; then
+                continue
+            fi
             strip --strip-unneeded "${f}" 2>/dev/null || true
         fi
     done < <(find "${root_dir}" -path "${root_dir}/DEBIAN" -prune -o -type f -print0)
@@ -583,13 +596,41 @@ if [[ "${EFFECTIVE_BACKEND}" == "rocm" ]]; then
             "libhsa-runtime64.so*" \
             "libhipblas.so*" \
             "librocm_smi64.so*" \
-            "librocprofiler-register.so*"; do
+            "libamd_smi.so*" \
+            "librocprofiler-register.so*" \
+            "librocm_kpack.so*" \
+            "librocm-core.so*" \
+            "libroctx64.so*"; do
             for candidate in "${ROCM_PATH}/lib/"${pattern}; do
                 if [[ -e "${candidate}" ]]; then
                     cp -a "${candidate}" "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/"
                 fi
             done
         done
+
+        # Bundle ROCm 10+ portable rocm_sysdeps runtime libraries (excluding unused Mesa video drivers & static archives)
+        if [[ -d "${ROCM_PATH}/lib/rocm_sysdeps/lib" ]]; then
+            mkdir -p "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/rocm_sysdeps/lib"
+            for candidate in "${ROCM_PATH}/lib/rocm_sysdeps/lib/"*.so*; do
+                [[ -e "${candidate}" ]] || continue
+                base_so="$(basename "${candidate}")"
+                case "${base_so}" in
+                    *gallium*|*va.so*|*va-*|*vdpau*) continue ;;
+                esac
+                cp -a "${candidate}" "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/rocm_sysdeps/lib/"
+            done
+        fi
+
+        # Bundle OpenMP runtime if present under ROCm's LLVM tree (referenced by hipBLASLt / TensileLite)
+        if [[ -d "${ROCM_PATH}/lib/llvm/lib" ]]; then
+            for omp_rel in "libomp.so" "libomp.so.5" "x86_64-unknown-linux-gnu/libomp.so" "x86_64-unknown-linux-gnu/libomp.so.5"; do
+                if [[ -e "${ROCM_PATH}/lib/llvm/lib/${omp_rel}" ]]; then
+                    mkdir -p "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/llvm/lib/$(dirname "${omp_rel}")"
+                    cp -a "${ROCM_PATH}/lib/llvm/lib/${omp_rel}" \
+                        "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/llvm/lib/${omp_rel}"
+                fi
+            done
+        fi
 
         # Build compact librocsolver.so.0 stub satisfying libhipblas.so RTLD_NOW symbol resolution
         HIPBLAS_REAL="$(find "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2" -maxdepth 1 -name 'libhipblas.so.*' ! -type l | head -n 1)"
@@ -603,8 +644,21 @@ if [[ "${EFFECTIVE_BACKEND}" == "rocm" ]]; then
         fi
 
         mkdir -p "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/rocblas/library"
-        cp -a "${ROCM_PATH}/lib/rocblas/library/"*"${HIP_ARCH}"* \
-            "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/rocblas/library/"
+        IFS=';,' read -r -a STAGE_ARCH_LIST <<< "${HIP_ARCH}"
+        for raw_arch in "${STAGE_ARCH_LIST[@]}"; do
+            arch_base="${raw_arch%%:*}"
+            arch_base="${arch_base//[[:space:]]/}"
+            [[ -n "${arch_base}" ]] || continue
+            if [[ -d "${ROCM_PATH}/lib/rocblas/library/${arch_base}" ]]; then
+                cp -a "${ROCM_PATH}/lib/rocblas/library/${arch_base}" \
+                    "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/rocblas/library/"
+            fi
+            for cand in "${ROCM_PATH}/lib/rocblas/library/"*"${arch_base}"*; do
+                if [[ -f "${cand}" || -L "${cand}" ]]; then
+                    cp -a "${cand}" "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/rocblas/library/"
+                fi
+            done
+        done
         for fb in "${ROCM_PATH}/lib/rocblas/library/"*fallback.dat; do
             [[ -e "${fb}" ]] && cp -a "${fb}" "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/rocblas/library/"
         done
@@ -612,7 +666,7 @@ if [[ "${EFFECTIVE_BACKEND}" == "rocm" ]]; then
         # Companion package: ollama-rocm-comgr
         COMGR_STAGE="${STAGE_BASE}/ollama-rocm-comgr_${FULL_DEB_VER}_${DEB_ARCH}"
         mkdir -p "${COMGR_STAGE}/DEBIAN" "${COMGR_STAGE}/opt/ollama/lib/ollama/rocm_v7_2"
-        for candidate in "${ROCM_PATH}/lib/"libamd_comgr.so*; do
+        for candidate in "${ROCM_PATH}/lib/"libamd_comgr.so* "${ROCM_PATH}/lib/llvm/lib/"libamd_comgr.so*; do
             [[ -e "${candidate}" ]] && cp -a "${candidate}" "${COMGR_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/"
         done
         strip_elf_tree "${COMGR_STAGE}"
@@ -626,7 +680,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${COMGR_KB}
 Maintainer: ${DEB_MAINTAINER}
-Depends: ollama (= ${FULL_DEB_VER}), libc6 (>= ${COMGR_GLIBC}), libstdc++6 (>= 12), libgcc-s1, zlib1g, libtinfo6
+Depends: ollama (= ${FULL_DEB_VER}), libc6 (>= ${COMGR_GLIBC}), libstdc++6 (>= 12), libgcc-s1, zlib1g
 Description: Bundled AMD ROCm Code Object Manager runtime for Ollama
  Self-contained libamd_comgr runtime library for Ollama ROCm GPU inference.
 CTLEOF
@@ -635,8 +689,24 @@ CTLEOF
         # Companion package: ollama-rocm-blas
         BLAS_STAGE="${STAGE_BASE}/ollama-rocm-blas_${FULL_DEB_VER}_${DEB_ARCH}"
         mkdir -p "${BLAS_STAGE}/DEBIAN" "${BLAS_STAGE}/opt/ollama/lib/ollama/rocm_v7_2"
-        for candidate in "${ROCM_PATH}/lib/"librocblas.so*; do
-            [[ -e "${candidate}" ]] && cp -a "${candidate}" "${BLAS_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/"
+        for pattern in \
+            "librocblas.so*" \
+            "libhipblaslt.so*" \
+            "libtensilelite-host.so*" \
+            "liborigami.so*" \
+            "librocroller.so*"; do
+            for candidate in "${ROCM_PATH}/lib/"${pattern}; do
+                [[ -e "${candidate}" ]] && cp -a "${candidate}" "${BLAS_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/"
+            done
+        done
+        for raw_arch in "${STAGE_ARCH_LIST[@]}"; do
+            arch_base="${raw_arch%%:*}"
+            arch_base="${arch_base//[[:space:]]/}"
+            if [[ -n "${arch_base}" && -f "${ROCM_PATH}/.kpack/blas_lib_${arch_base}.kpack" ]]; then
+                mkdir -p "${BLAS_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/.kpack"
+                cp -a "${ROCM_PATH}/.kpack/blas_lib_${arch_base}.kpack" \
+                    "${BLAS_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/.kpack/"
+            fi
         done
         strip_elf_tree "${BLAS_STAGE}"
         BLAS_GLIBC="$(detect_min_glibc "${BLAS_STAGE}")"
@@ -661,6 +731,15 @@ CTLEOF
         for candidate in "${ROCM_PATH}/lib/"librccl.so*; do
             [[ -e "${candidate}" ]] && cp -a "${candidate}" "${RCCL_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/"
         done
+        for raw_arch in "${STAGE_ARCH_LIST[@]}"; do
+            arch_base="${raw_arch%%:*}"
+            arch_base="${arch_base//[[:space:]]/}"
+            if [[ -n "${arch_base}" && -f "${ROCM_PATH}/.kpack/rccl_lib_${arch_base}.kpack" ]]; then
+                mkdir -p "${RCCL_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/.kpack"
+                cp -a "${ROCM_PATH}/.kpack/rccl_lib_${arch_base}.kpack" \
+                    "${RCCL_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/.kpack/"
+            fi
+        done
         strip_elf_tree "${RCCL_STAGE}"
         RCCL_GLIBC="$(detect_min_glibc "${RCCL_STAGE}")"
         RCCL_KB="$(du -sk "${RCCL_STAGE}" | awk '{print $1}')"
@@ -672,7 +751,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${RCCL_KB}
 Maintainer: ${DEB_MAINTAINER}
-Depends: ollama (= ${FULL_DEB_VER}), libc6 (>= ${RCCL_GLIBC}), libstdc++6 (>= 12), libgcc-s1, libnuma1
+Depends: ollama (= ${FULL_DEB_VER}), libc6 (>= ${RCCL_GLIBC}), libstdc++6 (>= 12), libgcc-s1
 Description: Bundled AMD RCCL multi-GPU Tensor Parallel collectives for Ollama
  Self-contained librccl runtime library for Ollama multi-GPU Tensor Parallelism.
 CTLEOF
@@ -692,7 +771,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${HIP_KB}
 Maintainer: ${DEB_MAINTAINER}
-Depends: ollama (= ${FULL_DEB_VER})${HIP_EXTRA_DEPS}, libc6 (>= ${HIP_GLIBC}), libstdc++6 (>= 12), libgcc-s1, libdrm2, libdrm-amdgpu1, libelf1t64 | libelf1, libnuma1, libtinfo6, zlib1g
+Depends: ollama (= ${FULL_DEB_VER})${HIP_EXTRA_DEPS}, libc6 (>= ${HIP_GLIBC}), libstdc++6 (>= 12), libgcc-s1, zlib1g
 Description: AMD ROCm HIP (${HIP_ARCH}) GPU backend and Tensile kernels for Ollama
  Native ggml-hip backend, HIP/HSA runtime libraries, and Tensile GEMM kernels
  (${HIP_ARCH}) for Ollama GPU inference.

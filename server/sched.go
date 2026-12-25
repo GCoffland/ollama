@@ -1110,6 +1110,18 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
 			config.GPUOnly = gpuOnly
+			if gpuOnly {
+				if req.numCtxAuto {
+					config.FitMinCtx = 4096
+				} else if completion {
+					config.FitMinCtx = llm.AlignPagedKVTokens(effectiveModelContext(req.opts.NumCtx, f))
+				}
+				if autoParallel {
+					config.FitMinSlots = 1
+				} else {
+					config.FitMinSlots = max(numParallel, 1)
+				}
+			}
 			if resolvedSplitMode == "tp" || resolvedSplitMode == "layer" {
 				config.SplitMode = resolvedSplitMode
 			} else {
