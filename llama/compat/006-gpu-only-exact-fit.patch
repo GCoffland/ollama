@@ -128,10 +128,10 @@ index 84b507d8d..040c59928 100644
  struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
  
 diff --git a/common/fit.cpp b/common/fit.cpp
-index 7ab89cc09..b9805b465 100644
+index 7ab89cc09..c2c4fb030 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
-@@ -1004,6 +1004,217 @@ enum common_params_fit_status common_fit_params(
+@@ -1004,6 +1004,228 @@ enum common_params_fit_status common_fit_params(
      return status;
  }
  
@@ -249,10 +249,20 @@ index 7ab89cc09..b9805b465 100644
 +        const uint32_t align         = cparams->kv_unified ? 16u : 16u * eff_min_slots;
 +        const uint32_t eff_min_ctx   = std::min<uint32_t>(std::max<uint32_t>(align, n_ctx_min == UINT32_MAX ? cur_ctx : n_ctx_min), cur_ctx);
 +
-+        if (measure_state(cur_ctx, cur_slots, dmds_cur, min_surplus)) {
++        auto commit_and_log = [&](uint32_t fitted_ctx, uint32_t fitted_slots, const dmds_t & dmds) -> common_params_fit_status {
++            cparams->n_ctx     = fitted_ctx;
++            cparams->n_seq_max = fitted_slots;
++            if (extra != nullptr && extra->cparams != nullptr) {
++                extra->cparams->n_ctx     = fitted_ctx;
++                extra->cparams->n_seq_max = fitted_slots;
++            }
 +            LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
-+                cur_ctx, cur_slots, sum_gpu_used(dmds_cur) / MiB, sum_gpu_free(dmds_cur) / MiB, sum_gpu_margins() / MiB);
++                fitted_ctx, fitted_slots, sum_gpu_used(dmds) / MiB, sum_gpu_free(dmds) / MiB, sum_gpu_margins() / MiB);
 +            return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++        };
++
++        if (measure_state(cur_ctx, cur_slots, dmds_cur, min_surplus)) {
++            return commit_and_log(cur_ctx, cur_slots, dmds_cur);
 +        }
 +
 +        // Step 1: If auto-parallel recurrent slots (> eff_min_slots) consume GPU state memory, step down slots first.
@@ -265,21 +275,27 @@ index 7ab89cc09..b9805b465 100644
 +
 +            if (used_high > used_low) {
 +                if (fits_low_slots) {
-+                    const uint64_t per_slot = std::max<uint64_t>(1ULL, (used_high - used_low) / (cur_slots - eff_min_slots));
-+                    uint32_t cand_slots = eff_min_slots + static_cast<uint32_t>(
-+                        std::min<uint64_t>(cur_slots - 1 - eff_min_slots, static_cast<uint64_t>(surplus_low_slots) / per_slot));
++                    uint32_t cand_slots = cur_slots - 1;
++                    const uint64_t slot_span = cur_slots - eff_min_slots;
++                    for (size_t id = 0; id < devs.size(); ++id) {
++                        const int64_t used_hi  = static_cast<int64_t>(dmds_cur[id].mb.total());
++                        const int64_t used_lo  = static_cast<int64_t>(dmds_low_slots[id].mb.total());
++                        const int64_t margin_b = margins != nullptr ? static_cast<int64_t>(margins[id]) : 0;
++                        const int64_t avail_hi = static_cast<int64_t>(dmds_low_slots[id].free) - margin_b - used_lo;
++                        if (used_hi > used_lo && avail_hi >= 0) {
++                            const uint32_t dev_slots = eff_min_slots + static_cast<uint32_t>(
++                                std::min<uint64_t>(slot_span - 1,
++                                    (slot_span * static_cast<uint64_t>(avail_hi)) / static_cast<uint64_t>(used_hi - used_lo)));
++                            cand_slots = std::min(cand_slots, dev_slots);
++                        }
++                    }
 +                    while (cand_slots > eff_min_slots) {
 +                        if (measure_state(cur_ctx, cand_slots, dmds_cur, min_surplus)) {
-+                            LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
-+                                cur_ctx, cand_slots, sum_gpu_used(dmds_cur) / MiB, sum_gpu_free(dmds_cur) / MiB, sum_gpu_margins() / MiB);
-+                            return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++                            return commit_and_log(cur_ctx, cand_slots, dmds_cur);
 +                        }
 +                        --cand_slots;
 +                    }
-+                    measure_state(cur_ctx, eff_min_slots, dmds_cur, min_surplus);
-+                    LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
-+                        cur_ctx, eff_min_slots, sum_gpu_used(dmds_cur) / MiB, sum_gpu_free(dmds_cur) / MiB, sum_gpu_margins() / MiB);
-+                    return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++                    return commit_and_log(cur_ctx, eff_min_slots, dmds_low_slots);
 +                }
 +                cur_slots   = eff_min_slots;
 +                dmds_cur    = std::move(dmds_low_slots);
@@ -321,17 +337,12 @@ index 7ab89cc09..b9805b465 100644
 +
 +            while (cand_ctx > eff_min_ctx) {
 +                if (measure_state(cand_ctx, cur_slots, dmds_cur, min_surplus)) {
-+                    LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
-+                        cand_ctx, cur_slots, sum_gpu_used(dmds_cur) / MiB, sum_gpu_free(dmds_cur) / MiB, sum_gpu_margins() / MiB);
-+                    return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++                    return commit_and_log(cand_ctx, cur_slots, dmds_cur);
 +                }
 +                cand_ctx = cand_ctx > eff_min_ctx + ctx_align ? cand_ctx - ctx_align : eff_min_ctx;
 +            }
 +
-+            measure_state(eff_min_ctx, cur_slots, dmds_cur, min_surplus);
-+            LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
-+                eff_min_ctx, cur_slots, sum_gpu_used(dmds_cur) / MiB, sum_gpu_free(dmds_cur) / MiB, sum_gpu_margins() / MiB);
-+            return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++            return commit_and_log(eff_min_ctx, cur_slots, dmds_min);
 +        }
 +
 +        LOG_ERR("OLLAMA_GPU_ONLY: exact C++ dry-run requires %.2f MiB (+ %.2f MiB margin) at ctx=%u, slots=%u, exceeding %.2f MiB free GPU VRAM\n",
@@ -372,6 +383,69 @@ index 431c41836..e6d2db153 100644
  // print estimated memory to stdout
  void common_fit_print(
       const std::vector<std::string> & paths_model,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 9dda7cf3d..f568f61bb 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -388,26 +388,45 @@ static ggml_cuda_device_info ggml_cuda_init() {
+     for (int id = 0; id < info.device_count; ++id) {
+         const int physical_id = info.devices[id].physical_device;
+ 
++        cudaDeviceProp prop;
++        CUDA_CHECK(cudaGetDeviceProperties(&prop, physical_id));
++
+         int device_vmm = 0;
+ 
+ #if defined(GGML_USE_VMM)
+-        CUdevice device;
+-        CU_CHECK(cuDeviceGet(&device, physical_id));
+-        CU_CHECK(cuDeviceGetAttribute(&device_vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, device));
+-
+-        if (device_vmm) {
+-            CUmemAllocationProp alloc_prop = {};
+-            alloc_prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+-            alloc_prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+-            alloc_prop.location.id = physical_id;
+-            CU_CHECK(cuMemGetAllocationGranularity(&info.devices[id].vmm_granularity, &alloc_prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
++        bool allow_vmm = true;
++#if defined(GGML_USE_HIP)
++        if (const char * vmm_env = getenv("GGML_HIP_VMM")) {
++            const std::string val(vmm_env);
++            if (val == "0" || val == "false" || val == "FALSE" || val == "off" || val == "OFF") {
++                allow_vmm = false;
++            }
++        } else {
++            const std::string arch_name(prop.gcnArchName);
++            if (prop.integrated != 0 || prop.major == 12 || arch_name.rfind("gfx12", 0) == 0) {
++                // Protect AMD APUs (unified GTT host memory) and RDNA4 gfx12xx (nonzero-offset
++                // hipMemSetAccess driver bug, llama.cpp #32350) by falling back to ggml_cuda_pool_leg,
++                // while keeping VMM active on discrete CDNA / RDNA1-3 GPUs.
++                allow_vmm = false;
++            }
++        }
++#endif // defined(GGML_USE_HIP)
++        if (allow_vmm) {
++            CUdevice device;
++            CU_CHECK(cuDeviceGet(&device, physical_id));
++            CU_CHECK(cuDeviceGetAttribute(&device_vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, device));
++
++            if (device_vmm) {
++                CUmemAllocationProp alloc_prop = {};
++                alloc_prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++                alloc_prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++                alloc_prop.location.id = physical_id;
++                CU_CHECK(cuMemGetAllocationGranularity(&info.devices[id].vmm_granularity, &alloc_prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
++            }
+         }
+ #endif // defined(GGML_USE_VMM)
+         info.devices[id].vmm = !!device_vmm;
+ 
+-        cudaDeviceProp prop;
+-        CUDA_CHECK(cudaGetDeviceProperties(&prop, physical_id));
+-
+         // a virtual device owns only a share of its physical GPU's memory; report that share so the
+         // logged per-device VRAM sums to the physical total above.
+         GGML_ASSERT(physical_share_count[physical_id] > 0);
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
 index 920552711..6d7f8971a 100644
 --- a/tools/mtmd/mtmd-model.cpp

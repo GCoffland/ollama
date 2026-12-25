@@ -675,6 +675,7 @@ func TestLlamaServerCPPExactGPUOnlyFitAndReject(t *testing.T) {
 		"--port", strconv.Itoa(port),
 		"--no-webui",
 		"--offline",
+		"--verbose",
 		"-c", "32768",
 		"-np", "2",
 		"--kv-unified",
@@ -744,6 +745,12 @@ func TestLlamaServerCPPExactGPUOnlyFitAndReject(t *testing.T) {
 	if gotCtx := runner.ContextLength(); gotCtx != props.KVCache.TotalTokens {
 		t.Fatalf("runner.ContextLength() = %d, want C++-fitted %d", gotCtx, props.KVCache.TotalTokens)
 	}
+	if !strings.Contains(logBuf.String(), "VMM: yes") {
+		t.Fatalf("expected discrete GPU to enable HIP VMM (VMM: yes), logs:\n%s", logBuf.String())
+	}
+	if _, gotVRAM := runner.MemorySize(); gotVRAM == 0 {
+		t.Fatalf("expected memoryParsingWriter to capture live ROCm0 VRAM buffers, logs:\n%s", logBuf.String())
+	}
 
 	// Exercise real GPU forward-pass compute (verifying ROCm 10.2 + HIP VMM ggml_cuda_pool_vmm execution!)
 	compBody := bytes.NewBufferString(`{"prompt":[0,1,2],"n_predict":4,"temperature":0}`)
@@ -754,5 +761,17 @@ func TestLlamaServerCPPExactGPUOnlyFitAndReject(t *testing.T) {
 	_ = compResp.Body.Close()
 	if compResp.StatusCode != http.StatusOK {
 		t.Fatalf("live VMM completion HTTP %d\nlogs:\n%s", compResp.StatusCode, logBuf.String())
+	}
+
+	// 3. Verify runtime GGML_HIP_VMM=0 guard cleanly switches device pool back to VMM: no (ggml_cuda_pool_leg)
+	// without recompiling, matching the automatic runtime fallback applied to RDNA4 (gfx12xx) and AMD APUs.
+	noVMMCmd := exec.Command(serverBin, "--verbose", "--list-devices")
+	noVMMCmd.Env = append(slices.Clone(listCmd.Env), "GGML_HIP_VMM=0")
+	noVMMOut, err := noVMMCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("GGML_HIP_VMM=0 --list-devices failed: %v (%s)", err, string(noVMMOut))
+	}
+	if !strings.Contains(string(noVMMOut), "VMM: no") {
+		t.Fatalf("expected GGML_HIP_VMM=0 to force runtime fallback to VMM: no, got:\n%s", string(noVMMOut))
 	}
 }

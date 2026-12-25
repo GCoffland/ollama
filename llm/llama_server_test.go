@@ -3336,6 +3336,40 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantGPU:   47799.52,
 			wantTotal: 56779.74,
 		},
+		{
+			name: "ROCm trunk + built-in MTP draft context + mtmd vision projector accumulate without overwriting trunk compute",
+			lines: []string{
+				// Verbose dry-run fit probe (must be cleanly replaced by real load below, never double-counted)
+				"llama_model_loader: loaded meta data with 48 key-value pairs and 803 tensors\n",
+				"load_tensors:        ROCm0 model buffer size = 26624.00 MiB\n",
+				"llama_kv_cache:      ROCm0 KV buffer size =  2432.00 MiB\n",
+				"llama_memory_recurrent: ROCm0 RS buffer size =   408.00 MiB\n",
+				"sched_reserve:       ROCm0 compute buffer size =   512.00 MiB\n",
+				// Real load after common_fit_gpu_only right-sizes slots/KV
+				"common_fit_gpu_only: fitted n_ctx = 65536, n_slots = 1 (GPU used = 31100.00 MiB, free = 31500.00 MiB, margin = 256.00 MiB)\n",
+				"llama_model_loader: loaded meta data with 48 key-value pairs and 803 tensors\n",
+				"load_tensors:          CPU model buffer size =  1212.50 MiB\n",
+				"load_tensors:        ROCm0 model buffer size = 26624.00 MiB\n",
+				"llama_kv_cache:      ROCm0 KV buffer size =  2432.00 MiB\n",
+				"llama_memory_recurrent: ROCm0 RS buffer size =   204.00 MiB\n",
+				"sched_reserve:       ROCm0 compute buffer size =   512.00 MiB\n",
+				"sched_reserve:   ROCm_Host compute buffer size =   134.00 MiB\n",
+				// Real INFO log emitted by common/speculative.cpp:3311 right before MTP ctx_dft allocation
+				"common_speculative_init_result: creating MTP draft context against the target model 'model.gguf'\n",
+				"llama_kv_cache:      ROCm0 KV buffer size =    64.00 MiB\n",
+				"sched_reserve:       ROCm0 compute buffer size =   196.00 MiB\n",
+				"sched_reserve:   ROCm_Host compute buffer size =    18.00 MiB\n",
+				// Vision projector load emitted by tools/mtmd/mtmd-model.cpp & mtmd.cpp
+				"mtmd_model:          ROCm0 model buffer size =   888.00 MiB\n",
+				"alloc_compute_meta:  ROCm0 compute buffer size =   224.00 MiB\n",
+				"loaded multimodal model, 'mmproj.gguf'\n",
+				"srv          init: initializing, n_slots = 1, n_ctx_slot = 65536, kv_unified = 'true'\n",
+			},
+			// GPU: 26624 + 2432 + 204 + 512 + 64 (MTP KV) + 196 (MTP compute) + 888 (mtmd model) + 224 (mtmd compute) = 31144.00 MiB
+			// Total: 31144.00 + 1212.50 (CPU model) + 134.00 (trunk ROCm_Host) + 18.00 (MTP ROCm_Host) = 32508.50 MiB
+			wantGPU:   31144.00,
+			wantTotal: 32508.50,
+		},
 	}
 
 	withinKiB := func(got, want uint64) bool {
@@ -3389,6 +3423,38 @@ func TestMemoryParsingWriterRecordsOutputActivityWithoutNewline(t *testing.T) {
 	}
 	if got := runner.lastLoadActivity(); got.Before(before) {
 		t.Fatalf("lastLoadActivity = %v, want after %v", got, before)
+	}
+}
+
+func TestMemoryParsingWriterGPUOnlyFittedCtxAndSlots(t *testing.T) {
+	runner := &llamaServerRunner{
+		options:          api.Options{Runner: api.Runner{NumCtx: 65536}},
+		vramByDevice:     make(map[string]uint64),
+		systemFreeAtLoad: make(map[string]uint64),
+	}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	runner.output = w
+
+	_, err := w.Write([]byte("common_fit_gpu_only: fitted n_ctx = 49152, n_slots = 2 (GPU used = 31100.00 MiB, free = 31500.00 MiB, margin = 256.00 MiB)\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := runner.ContextLength(); got != 49152 {
+		t.Fatalf("ContextLength() = %d, want 49152", got)
+	}
+	if got := runner.FittedKVPoolTokens(); got != 49152 {
+		t.Fatalf("FittedKVPoolTokens() = %d, want 49152", got)
+	}
+	if got := runner.FittedParallel(); got != 2 {
+		t.Fatalf("FittedParallel() = %d, want 2", got)
+	}
+
+	runner.resetLoadAccounting()
+	if got := runner.ContextLength(); got != 65536 {
+		t.Fatalf("after resetLoadAccounting ContextLength() = %d, want 65536", got)
+	}
+	if got := runner.FittedParallel(); got != 0 {
+		t.Fatalf("after resetLoadAccounting FittedParallel() = %d, want 0", got)
 	}
 }
 

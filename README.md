@@ -12,10 +12,12 @@ Start building with open models. Access the latest releases locally or in the cl
 
 ## Fork Features & Enhancements
 
-### 1. Hard GPU-Only Placement (`OLLAMA_GPU_ONLY`)
-- Enforces **100% GPU residency** for model weights, multimodal projectors, KV cache pools, and compute graphs when `OLLAMA_GPU_ONLY=true` (`1`).
-- Prohibits silent CPU layer spillover (`NumGPU < total_layers`) and CPU runner fallback.
-- Automatically evicts idle loaded runners to reclaim VRAM before rejecting a load; if capacity is still insufficient, fails fast with an explicit HTTP `503` / `507` status error reporting byte-exact `required VRAM`, `available GPU VRAM`, and `total usable GPU VRAM`.
+### 1. Hard GPU-Only Placement (`OLLAMA_GPU_ONLY`) & Byte-Exact C++ Graph Fitting
+- Enforces **100% GPU residency** for model weights, multimodal projectors (`mmproj`), KV cache pools, recurrent state buffers, MTP draft contexts, and compute graphs when `OLLAMA_GPU_ONLY=true` (`1`).
+- **Two-Stage Admission + Exact C++ `--fit gpu-only` Right-Sizing (`006-gpu-only-exact-fit.patch`):**
+  - First, the Go scheduler runs a fast pre-flight placement and idle-runner eviction pass (evicting idle runners before rejecting a load, or failing fast with HTTP `503` / `507` if minimum requirements exceed usable VRAM).
+  - Second, inside `llama-server`, `--fit gpu-only` (`--fit-target 256`, `--fit-ctx`, `--fit-min-slots`) constructs real `no_alloc = true` `ggml` graphs after HIP/CUDA + `rocBLAS`/`cuBLAS` context initialization (combining trunk weights, 16-token paged KV, recurrent `RS` slot buffers, speculative/MTP `ctx_dft`, and `mtmd_get_memory_usage()` vision projector + vision compute buffers) to right-size optional recurrent parallel slots and unified paged KV tokens onto exact 16-token boundaries while **strictly forbidding CPU layer spill**.
+- **Accurate Multi-Context `ollama ps` VRAM Accounting:** Accumulates trunk, speculative/MTP (`ctx_dft`), and multimodal projector (`mtmd_model` + `alloc_compute_meta`) GPU buffers without colliding on shared device keys, while replacing dry-run fit-probe measurements cleanly.
 
 ### 2. Elastic Multi-GPU Replica Scheduler, Priority Queue & Hot Reload
 - **Dynamic `1 -> N` Replica Scaling (`OLLAMA_MAX_REPLICAS_PER_MODEL`):** Automatically spawns additional single-GPU or multi-GPU model replicas across idle GPUs when concurrent requests arrive, tracked with per-GPU atomic VRAM reservations.
@@ -46,15 +48,18 @@ Start building with open models. Access the latest releases locally or in the cl
 - **Cross-Eviction & Cross-Replica Batched DMA Restore:** Survives full GPU model unloads and shares prefix blocks across independent GPU replicas, restoring cold misses via batched contiguous H2D transfers through a pinned host staging buffer.
 - **Strict 5-Tuple Cache Key Isolation:** Every L2 block is keyed and header-verified by `(model_digest, kv_quant_type [including v_trans & rotation], tp_rank, tp_world_size, prefix_block_hash)` with FNV-1a payload checksums so incompatible models, KV quantizations, layouts, or TP topologies are never restored.
 
-### 6. AMD Instinct MI100 (`gfx908` / CDNA1) ROCm Port & Standalone `.deb` Packager
-- **Isolated `002-gfx908-mi100.patch`:** Restores ROCm 6.2+ support for `gfx908`, Wave64 DPP reductions, 32-row MFMA FlashAttention tiles (`head_dim <= 512` and `M=2..5` MTP verification threshold tuning), vectorized block dequantizers (`Q4_K`/`Q5_K`/`Q6_K`/`Q4_0`/`Q8_0`/`IQ4_NL`/`IQ4_XS`), 2-row MMVQ kernels, fused `IQ4_NL` gate+up+SwiGLU, and in-process rocBLAS Tensile GEMM autotuning (`GGML_HIP_GEMM_AUTOTUNE_GFX908`).
-- **Modular Self-Contained Debian Packages (`scripts/build-deb.sh` & `.github/workflows/apt-repo.yml`):** Builds sub-95 MB `.deb` packages in `./dist-deb/` (`ollama` core CLI/daemon + multi-ISA CPU `llama-server`, plus `ollama-rocm-hip`, `ollama-rocm-blas`, `ollama-rocm-rccl`, and `ollama-rocm-comgr`) linked against a `GLIBC 2.34` compatibility shim for Debian 12/13 and Ubuntu 22.04/24.04, and publishes a SHA-512 GPG-signed APT repository to the `gh-pages` branch on `v*` tags.
+### 6. AMD Instinct MI100 (`gfx908` / CDNA1) ROCm 10.2 Port, HIP VMM & Standalone `.deb` Packager
+- **Isolated `002-gfx908-mi100.patch`:** Restores & optimizes `gfx908` across ROCm 6.2 through ROCm 10.2 (`stable.repo.amd.com` official restored `gfx908` packages), including Wave64 DPP reductions, 32-row MFMA FlashAttention tiles (`head_dim <= 512` and `M=2..5` MTP verification threshold tuning), vectorized block dequantizers (`Q4_K`/`Q5_K`/`Q6_K`/`Q4_0`/`Q8_0`/`IQ4_NL`/`IQ4_XS`), 2-row MMVQ kernels, fused `IQ4_NL` gate+up+SwiGLU, and in-process rocBLAS Tensile GEMM autotuning (`GGML_HIP_GEMM_AUTOTUNE_GFX908`).
+- **HIP Virtual Memory Management (`GGML_HIP_NO_VMM=OFF`) with Multi-GPU Runtime Safety Guard:** Activates `ggml_cuda_pool_vmm` on-demand virtual memory pooling on discrete CDNA (`gfx908`, `gfx90a`, `gfx942`, `gfx950`) and discrete RDNA1–3 GPUs to eliminate multi-buffer `ggml_cuda_pool_leg` scratch fragmentation and reduce default GPU-only fit headroom to `256 MiB`, while **automatically falling back to `ggml_cuda_pool_leg` at runtime** on RDNA4 (`gfx12*`, avoiding `llama.cpp #32350` nonzero-offset `hipMemSetAccess` failures) and AMD APUs (`prop.integrated != 0`, preserving unified GTT memory) — with `GGML_HIP_VMM=0|1` available as an explicit runtime override.
+- **Modular Self-Contained Debian Packages (`scripts/build-deb.sh` & `.github/workflows/apt-repo.yml`):** Builds sub-95 MB `.deb` packages in `./dist-deb/` (`ollama` core CLI/daemon + multi-ISA CPU `llama-server`, plus ROCm 10.2 `ollama-rocm-hip`, `ollama-rocm-blas`, `ollama-rocm-rccl`, and `ollama-rocm-comgr` bundling `libamdhip64.so.7`, portable `rocm_sysdeps` libraries, and `.kpack` device archives) linked against a `GLIBC 2.34` compatibility shim for Debian 12/13 and Ubuntu 22.04/24.04, and publishes a SHA-512 GPG-signed APT repository to the `gh-pages` branch on `v*` tags.
 
 ### Fork Configuration Reference
 
 | Variable / Header / Endpoint | Default | Description |
 |---|---|---|
-| `OLLAMA_GPU_ONLY` | `false` | Require 100% GPU VRAM fit; refuse CPU layer spill or CPU fallback (`503`/`507`). |
+| `OLLAMA_GPU_ONLY` | `false` | Require 100% GPU VRAM fit via exact C++ `--fit gpu-only`; refuse CPU layer spill or CPU fallback (`503`/`507`). |
+| `LLAMA_ARG_FIT_TARGET` | `256` (when `OLLAMA_GPU_ONLY=true`) | Per-device free-VRAM safety margin in MiB preserved by `llama-server --fit`. |
+| `GGML_HIP_VMM` | auto (`1` discrete CDNA/RDNA1–3, `0` RDNA4/APU) | Runtime override (`0` or `1`) for HIP Virtual Memory Management (`ggml_cuda_pool_vmm`). |
 | `OLLAMA_MAX_REPLICAS_PER_MODEL` | `0` (auto) | Maximum elastic GPU replicas per loaded model across available GPUs. |
 | `OLLAMA_KV_VRAM_BUDGET` | `""` (auto) | Per-runner GPU KV pool budget as explicit size (`12GiB`, `8192MiB`) or free-VRAM fraction (`0.85`). |
 | `OLLAMA_SPLIT_MODE` | `auto` | Multi-GPU execution mode: `auto` (prefer TP, fallback layer), `tp` (Tensor Parallel), or `layer`. |

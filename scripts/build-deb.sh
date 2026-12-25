@@ -228,7 +228,24 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
             CMAKE_ARGS+=(-DCMAKE_HIP_FLAGS="-parallel-jobs=2 -Wno-pass-failed")
         fi
         echo "[build-deb] Building Ollama ${VERSION} (CPU + ROCm ${HIP_ARCH} via ${ROCM_PATH}) using ${JOBS} inner / ${OUTER_JOBS} outer jobs..."
-        NO_VMM_FLAG="${GGML_HIP_NO_VMM:-OFF}"
+        if [[ -n "${GGML_HIP_NO_VMM:-}" ]]; then
+            NO_VMM_FLAG="${GGML_HIP_NO_VMM}"
+        else
+            # Enable HIP VMM whenever any discrete CDNA / RDNA1-3 architecture is targeted
+            # (ggml-cuda.cu also enforces a per-device runtime guard disabling VMM on RDNA4 gfx12xx and APUs).
+            # If building exclusively for RDNA4 (gfx12*) or APU-only targets (gfx1102/1103/115*), omit VMM at compile time too.
+            NO_VMM_FLAG="ON"
+            IFS=';,' read -r -a VMM_ARCH_LIST <<< "${HIP_ARCH}"
+            for raw_vmm_arch in "${VMM_ARCH_LIST[@]}"; do
+                vmm_arch_base="${raw_vmm_arch%%:*}"
+                vmm_arch_base="${vmm_arch_base//[[:space:]]/}"
+                [[ -n "${vmm_arch_base}" ]] || continue
+                case "${vmm_arch_base}" in
+                    gfx12*|gfx1103|gfx115*) ;;
+                    *) NO_VMM_FLAG="OFF"; break ;;
+                esac
+            done
+        fi
         if [[ -n "${HIP_CLANG_BIN}" ]]; then
             CMAKE_ARGS+=(-DCMAKE_HIP_COMPILER="${HIP_CLANG_BIN}")
         fi

@@ -1305,6 +1305,17 @@ iGPUScan:
 	} else if f != nil {
 		runner.kvTotalTokens = s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, loadGpus, kvParallelScale, completion)
 	}
+	if fitted, ok := llama.(interface {
+		FittedParallel() int
+		FittedKVPoolTokens() int
+	}); ok {
+		if fp := fitted.FittedParallel(); fp > 0 {
+			runner.numParallel = fp
+		}
+		if fc := fitted.FittedKVPoolTokens(); fc > 0 {
+			runner.kvTotalTokens = fc
+		}
+	}
 	runner.recordPrefixHashesLocked(req.prefixHashes)
 	runner.refMu.Lock() // hold lock until running or aborted
 

@@ -161,7 +161,8 @@ type llamaServerRunner struct {
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
-	fittedNumCtx       int    // C++ --fit gpu-only right-sized context length, guarded by memoryMu
+	fittedNumCtx       int    // C++ --fit gpu-only right-sized KV pool tokens, guarded by memoryMu
+	fittedNumParallel  int    // C++ --fit gpu-only right-sized slot count, guarded by memoryMu
 	status             *StatusWriter
 	options            api.Options
 	modelPath          string
@@ -767,6 +768,18 @@ func (s *llamaServerRunner) ContextLength() int {
 		return fitted
 	}
 	return s.options.NumCtx
+}
+
+func (s *llamaServerRunner) FittedKVPoolTokens() int {
+	s.memoryMu.RLock()
+	defer s.memoryMu.RUnlock()
+	return s.fittedNumCtx
+}
+
+func (s *llamaServerRunner) FittedParallel() int {
+	s.memoryMu.RLock()
+	defer s.memoryMu.RUnlock()
+	return s.fittedNumParallel
 }
 
 // FetchKVPagedStats queries live block-paged KV + RadixTree telemetry from llama-server's /props endpoint.
@@ -1872,6 +1885,9 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 		_ = s.stopProcess()
 		return nil, err
 	}
+	if fp := s.FittedParallel(); fp > 0 && fp < max(s.launch.numParallel, 1) {
+		s.sem = semaphore.NewWeighted(int64(fp))
+	}
 
 	// Verify that buffer size parsing captured GPU allocations.
 	// If parsing failed (e.g., llama-server log format changed), warn so the
@@ -1974,6 +1990,13 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memCPUMappedModel = 0
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
+	s.fittedNumCtx = 0
+	s.fittedNumParallel = 0
+	if s.output != nil {
+		clear(s.output.buffers)
+		s.output.pendingLine = nil
+		s.output.inSpeculativeInit = false
+	}
 	for k := range s.vramByDevice {
 		delete(s.vramByDevice, k)
 	}
@@ -3835,10 +3858,24 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 }
 
 func (w *memoryParsingWriter) parseLogLineLocked(line []byte) {
-	if bytes.Contains(line, []byte("adding speculative implementation")) {
+	if bytes.Contains(line, []byte("common_speculative_init_result: loading draft model")) ||
+		bytes.Contains(line, []byte("common_speculative_init_result: creating MTP draft context")) ||
+		bytes.Contains(line, []byte("adding speculative implementation")) {
 		w.inSpeculativeInit = true
-	} else if bytes.Contains(line, []byte("speculative decoding context initialized")) {
+	} else if bytes.Contains(line, []byte("mtmd_model:")) ||
+		bytes.Contains(line, []byte("alloc_compute_meta:")) ||
+		bytes.Contains(line, []byte("loaded multimodal model")) ||
+		bytes.Contains(line, []byte("initializing, n_slots =")) ||
+		bytes.Contains(line, []byte("speculative decoding context initialized")) ||
+		bytes.Contains(line, []byte("failed to create MTP context")) ||
+		bytes.Contains(line, []byte("failed to load draft model")) {
 		w.inSpeculativeInit = false
+	} else if !w.inSpeculativeInit && bytes.Contains(line, []byte("llama_model_loader: loaded meta data")) {
+		for k := range w.buffers {
+			if strings.HasPrefix(k.component, "spec_") {
+				delete(w.buffers, k)
+			}
+		}
 	}
 
 	if match := deviceFreeRegex.FindSubmatch(line); match != nil {
@@ -3864,6 +3901,9 @@ func (w *memoryParsingWriter) parseLogLineLocked(line []byte) {
 	if match := gpuOnlyFittedRegex.FindSubmatch(line); match != nil {
 		if fittedCtx, err := strconv.Atoi(string(match[1])); err == nil && fittedCtx > 0 {
 			w.runner.fittedNumCtx = fittedCtx
+		}
+		if fittedSlots, err := strconv.Atoi(string(match[2])); err == nil && fittedSlots > 0 {
+			w.runner.fittedNumParallel = fittedSlots
 		}
 	}
 	for _, match := range bufferSizeRegex.FindAllSubmatch(line, -1) {
