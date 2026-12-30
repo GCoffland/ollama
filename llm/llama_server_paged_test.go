@@ -1,16 +1,28 @@
 package llm
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/ml"
 )
@@ -213,5 +225,553 @@ func TestComputePagedKVTokensFromBudgetStandardAndHybrid(t *testing.T) {
 	gotHybridMTP := ComputePagedKVTokensFromBudget(hybridMTPModel, "q8_0", 38912*32768, 4096)
 	if gotHybridMTP != 32768 {
 		t.Fatalf("hybrid+MTP q8_0 budget tokens = %d, want 32768", gotHybridMTP)
+	}
+}
+
+func TestPredictServerVRAMHybridQuantizedAndRecurrentSlots(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+
+	// Hybrid Gated DeltaNet + MTP model using scalar head_count_kv + full_attention_interval=4
+	// (16 causal full-attention layers + 48 recurrent layers + 1 f16 MTP draft layer).
+	hybridPath, hybridModel := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":           "qwen35",
+		"qwen35.block_count":             uint32(64),
+		"qwen35.embedding_length":        uint32(5120),
+		"qwen35.attention.head_count":    uint32(24),
+		"qwen35.attention.head_count_kv": uint32(4),
+		"qwen35.attention.key_length":    uint32(256),
+		"qwen35.attention.value_length":  uint32(256),
+		"qwen35.full_attention_interval": uint32(4),
+		"qwen35.nextn_predict_layers":    uint32(1),
+		"qwen35.ssm.conv_kernel":         uint32(4),
+		"qwen35.ssm.inner_size":          uint32(8192),
+		"qwen35.ssm.state_size":          uint32(128),
+		"qwen35.ssm.group_count":         uint32(16),
+		"qwen35.context_length":          uint32(262144),
+	}, nil)
+
+	const weightsSize = uint64(30_201_577_088) // ~28.13 GiB
+	if err := os.Truncate(hybridPath, int64(weightsSize)); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	hybridModel, err = LoadModel(hybridPath, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// At 65,536 context with q8_0 KV:
+	// KV = 65,536 * 38,912 B/tok = 2,550,136,832 B (~2.375 GiB)
+	// 1 recurrent slot across 48 layers = 48 * ((3 * (8192 + 2*16*128)) + (128 * 8192)) * 4 B = 208,404,480 B (~198.75 MiB)
+	// Total for 1 slot must fit comfortably inside 31.5 GiB usable VRAM (not 41.4 GiB from naive 64-layer f16 math).
+	const usable32GiBGPU = uint64(33_863_761_920)
+	got1Slot := PredictServerVRAM(hybridPath, hybridModel, 65536)
+	wantKV := uint64(65536) * 38912
+	wantRecurrentPerSlot := ComputeRecurrentBytesPerSlot(hybridModel)
+	if wantRecurrentPerSlot != 230_031_360 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(hybrid+MTP) = %d, want 230031360", wantRecurrentPerSlot)
+	}
+	want1Slot := weightsSize + wantKV + wantRecurrentPerSlot
+	if got1Slot != want1Slot {
+		t.Fatalf("PredictServerVRAM(1 slot) = %d, want %d", got1Slot, want1Slot)
+	}
+	if got1Slot >= usable32GiBGPU {
+		t.Fatalf("PredictServerVRAM(1 slot) = %d exceeds 31.5 GiB usable cap %d", got1Slot, usable32GiBGPU)
+	}
+
+	// 16 parallel slots multiply recurrent state by 16 (~3.11 GiB), exceeding 31.5 GiB so auto-parallel knows to cap slots.
+	got16Slots := PredictServerVRAMForParallel(hybridPath, hybridModel, 65536, 16)
+	want16Slots := weightsSize + wantKV + 16*wantRecurrentPerSlot
+	if got16Slots != want16Slots {
+		t.Fatalf("PredictServerVRAMForParallel(16 slots) = %d, want %d", got16Slots, want16Slots)
+	}
+	if got16Slots <= usable32GiBGPU {
+		t.Fatalf("expected 16 recurrent slots (%d B) to exceed 31.5 GiB usable cap (%d B)", got16Slots, usable32GiBGPU)
+	}
+
+	// Pure-attention transformer has 0 recurrent slot overhead regardless of parallel slot count.
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "f16")
+	stdPath, stdModel := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":          "llama",
+		"llama.block_count":             uint32(32),
+		"llama.embedding_length":        uint32(4096),
+		"llama.attention.head_count":    uint32(32),
+		"llama.attention.head_count_kv": uint32(8),
+		"llama.context_length":          uint32(131072),
+	}, nil)
+	if rec := ComputeRecurrentBytesPerSlot(stdModel); rec != 0 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(pure-attn) = %d, want 0", rec)
+	}
+	if PredictServerVRAMForParallel(stdPath, stdModel, 8192, 16) != PredictServerVRAM(stdPath, stdModel, 8192) {
+		t.Fatalf("pure-attention unified paged KV VRAM must not scale with slot descriptors")
+	}
+}
+
+func TestPredictServerVRAMQuantizedGGUFRecurrentLayersBoolArrayAndArchDefault(t *testing.T) {
+	// llama-quantize (llama-model-saver.cpp) omits full_attention_interval, collapses uniform
+	// head_count_kv to a scalar (4), and writes attention.recurrent_layers as a bool array of length n_layer_all (65).
+	recFlags := make([]bool, 65)
+	for i := 0; i < 64; i++ {
+		recFlags[i] = (i+1)%4 != 0
+	}
+	recFlags[64] = false // MTP layer is non-recurrent
+
+	quantSavedModel := loadTestGGUF(t, gguftest.KV{
+		"general.architecture":               "qwen35",
+		"qwen35.block_count":                 uint32(64),
+		"qwen35.embedding_length":            uint32(5120),
+		"qwen35.attention.head_count":        uint32(24),
+		"qwen35.attention.head_count_kv":     uint32(4),
+		"qwen35.attention.key_length":        uint32(256),
+		"qwen35.attention.value_length":      uint32(256),
+		"qwen35.attention.recurrent_layers":  recFlags,
+		"qwen35.nextn_predict_layers":        uint32(1),
+		"qwen35.ssm.conv_kernel":             uint32(4),
+		"qwen35.ssm.inner_size":              uint32(8192),
+		"qwen35.ssm.state_size":              uint32(128),
+		"qwen35.ssm.group_count":             uint32(16),
+		"qwen35.context_length":              uint32(262144),
+	})
+	if gotKV := ComputeKVBytesPerToken(quantSavedModel, "q8_0"); gotKV != 38912 {
+		t.Fatalf("ComputeKVBytesPerToken(recurrent_layers bool[]) = %d, want 38912", gotKV)
+	}
+	if gotRec := ComputeRecurrentBytesPerSlot(quantSavedModel); gotRec != 230_031_360 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(recurrent_layers bool[]) = %d, want 230031360", gotRec)
+	}
+
+	// qwen35.cpp also defaults full_attn_interval = 4 when both recurrent_layers and full_attention_interval are omitted.
+	archDefaultModel := loadTestGGUF(t, gguftest.KV{
+		"general.architecture":           "qwen35",
+		"qwen35.block_count":             uint32(64),
+		"qwen35.embedding_length":        uint32(5120),
+		"qwen35.attention.head_count":    uint32(24),
+		"qwen35.attention.head_count_kv": uint32(4),
+		"qwen35.attention.key_length":    uint32(256),
+		"qwen35.attention.value_length":  uint32(256),
+		"qwen35.nextn_predict_layers":    uint32(1),
+		"qwen35.ssm.conv_kernel":         uint32(4),
+		"qwen35.ssm.inner_size":          uint32(8192),
+		"qwen35.ssm.state_size":          uint32(128),
+		"qwen35.ssm.group_count":         uint32(16),
+		"qwen35.context_length":          uint32(262144),
+	})
+	if gotKV := ComputeKVBytesPerToken(archDefaultModel, "q8_0"); gotKV != 38912 {
+		t.Fatalf("ComputeKVBytesPerToken(qwen35 default interval=4) = %d, want 38912", gotKV)
+	}
+	if gotRec := ComputeRecurrentBytesPerSlot(archDefaultModel); gotRec != 230_031_360 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(qwen35 default interval=4) = %d, want 230031360", gotRec)
+	}
+
+	// Legacy Ollama qwen35 GGUFs store MTP weights under "mtp.*" tensors without setting nextn_predict_layers.
+	_, legacyMTPModel := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":           "qwen35",
+		"qwen35.block_count":             uint32(64),
+		"qwen35.embedding_length":        uint32(5120),
+		"qwen35.attention.head_count":    uint32(24),
+		"qwen35.attention.head_count_kv": uint32(4),
+		"qwen35.attention.key_length":    uint32(256),
+		"qwen35.attention.value_length":  uint32(256),
+		"qwen35.ssm.conv_kernel":         uint32(4),
+		"qwen35.ssm.inner_size":          uint32(8192),
+		"qwen35.ssm.state_size":          uint32(128),
+		"qwen35.ssm.group_count":         uint32(16),
+		"qwen35.context_length":          uint32(262144),
+	}, []*gguftest.Tensor{
+		{Name: "mtp.0.attn_q.weight", Type: gguf.TensorTypeF32, Offset: 0, Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+	})
+	if gotNextN := EffectiveNextNPredictLayers(legacyMTPModel); gotNextN != 1 {
+		t.Fatalf("EffectiveNextNPredictLayers(legacy mtp.* tensors) = %d, want 1", gotNextN)
+	}
+	if gotKV := ComputeKVBytesPerToken(legacyMTPModel, "q8_0"); gotKV != 38912 {
+		t.Fatalf("ComputeKVBytesPerToken(legacy mtp.* tensors) = %d, want 38912", gotKV)
+	}
+	if gotRec := ComputeRecurrentBytesPerSlot(legacyMTPModel); gotRec != 230_031_360 {
+		t.Fatalf("ComputeRecurrentBytesPerSlot(legacy mtp.* tensors) = %d, want 230031360", gotRec)
+	}
+}
+
+func TestMemoryParsingWriterPreservesTrunkAlongsideSpeculativeMTPAndSplitWrites(t *testing.T) {
+	gpus := []ml.DeviceInfo{
+		{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, Name: "ROCm0"},
+	}
+	logs := "" +
+		"load_tensors:          ROCm0 model buffer size = 15600.00 MiB\n" +
+		"load_tensors:          CPU_Mapped model buffer size =  1288.00 MiB\n" +
+		"llama_kv_cache:        ROCm0 KV buffer size =  9088.00 MiB\n" +
+		"llama_memory_recurrent: ROCm0 RS buffer size =  3328.00 MiB\n" +
+		"sched_reserve:         ROCm0 compute buffer size =   503.81 MiB\n" +
+		"sched_reserve:     ROCm_Host compute buffer size =   101.78 MiB\n" +
+		"spec common_specu: adding speculative implementation 'draft-mtp'\n" +
+		"llama_kv_cache:        ROCm0 KV buffer size =   640.00 MiB\n" +
+		"h_nextn_dev_alloc:     ROCm0 h_nextn buffer size =    10.08 MiB\n" +
+		"sched_reserve:         ROCm0 compute buffer size =   159.77 MiB\n" +
+		"srv    load_model: speculative decoding context initialized\n" +
+		"mtmd_model:            ROCm0 model buffer size =   887.99 MiB\n" +
+		"mtmd_context:          ROCm0 compute buffer size =   248.10 MiB\n"
+
+	mibToBytes := func(mib float64) uint64 { return uint64(mib * 1024 * 1024) }
+	wantVRAM := mibToBytes(15600.00) +
+		mibToBytes(9088.00) +
+		mibToBytes(3328.00) +
+		mibToBytes(503.81) +
+		mibToBytes(640.00) +
+		mibToBytes(10.08) +
+		mibToBytes(159.77) +
+		mibToBytes(887.99) +
+		mibToBytes(248.10)
+
+	// 1. Single Write(b) containing both trunk and speculative/MTP buffers
+	runnerSingle := &llamaServerRunner{
+		gpus:             gpus,
+		vramByDevice:     make(map[string]uint64),
+		systemFreeAtLoad: make(map[string]uint64),
+	}
+	var sinkSingle bytes.Buffer
+	mwSingle := &memoryParsingWriter{inner: &sinkSingle, runner: runnerSingle}
+	if _, err := mwSingle.Write([]byte(logs)); err != nil {
+		t.Fatal(err)
+	}
+	if got := runnerSingle.VRAMByGPU(gpus[0].DeviceID); got != wantVRAM {
+		t.Fatalf("single-chunk VRAMByGPU = %d (%.2f MiB), want %d (%.2f MiB)",
+			got, float64(got)/(1024*1024), wantVRAM, float64(wantVRAM)/(1024*1024))
+	}
+
+	// 2. Arbitrarily split 11-byte Write(b) chunks cutting across newlines and numbers
+	runnerSplit := &llamaServerRunner{
+		gpus:             gpus,
+		vramByDevice:     make(map[string]uint64),
+		systemFreeAtLoad: make(map[string]uint64),
+	}
+	var sinkSplit bytes.Buffer
+	mwSplit := &memoryParsingWriter{inner: &sinkSplit, runner: runnerSplit}
+	raw := []byte(logs)
+	for i := 0; i < len(raw); i += 11 {
+		end := min(i+11, len(raw))
+		if _, err := mwSplit.Write(raw[i:end]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := runnerSplit.VRAMByGPU(gpus[0].DeviceID); got != wantVRAM {
+		t.Fatalf("split-chunk VRAMByGPU = %d (%.2f MiB), want %d (%.2f MiB)",
+			got, float64(got)/(1024*1024), wantVRAM, float64(wantVRAM)/(1024*1024))
+	}
+}
+
+func TestPredictServerVRAMSubtractsCPUResidentTokenEmbdOnlyWhenOutputUntied(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+
+	baseKV := gguftest.KV{
+		"general.architecture":           "llama",
+		"llama.block_count":              uint32(4),
+		"llama.embedding_length":         uint32(64),
+		"llama.attention.head_count":     uint32(4),
+		"llama.attention.head_count_kv":  uint32(4),
+		"llama.attention.key_length":     uint32(16),
+		"llama.attention.value_length":   uint32(16),
+		"llama.context_length":           uint32(4096),
+	}
+
+	// 1. Untied LM head: token_embd.weight lives exclusively on CPU (pimpl->dev_input = cpu_dev),
+	// while output.weight lives on GPU (pimpl->dev_output).
+	untiedPath, untiedModel := writeTestGGUF(t, baseKV, []*gguftest.Tensor{
+		{Name: "token_embd.weight", Type: gguf.TensorTypeF32, Offset: 0, Shape: []uint64{64, 1024}, WriterTo: bytes.NewReader(make([]byte, 64*1024*4))},
+		{Name: "output.weight", Type: gguf.TensorTypeF32, Offset: 0, Shape: []uint64{64, 1024}, WriterTo: bytes.NewReader(make([]byte, 64*1024*4))},
+		{Name: "blk.0.attn_q.weight", Type: gguf.TensorTypeF32, Offset: 0, Shape: []uint64{64, 64}, WriterTo: bytes.NewReader(make([]byte, 64*64*4))},
+	})
+	const wantTokEmbdBytes = uint64(64 * 1024 * 4) // 262,144 B on CPU
+	gotUntied0 := PredictServerVRAMForParallel(untiedPath, untiedModel, 0, 1)
+	wantUntied0 := untiedModel.FileSize() - wantTokEmbdBytes
+	if gotUntied0 != wantUntied0 {
+		t.Fatalf("PredictServerVRAMForParallel(untied, ctx=0) = %d, want %d (must subtract CPU-pinned token_embd.weight %d B)",
+			gotUntied0, wantUntied0, wantTokEmbdBytes)
+	}
+
+	// 2. Weight-tied LM head (output.weight omitted): llama.cpp duplicates token_embd.weight onto GPU dev_output,
+	// so on-disk token_embd.weight bytes DO consume GPU VRAM and must NOT be subtracted.
+	tiedPath, tiedModel := writeTestGGUF(t, baseKV, []*gguftest.Tensor{
+		{Name: "token_embd.weight", Type: gguf.TensorTypeF32, Offset: 0, Shape: []uint64{64, 1024}, WriterTo: bytes.NewReader(make([]byte, 64*1024*4))},
+		{Name: "blk.0.attn_q.weight", Type: gguf.TensorTypeF32, Offset: 0, Shape: []uint64{64, 64}, WriterTo: bytes.NewReader(make([]byte, 64*64*4))},
+	})
+	gotTied0 := PredictServerVRAMForParallel(tiedPath, tiedModel, 0, 1)
+	if gotTied0 != tiedModel.FileSize() {
+		t.Fatalf("PredictServerVRAMForParallel(tied, ctx=0) = %d, want %d (tied token_embd is duplicated to GPU output)",
+			gotTied0, tiedModel.FileSize())
+	}
+}
+
+func writeMinimalExecutableLlamaGGUF(t *testing.T) string {
+	t.Helper()
+	const (
+		nEmbd  = 256
+		nFF    = 512
+		nHead  = 4
+		nLayer = 4
+		nVocab = 16
+	)
+	f32Tensor := func(name string, shape ...uint64) *gguftest.Tensor {
+		elems := uint64(1)
+		for _, d := range shape {
+			elems *= d
+		}
+		return &gguftest.Tensor{
+			Name:     name,
+			Type:     gguf.TensorTypeF32,
+			Shape:    shape,
+			WriterTo: bytes.NewReader(make([]byte, elems*4)),
+		}
+	}
+	toks := make([]string, nVocab)
+	scores := make([]float32, nVocab)
+	tokTypes := make([]int32, nVocab)
+	for i := range nVocab {
+		toks[i] = "t" + strconv.Itoa(i)
+		tokTypes[i] = 1
+	}
+	tensors := []*gguftest.Tensor{
+		f32Tensor("token_embd.weight", nEmbd, nVocab),
+		f32Tensor("output_norm.weight", nEmbd),
+		f32Tensor("output.weight", nEmbd, nVocab),
+	}
+	for l := range nLayer {
+		pfx := fmt.Sprintf("blk.%d.", l)
+		tensors = append(tensors,
+			f32Tensor(pfx+"attn_norm.weight", nEmbd),
+			f32Tensor(pfx+"attn_q.weight", nEmbd, nEmbd),
+			f32Tensor(pfx+"attn_k.weight", nEmbd, nEmbd),
+			f32Tensor(pfx+"attn_v.weight", nEmbd, nEmbd),
+			f32Tensor(pfx+"attn_output.weight", nEmbd, nEmbd),
+			f32Tensor(pfx+"ffn_norm.weight", nEmbd),
+			f32Tensor(pfx+"ffn_gate.weight", nEmbd, nFF),
+			f32Tensor(pfx+"ffn_up.weight", nEmbd, nFF),
+			f32Tensor(pfx+"ffn_down.weight", nFF, nEmbd),
+		)
+	}
+	path, _ := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":               "llama",
+		"llama.context_length":               uint32(32768),
+		"llama.embedding_length":             uint32(nEmbd),
+		"llama.feed_forward_length":          uint32(nFF),
+		"llama.block_count":                  uint32(nLayer),
+		"llama.attention.head_count":             uint32(nHead),
+		"llama.attention.head_count_kv":          uint32(nHead),
+		"llama.attention.layer_norm_rms_epsilon": float32(1e-5),
+		"llama.rope.freq_base":                   float32(10000.0),
+		"tokenizer.ggml.model":               "llama",
+		"tokenizer.ggml.tokens":              toks,
+		"tokenizer.ggml.scores":              scores,
+		"tokenizer.ggml.token_type":          tokTypes,
+		"tokenizer.ggml.bos_token_id":        uint32(0),
+		"tokenizer.ggml.eos_token_id":        uint32(1),
+	}, tensors)
+	return path
+}
+
+type lockedTestBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedTestBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedTestBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestLlamaServerCPPExactGPUOnlyFitAndReject(t *testing.T) {
+	serverBin := filepath.Join("..", "build", "lib", "ollama", "llama-server")
+	rocmDir := filepath.Join("..", "build", "lib", "ollama", "rocm_v7_2")
+	hipBackend := filepath.Join(rocmDir, "libggml-hip.so")
+	if _, err := os.Stat(serverBin); err != nil {
+		t.Skip("compiled build/lib/ollama/llama-server not present")
+	}
+	if _, err := os.Stat(hipBackend); err != nil {
+		t.Skip("compiled build/lib/ollama/rocm_v7_2/libggml-hip.so not present")
+	}
+
+	baseDir := filepath.Dir(serverBin)
+	ldPath := strings.Join([]string{baseDir, rocmDir, "/opt/rocm/lib", "/opt/rocm/lib/rocm_sysdeps/lib"}, ":")
+	listCmd := exec.Command(serverBin, "--list-devices")
+	listCmd.Env = append(os.Environ(),
+		"LD_LIBRARY_PATH="+ldPath,
+		"GGML_BACKEND_PATH="+hipBackend,
+	)
+	listOut, err := listCmd.CombinedOutput()
+	if err != nil {
+		t.Skipf("llama-server --list-devices unavailable: %v (%s)", err, string(listOut))
+	}
+	reFree := regexp.MustCompile(`(\d+)\s+MiB free`)
+	m := reFree.FindStringSubmatch(string(listOut))
+	if len(m) < 2 {
+		t.Skipf("no GPU device with free MiB detected: %s", string(listOut))
+	}
+	freeMiB, err := strconv.Atoi(m[1])
+	if err != nil || freeMiB < 128 {
+		t.Skipf("insufficient free GPU VRAM for live C++ fit test: %s", string(listOut))
+	}
+
+	ggufPath := writeMinimalExecutableLlamaGGUF(t)
+
+	// 1. Impossible --fit-target (> total free VRAM) in --fit gpu-only mode MUST fail cleanly
+	// with OLLAMA_GPU_ONLY diagnostic and NEVER spill layers to CPU.
+	ctxReject, cancelReject := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancelReject()
+	rejectCmd := exec.CommandContext(ctxReject, serverBin,
+		"--model", ggufPath,
+		"--host", "127.0.0.1",
+		"--port", "0",
+		"--no-webui",
+		"--offline",
+		"-c", "512",
+		"-np", "1",
+		"--kv-unified",
+		"-ngl", "all",
+		"--fit", "gpu-only",
+		"--fit-target", strconv.Itoa(freeMiB+512),
+		"--fit-ctx", "256",
+		"--fit-min-slots", "1",
+	)
+	rejectCmd.Env = listCmd.Env
+	rejectOut, rejectErr := rejectCmd.CombinedOutput()
+	if rejectErr == nil {
+		t.Fatalf("expected --fit gpu-only with impossible margin to fail instead of spilling to CPU, output:\n%s", string(rejectOut))
+	}
+	if !strings.Contains(string(rejectOut), "OLLAMA_GPU_ONLY:") {
+		t.Fatalf("expected C++ --fit gpu-only failure output to contain OLLAMA_GPU_ONLY:, got:\n%s", string(rejectOut))
+	}
+
+	// 2. Tight --fit-target leaving ~96 MiB budget on GPU: -c 32768 (~256 MiB f16 KV) exceeds budget,
+	// so C++ --fit gpu-only must right-size unified paged KV pool down onto an exact 16-token boundary
+	// (>= 256, < 32768), load 5/5 layers onto GPU, and serve /props + /completion over ROCm 10.2 VMM!
+	if freeMiB < 512 {
+		t.Skipf("skipping positive tight-fit check; freeMiB=%d < 512", freeMiB)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	runner := &llamaServerRunner{
+		options:          api.Options{Runner: api.Runner{NumCtx: 32768}},
+		gpus:             []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, Name: "ROCm0"}},
+		vramByDevice:     make(map[string]uint64),
+		systemFreeAtLoad: make(map[string]uint64),
+	}
+	var logBuf lockedTestBuffer
+	mw := &memoryParsingWriter{inner: &logBuf, runner: runner}
+
+	ctxFit, cancelFit := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancelFit()
+	fitCmd := exec.CommandContext(ctxFit, serverBin,
+		"--model", ggufPath,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--no-webui",
+		"--offline",
+		"--verbose",
+		"-c", "32768",
+		"-np", "2",
+		"--kv-unified",
+		"-ngl", "all",
+		"--fit", "gpu-only",
+		"--fit-target", strconv.Itoa(freeMiB-256),
+		"--fit-ctx", "256",
+		"--fit-min-slots", "1",
+	)
+	fitCmd.Env = listCmd.Env
+	fitCmd.Stdout = mw
+	fitCmd.Stderr = mw
+	if err := fitCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitCh := make(chan error, 1)
+	go func() {
+		defer close(waitCh)
+		waitCh <- fitCmd.Wait()
+	}()
+	defer func() {
+		_ = fitCmd.Process.Kill()
+		<-waitCh
+	}()
+
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+	ready := false
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case wErr := <-waitCh:
+			t.Fatalf("llama-server exited early (%v) under --fit gpu-only:\n%s", wErr, logBuf.String())
+		default:
+		}
+		resp, hErr := http.Get(healthURL)
+		if hErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("llama-server failed to reach healthy state under --fit gpu-only:\n%s", logBuf.String())
+	}
+
+	propsResp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/props", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer propsResp.Body.Close()
+	var props struct {
+		KVCache struct {
+			Paged       bool `json:"paged"`
+			TotalTokens int  `json:"total_tokens"`
+		} `json:"kv_cache"`
+	}
+	if err := json.NewDecoder(propsResp.Body).Decode(&props); err != nil {
+		t.Fatal(err)
+	}
+	if !props.KVCache.Paged || props.KVCache.TotalTokens < 256 || props.KVCache.TotalTokens >= 32768 || props.KVCache.TotalTokens%16 != 0 {
+		t.Fatalf("expected C++ --fit gpu-only to right-size paged KV pool into [256, 32768) divisible by 16, got %+v\nlogs:\n%s",
+			props.KVCache, logBuf.String())
+	}
+	if gotCtx := runner.ContextLength(); gotCtx != props.KVCache.TotalTokens {
+		t.Fatalf("runner.ContextLength() = %d, want C++-fitted %d", gotCtx, props.KVCache.TotalTokens)
+	}
+	if !strings.Contains(logBuf.String(), "VMM: yes") {
+		t.Fatalf("expected discrete GPU to enable HIP VMM (VMM: yes), logs:\n%s", logBuf.String())
+	}
+	if _, gotVRAM := runner.MemorySize(); gotVRAM == 0 {
+		t.Fatalf("expected memoryParsingWriter to capture live ROCm0 VRAM buffers, logs:\n%s", logBuf.String())
+	}
+
+	// Exercise real GPU forward-pass compute (verifying ROCm 10.2 + HIP VMM ggml_cuda_pool_vmm execution!)
+	compBody := bytes.NewBufferString(`{"prompt":[0,1,2],"n_predict":4,"temperature":0}`)
+	compResp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/completion", port), "application/json", compBody)
+	if err != nil {
+		t.Fatalf("live VMM completion failed: %v", err)
+	}
+	_ = compResp.Body.Close()
+	if compResp.StatusCode != http.StatusOK {
+		t.Fatalf("live VMM completion HTTP %d\nlogs:\n%s", compResp.StatusCode, logBuf.String())
+	}
+
+	// 3. Verify runtime GGML_HIP_VMM=0 guard cleanly switches device pool back to VMM: no (ggml_cuda_pool_leg)
+	// without recompiling, matching the automatic runtime fallback applied to RDNA4 (gfx12xx) and AMD APUs.
+	noVMMCmd := exec.Command(serverBin, "--verbose", "--list-devices")
+	noVMMCmd.Env = append(slices.Clone(listCmd.Env), "GGML_HIP_VMM=0")
+	noVMMOut, err := noVMMCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("GGML_HIP_VMM=0 --list-devices failed: %v (%s)", err, string(noVMMOut))
+	}
+	if !strings.Contains(string(noVMMOut), "VMM: no") {
+		t.Fatalf("expected GGML_HIP_VMM=0 to force runtime fallback to VMM: no, got:\n%s", string(noVMMOut))
 	}
 }

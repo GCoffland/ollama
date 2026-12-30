@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Idempotently install Debian/Ubuntu build prerequisites for compiling Ollama
-# and building self-contained .deb packages (CPU + optional AMD ROCm 6.2 SDK).
+# and building self-contained .deb packages (CPU + optional AMD ROCm 10.2 SDK).
 #
 # Usage:
-#   ./scripts/install-build-deps.sh [--with-rocm] [--go-version 1.26.11]
+#   ./scripts/install-build-deps.sh [--with-rocm] [--arch gfx908] [--go-version 1.26.11]
 # ==============================================================================
 set -euo pipefail
 
 WITH_ROCM=0
 GO_VERSION="${GO_VERSION:-1.26.11}"
-ROCM_APT_VERSION="${ROCM_APT_VERSION:-6.2.4}"
+ROCM_SERIES="${ROCM_SERIES:-10.2}"
+HIP_ARCH="${HIP_ARCH:-gfx908}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --with-rocm)    WITH_ROCM=1; shift ;;
+        --arch)         HIP_ARCH="$2"; shift 2 ;;
         --go-version)   GO_VERSION="$2"; shift 2 ;;
         -h|--help)
             sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -47,8 +49,8 @@ BASE_PKGS=(
     gnupg
     libdrm-dev
     libelf-dev
+    libncurses-dev
     libnuma-dev
-    libtinfo-dev
     ninja-build
     perl
     pkg-config
@@ -110,43 +112,74 @@ if [[ "${NEED_GO}" -eq 1 ]]; then
     trap - EXIT
 fi
 
+detect_rocm_distro_slug() {
+    local id="" ver=""
+    if [[ -r /etc/os-release ]]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        id="${ID:-}"
+        ver="${VERSION_ID:-}"
+    fi
+    case "${id}:${ver}" in
+        ubuntu:22.04*) echo "ubuntu2204" ;;
+        ubuntu:24.04*) echo "ubuntu2404" ;;
+        ubuntu:26.04*) echo "ubuntu2604" ;;
+        debian:12*)    echo "debian12" ;;
+        debian:13*)    echo "debian13" ;;
+        *)             echo "ubuntu2404" ;;
+    esac
+}
+
 if [[ "${WITH_ROCM}" -eq 1 ]]; then
     ROCM_PKGS=(
-        comgr
-        hip-dev
-        hip-runtime-amd
-        hipblas-dev
-        hipcc
-        hsa-rocr-dev
-        rccl
-        rccl-dev
-        rocblas-dev
-        rocm-core
-        rocm-device-libs
-        rocm-llvm
-        rocm-smi-lib
-        rocprofiler-register
+        "amdrocm-base${ROCM_SERIES}"
+        "amdrocm-runtime-dev${ROCM_SERIES}"
+        "amdrocm-blas-dev${ROCM_SERIES}"
+        "amdrocm-rccl-dev${ROCM_SERIES}"
     )
+    IFS=';,' read -r -a ARCH_LIST <<< "${HIP_ARCH}"
+    for raw_arch in "${ARCH_LIST[@]}"; do
+        arch_base="${raw_arch%%:*}"
+        arch_base="${arch_base//[[:space:]]/}"
+        if [[ -n "${arch_base}" ]]; then
+            ROCM_PKGS+=(
+                "amdrocm-blas${ROCM_SERIES}-${arch_base}"
+                "amdrocm-rccl${ROCM_SERIES}-${arch_base}"
+            )
+        fi
+    done
+
     MISSING_ROCM=()
     for pkg in "${ROCM_PKGS[@]}"; do
-        if ! dpkg-query -W -f='${Status}\t${Version}' "${pkg}" 2>/dev/null | grep -q "install ok installed.*60204"; then
+        if ! dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -q "install ok installed"; then
             MISSING_ROCM+=("${pkg}")
         fi
     done
+
     if [[ "${#MISSING_ROCM[@]}" -gt 0 ]]; then
-        echo "[install-build-deps] Configuring AMD ROCm ${ROCM_APT_VERSION} APT repository (Pin-Priority 600)..."
+        ROCM_SLUG="$(detect_rocm_distro_slug)"
+        echo "[install-build-deps] Configuring AMD ROCm ${ROCM_SERIES} (${ROCM_SLUG}) APT repository (Pin-Priority 600)..."
         "${SUDO[@]}" install -d -m 0755 /etc/apt/keyrings /etc/apt/preferences.d
         TMP_KEY="$(mktemp)"
-        curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor > "${TMP_KEY}"
-        "${SUDO[@]}" install -m 0644 "${TMP_KEY}" /etc/apt/keyrings/rocm.gpg
+        curl -fsSL https://stable.repo.amd.com/rocm/gpg/packages.gpg | gpg --dearmor > "${TMP_KEY}"
+        "${SUDO[@]}" install -m 0644 "${TMP_KEY}" /etc/apt/keyrings/amdrocm.gpg
         rm -f "${TMP_KEY}"
-        echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/${ROCM_APT_VERSION} jammy main" \
-            | "${SUDO[@]}" tee /etc/apt/sources.list.d/rocm.list >/dev/null
-        printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' \
-            | "${SUDO[@]}" tee /etc/apt/preferences.d/rocm-pin-600 >/dev/null
+        echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.gpg] https://stable.repo.amd.com/rocm/core/packages/${ROCM_SLUG} stable main" \
+            | "${SUDO[@]}" tee /etc/apt/sources.list.d/amdrocm.list >/dev/null
+        printf 'Package: *\nPin: origin "stable.repo.amd.com"\nPin-Priority: 600\n' \
+            | "${SUDO[@]}" tee /etc/apt/preferences.d/amdrocm-pin-600 >/dev/null
         "${SUDO[@]}" apt-get update -qq
-        "${SUDO[@]}" apt-get install -y --allow-downgrades --no-install-recommends "${MISSING_ROCM[@]}"
+        "${SUDO[@]}" apt-get install -y --no-install-recommends "${MISSING_ROCM[@]}"
         "${SUDO[@]}" apt-get clean
+    fi
+
+    # Expose standard /opt/rocm/{bin,include,lib,llvm,...} convenience symlinks into core-<series>
+    if [[ -d "/opt/rocm/core-${ROCM_SERIES}" && ! -L /opt/rocm ]]; then
+        for sub in .info .kpack amdgcn bin include lib libexec llvm share; do
+            if [[ -e "/opt/rocm/core-${ROCM_SERIES}/${sub}" && ! -e "/opt/rocm/${sub}" ]]; then
+                "${SUDO[@]}" ln -s "core-${ROCM_SERIES}/${sub}" "/opt/rocm/${sub}"
+            fi
+        done
     fi
 fi
 

@@ -681,17 +681,111 @@ func (runner *runnerRef) recordPrefixHashesLocked(hashes []uint64) {
 	}
 }
 
-const DefaultPagedAutoParallelSlots = 16
+const (
+	DefaultPagedAutoParallelSlots = 16
+	baseAutoFitRuntimeScratch     = 576 * format.MebiByte
+	multimodalComputeReserve      = 256 * format.MebiByte
+	mtpSpeculativeComputeReserve  = 192 * format.MebiByte
+)
+
+func predictModelVRAM(m *Model, f *gguf.Model, predictedCtx int, numParallel int) uint64 {
+	predicted := llm.PredictServerVRAMForParallel(m.ModelPath, f, predictedCtx, numParallel)
+	if len(m.ProjectorPaths) > 0 && m.ProjectorPaths[0] != m.ModelPath {
+		predicted += modelFileSize(m.ProjectorPaths...)
+	}
+	return predicted
+}
+
+// autoFitRuntimeReserve returns the GPU VRAM cushion reserved for dynamic forward-pass scratch
+// pools (ggml_cuda_pool_leg / rocBLAS / cuBLAS workspaces beyond gpu.MinimumMemory()), multimodal
+// vision encoder compute buffers (mtmd_context), and built-in MTP draft compute buffers whenever
+// auto-sizing optional recurrent parallel slots or auto-packing paged KV tokens.
+func autoFitRuntimeReserve(m *Model, f *gguf.Model, batchMemory uint64) uint64 {
+	reserve := uint64(baseAutoFitRuntimeScratch)
+	if (m != nil && len(m.ProjectorPaths) > 0) || (f != nil && len(f.Tensors().Items("v.")) > 0) {
+		reserve += multimodalComputeReserve
+	}
+	if llm.EffectiveNextNPredictLayers(f) > 0 {
+		reserve += mtpSpeculativeComputeReserve
+	}
+	if reserve > batchMemory {
+		return reserve - batchMemory
+	}
+	return 0
+}
+
+// capAutoParallelSlotsForVRAM caps automatic parallel slot count (when OLLAMA_NUM_PARALLEL is unset/0)
+// so per-slot FP32 recurrent state buffers on hybrid/SSM/DeltaNet models never overflow GPU VRAM
+// or starve runtime forward-pass compute scratch buffers.
+// Pure-attention transformers return currentParallel unchanged because unified paged KV is slot-invariant.
+func capAutoParallelSlotsForVRAM(m *Model, f *gguf.Model, predictedCtx int, batchMemory uint64, currentParallel int, capBytes uint64) int {
+	if currentParallel <= 1 || capBytes == 0 || f == nil {
+		return max(currentParallel, 1)
+	}
+	perSlot := llm.ComputeRecurrentBytesPerSlot(f)
+	if perSlot == 0 {
+		return currentParallel
+	}
+	oneSlot := predictModelVRAM(m, f, predictedCtx, 1) + batchMemory
+	reserve := autoFitRuntimeReserve(m, f, batchMemory)
+	if capBytes <= oneSlot+reserve {
+		return 1
+	}
+	effectiveCap := capBytes - reserve
+	extra := (effectiveCap - oneSlot) / perSlot
+	if extra >= uint64(currentParallel-1) {
+		return currentParallel
+	}
+	return max(1+int(extra), 1)
+}
+
+// maxFittingPagedKVTokens computes the largest 16-token-aligned KV pool that fits within capBytes
+// after subtracting runtime forward-pass scratch reserves, non-KV model weights, projectors,
+// recurrent slots, and batch scratch buffers.
+func maxFittingPagedKVTokens(m *Model, f *gguf.Model, numParallel int, batchMemory uint64, capBytes uint64) int {
+	if f == nil || capBytes == 0 {
+		return 0
+	}
+	reserve := autoFitRuntimeReserve(m, f, batchMemory)
+	if capBytes <= reserve {
+		return 0
+	}
+	safeCap := capBytes - reserve
+	nonKV := predictModelVRAM(m, f, 0, numParallel) + batchMemory
+	if safeCap <= nonKV {
+		return 0
+	}
+	bytesPerTok := llm.ComputeKVBytesPerToken(f, envconfig.KvCacheType())
+	if bytesPerTok == 0 {
+		return 0
+	}
+	rawUint := (safeCap - nonKV) / bytesPerTok
+	if trainCtx := f.KV().ContextLength(); trainCtx > 0 && rawUint > trainCtx {
+		rawUint = trainCtx
+	}
+	if rawUint > math.MaxInt32 {
+		rawUint = math.MaxInt32
+	}
+	rawTokens := int(rawUint)
+	aligned := (rawTokens / llm.PagedKVBlockSize) * llm.PagedKVBlockSize
+	if aligned < llm.PagedKVBlockSize {
+		return 0
+	}
+	return aligned
+}
 
 func (s *Scheduler) resolvePagedKVPoolTokens(numCtx int, f *gguf.Model, gpus []ml.DeviceInfo, kvParallelScale int, completion bool) int {
-	base := effectiveLlamaServerContext(numCtx, f, max(kvParallelScale, 1))
 	if !completion {
-		return base
+		return effectiveLlamaServerContext(numCtx, f, max(kvParallelScale, 1))
 	}
-	base = llm.AlignPagedKVTokens(base)
+	singleCtx := effectiveModelContext(numCtx, f)
+	scaledCtx := effectiveLlamaServerContext(numCtx, f, max(kvParallelScale, 1))
+	// Unified block-paged KV (--kv-unified + Host-RAM L2) dynamically shares one pool across all slots;
+	// scale small per-slot contexts up to at most 64K rather than multiplying 64K * N into 256K+ VRAM bloat.
+	base := llm.AlignPagedKVTokens(min(scaledCtx, max(singleCtx, 65536)))
 	if budget := s.KVVRAMBudget(); budget != "" && f != nil {
 		if budgetBytes, ok := llm.ParseKVVRAMBudgetBytes(budget, gpus); ok && budgetBytes > 0 {
-			if budgeted := llm.ComputePagedKVTokensFromBudget(f, envconfig.KvCacheType(), budgetBytes, effectiveModelContext(numCtx, f)); budgeted > 0 {
+			if budgeted := llm.ComputePagedKVTokensFromBudget(f, envconfig.KvCacheType(), budgetBytes, singleCtx); budgeted > 0 {
 				return budgeted
 			}
 		}
@@ -838,12 +932,13 @@ func (s *Scheduler) canSpawnSingleGPUReplica(req *LlmRequest, systemInfo ml.Syst
 		return false, false
 	}
 	completion := req.model.CheckCapabilities(model.CapabilityCompletion) == nil
-	kvParallelScale := max(int(s.numParallelSetting()), 1)
-	predictedCtx := s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, freeGPUs, kvParallelScale, completion)
-	predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
-	if len(req.model.ProjectorPaths) > 0 && req.model.ProjectorPaths[0] != req.model.ModelPath {
-		predicted += modelFileSize(req.model.ProjectorPaths...)
+	rawParallel := int(s.numParallelSetting())
+	minSlots := max(rawParallel, 1)
+	if !completion {
+		minSlots = 1
 	}
+	predictedCtx := s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, freeGPUs, 1, completion)
+	predicted := predictModelVRAM(req.model, f, predictedCtx, minSlots)
 	gpuOnly := s.gpuOnlyEnabled()
 
 	unusedFree := filterUnusedGPUsForReplica(freeGPUs, occupied)

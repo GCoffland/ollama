@@ -161,6 +161,8 @@ type llamaServerRunner struct {
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
+	fittedNumCtx       int    // C++ --fit gpu-only right-sized KV pool tokens, guarded by memoryMu
+	fittedNumParallel  int    // C++ --fit gpu-only right-sized slot count, guarded by memoryMu
 	status             *StatusWriter
 	options            api.Options
 	modelPath          string
@@ -311,12 +313,105 @@ func ParseKVVRAMBudgetBytes(raw string, gpus []ml.DeviceInfo) (uint64, bool) {
 	return 0, false
 }
 
-// ComputePagedKVTokensFromBudget converts a GPU KV byte budget into a 16-token aligned
-// unified KV pool size based on the model's attention layers, KV heads, head dim, and KV quantization type.
-// Accurately handles both standard transformers and hybrid architectures (e.g. Qwen3.5/Qwen3.8 Gated DeltaNet
-// with per-layer attention.head_count_kv arrays or full_attention_interval, and explicit key/value head lengths).
-func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetBytes uint64, minCtx int) int {
-	if f == nil || budgetBytes == 0 {
+// classifyModelRecurrentLayers returns a per-trunk-layer boolean slice (length == BlockCount())
+// marking which trunk layers use recurrent/linear-attention state instead of a per-token KV cache,
+// matching llama.cpp's hparams.is_recr_impl loading rules (including llama-model-saver's
+// attention.recurrent_layers array/scalar, zero-KV-head layer arrays, full_attention_interval,
+// and qwen35/qwen35moe/qwen3next default interval=4).
+func classifyModelRecurrentLayers(f *gguf.Model) []bool {
+	if f == nil {
+		return nil
+	}
+	layers := int(f.KV().BlockCount())
+	if layers <= 0 {
+		return nil
+	}
+	isRecr := make([]bool, layers)
+
+	recKV := f.KV().KeyValue("attention.recurrent_layers")
+	if recKV.Valid() {
+		if bools := recKV.Bools(); len(bools) > 0 {
+			for i := 0; i < min(len(bools), layers); i++ {
+				isRecr[i] = bools[i]
+			}
+			return isRecr
+		}
+		if uints := recKV.Uints(); len(uints) > 0 {
+			for i := 0; i < min(len(uints), layers); i++ {
+				isRecr[i] = uints[i] != 0
+			}
+			return isRecr
+		}
+		if ints := recKV.Ints(); len(ints) > 0 {
+			for i := 0; i < min(len(ints), layers); i++ {
+				isRecr[i] = ints[i] != 0
+			}
+			return isRecr
+		}
+		if b, ok := recKV.Any().(bool); ok {
+			for i := range isRecr {
+				isRecr[i] = b
+			}
+			return isRecr
+		}
+	}
+
+	if kvArr := f.KV().KeyValue("attention.head_count_kv").Uints(); len(kvArr) > 0 {
+		hasZero := false
+		for i := 0; i < min(len(kvArr), layers); i++ {
+			if kvArr[i] == 0 {
+				hasZero = true
+				isRecr[i] = true
+			}
+		}
+		if hasZero {
+			return isRecr
+		}
+	}
+
+	interval := int(f.KV().Uint("full_attention_interval"))
+	if interval == 0 {
+		switch strings.ToLower(strings.TrimSpace(f.KV().Architecture())) {
+		case "qwen35", "qwen35moe", "qwen3next":
+			interval = 4
+		}
+	}
+	if interval > 1 && layers >= interval {
+		for i := 0; i < layers; i++ {
+			isRecr[i] = (i+1)%interval != 0
+		}
+		return isRecr
+	}
+
+	if f.KV().HeadCountMax() == 0 && (f.KV().Uint("ssm.inner_size") > 0 || f.KV().Uint("wkv.head_size") > 0 || f.KV().Uint("kda.head_dim") > 0) {
+		for i := range isRecr {
+			isRecr[i] = true
+		}
+	}
+	return isRecr
+}
+
+// EffectiveNextNPredictLayers returns the number of built-in Multi-Token Prediction (MTP)
+// draft layers in f, covering both standard nextn_predict_layers metadata and legacy
+// Ollama qwen35/qwen35moe GGUFs that store inline "mtp.*" tensors.
+func EffectiveNextNPredictLayers(f *gguf.Model) uint64 {
+	if f == nil {
+		return 0
+	}
+	if n := f.KV().Uint("nextn_predict_layers"); n > 0 {
+		return n
+	}
+	if hasMTPDraft(f) {
+		return 1
+	}
+	return 0
+}
+
+// ComputeKVBytesPerToken returns the GPU KV-cache bytes consumed per context token across all
+// KV-bearing attention layers (plus any built-in f16 Multi-Token Prediction draft layers),
+// honoring hybrid recurrent/attention architectures and the active KV cache quantization type.
+func ComputeKVBytesPerToken(f *gguf.Model, kvCacheType string) uint64 {
+	if f == nil {
 		return 0
 	}
 	layers := f.KV().BlockCount()
@@ -340,17 +435,23 @@ func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetByt
 		return 0
 	}
 
+	isRecr := classifyModelRecurrentLayers(f)
+
 	var totalLayerKVHeads uint64
 	var maxLayerKVHeads uint64
 	if kvArr := f.KV().KeyValue("attention.head_count_kv").Uints(); len(kvArr) > 0 {
-		for _, h := range kvArr {
-			totalLayerKVHeads += h
+		limit := min(len(kvArr), int(layers))
+		for i := 0; i < limit; i++ {
+			h := kvArr[i]
 			if h > maxLayerKVHeads {
 				maxLayerKVHeads = h
 			}
+			if i < len(isRecr) && isRecr[i] {
+				continue
+			}
+			totalLayerKVHeads += h
 		}
-	}
-	if totalLayerKVHeads == 0 {
+	} else {
 		kvHeads := f.KV().HeadCountKVMin()
 		if kvHeads == 0 {
 			_, kvMax := f.KV().KeyValue("attention.head_count_kv").UintOK()
@@ -362,9 +463,11 @@ func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetByt
 			kvHeads = 1
 		}
 		maxLayerKVHeads = kvHeads
-		attnLayers := layers
-		if interval := f.KV().Uint("full_attention_interval"); interval > 1 && layers >= interval {
-			attnLayers = layers / interval
+		var attnLayers uint64
+		for i := 0; i < int(layers); i++ {
+			if i >= len(isRecr) || !isRecr[i] {
+				attnLayers++
+			}
 		}
 		totalLayerKVHeads = attnLayers * kvHeads
 	}
@@ -392,14 +495,89 @@ func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetByt
 
 	targetBytesPerToken := float64(totalLayerKVHeads*(keyLen+valLen)) * bytesPerElem
 	// Account for built-in Multi-Token Prediction (MTP) draft KV layers (allocated in f16 by ctx_dft) when present.
-	if nextNLayers := f.KV().Uint("nextn_predict_layers"); nextNLayers > 0 {
+	if nextNLayers := EffectiveNextNPredictLayers(f); nextNLayers > 0 {
 		dftKVHeads := maxLayerKVHeads
 		if dftKVHeads == 0 {
 			dftKVHeads = max(totalLayerKVHeads/max(layers, 1), 1)
 		}
 		targetBytesPerToken += float64(nextNLayers*dftKVHeads*(keyLen+valLen)) * 2.0
 	}
-	bytesPerToken := uint64(math.Ceil(targetBytesPerToken))
+	return uint64(math.Ceil(targetBytesPerToken))
+}
+
+// ComputeRecurrentBytesPerSlot estimates the FP32 recurrent/SSM/DeltaNet state buffer bytes
+// allocated per parallel sequence slot (cparams.n_seq_max) across all recurrent layers.
+// Returns 0 for pure-attention transformers.
+func ComputeRecurrentBytesPerSlot(f *gguf.Model) uint64 {
+	if f == nil {
+		return 0
+	}
+	isRecr := classifyModelRecurrentLayers(f)
+	var recurrentLayers uint64
+	for _, r := range isRecr {
+		if r {
+			recurrentLayers++
+		}
+	}
+	if recurrentLayers == 0 {
+		return 0
+	}
+
+	var nEmbdR, nEmbdS uint64
+	switch {
+	case f.KV().Uint("wkv.head_size") > 0:
+		wkvHead := f.KV().Uint("wkv.head_size")
+		shift := max(f.KV().Uint("token_shift_count"), 1)
+		embd := f.KV().EmbeddingLength()
+		nEmbdR = shift * embd
+		nEmbdS = embd * wkvHead
+	case f.KV().Uint("kda.head_dim") > 0:
+		kdaHead := f.KV().Uint("kda.head_dim")
+		dConv := f.KV().Uint("ssm.conv_kernel")
+		convHist := uint64(3)
+		if dConv > 0 {
+			convHist = dConv - 1
+		}
+		nHead := f.KV().HeadCountMax()
+		nEmbdR = 3 * convHist * nHead * kdaHead
+		nEmbdS = kdaHead * kdaHead * nHead
+	case f.KV().Uint("ssm.inner_size") > 0:
+		dInner := f.KV().Uint("ssm.inner_size")
+		dState := f.KV().Uint("ssm.state_size")
+		dConv := f.KV().Uint("ssm.conv_kernel")
+		nGroup := f.KV().Uint("ssm.group_count")
+		dtRank := f.KV().Uint("ssm.time_step_rank")
+		var convCols uint64
+		if dConv > 1 {
+			convCols = dConv - 1
+		}
+		nEmbdR = convCols * (dInner + 2*nGroup*dState)
+		nEmbdS = dState * dInner
+		// When built-in MTP speculative decoding is active (default draft n_max=4 => n_pend=5),
+		// llama_memory_recurrent allocates rs_replay pending conv columns plus spk/spv/spgb per slot.
+		if EffectiveNextNPredictLayers(f) > 0 {
+			const nPend = uint64(5)
+			nEmbdR += nPend * (dInner + 2*nGroup*dState)
+			nEmbdS += nPend*(nGroup*dState) + nPend*dInner + 2*nPend*dtRank
+		}
+	case f.KV().Uint("shortconv.l_cache") > 1:
+		nEmbdR = f.KV().EmbeddingLength() * (f.KV().Uint("shortconv.l_cache") - 1)
+	}
+	if nEmbdR+nEmbdS == 0 {
+		return 0
+	}
+	return recurrentLayers * (nEmbdR + nEmbdS) * 4
+}
+
+// ComputePagedKVTokensFromBudget converts a GPU KV byte budget into a 16-token aligned
+// unified KV pool size based on the model's attention layers, KV heads, head dim, and KV quantization type.
+// Accurately handles both standard transformers and hybrid architectures (e.g. Qwen3.5/Qwen3.8 Gated DeltaNet
+// with per-layer attention.head_count_kv arrays or full_attention_interval, and explicit key/value head lengths).
+func ComputePagedKVTokensFromBudget(f *gguf.Model, kvCacheType string, budgetBytes uint64, minCtx int) int {
+	if f == nil || budgetBytes == 0 {
+		return 0
+	}
+	bytesPerToken := ComputeKVBytesPerToken(f, kvCacheType)
 	if bytesPerToken == 0 {
 		return 0
 	}
@@ -583,7 +761,25 @@ func contextShiftPromptLimit(numCtx, numKeep int) int {
 }
 
 func (s *llamaServerRunner) ContextLength() int {
+	s.memoryMu.RLock()
+	fitted := s.fittedNumCtx
+	s.memoryMu.RUnlock()
+	if fitted > 0 && (s.options.NumCtx <= 0 || fitted < s.options.NumCtx) {
+		return fitted
+	}
 	return s.options.NumCtx
+}
+
+func (s *llamaServerRunner) FittedKVPoolTokens() int {
+	s.memoryMu.RLock()
+	defer s.memoryMu.RUnlock()
+	return s.fittedNumCtx
+}
+
+func (s *llamaServerRunner) FittedParallel() int {
+	s.memoryMu.RLock()
+	defer s.memoryMu.RUnlock()
+	return s.fittedNumParallel
 }
 
 // FetchKVPagedStats queries live block-paged KV + RadixTree telemetry from llama-server's /props endpoint.
@@ -963,11 +1159,27 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 	return params
 }
 
+func appendGPUOnlyFitArgs(params []string, launch llamaServerLaunchConfig) []string {
+	params = append(params, "--fit", "gpu-only")
+	_, hasExtraEnv := launch.extraEnvs[llamaArgFitTargetEnv]
+	envVal, hasOSEnv := os.LookupEnv(llamaArgFitTargetEnv)
+	if !hasExtraEnv && (!hasOSEnv || strings.TrimSpace(envVal) == "") {
+		params = append(params, "--fit-target", strconv.Itoa(DefaultGPUOnlyFitTargetMiB))
+	}
+	if launch.config.FitMinCtx > 0 {
+		params = append(params, "--fit-ctx", strconv.Itoa(launch.config.FitMinCtx))
+	}
+	if launch.config.FitMinSlots > 0 {
+		params = append(params, "--fit-min-slots", strconv.Itoa(launch.config.FitMinSlots))
+	}
+	return params
+}
+
 func appendGPUOffloadArgs(params []string, launch llamaServerLaunchConfig) []string {
 	if launch.opts.NumGPU > 0 {
 		params = append(params, "-ngl", strconv.Itoa(launch.opts.NumGPU))
 		if launch.config.GPUOnly {
-			params = append(params, "--fit", "off")
+			params = appendGPUOnlyFitArgs(params, launch)
 		}
 		return params
 	}
@@ -975,7 +1187,8 @@ func appendGPUOffloadArgs(params []string, launch llamaServerLaunchConfig) []str
 		return append(params, "-ngl", "0")
 	}
 	if launch.config.GPUOnly {
-		return append(params, "-ngl", "all", "--fit", "off")
+		params = append(params, "-ngl", "all")
+		return appendGPUOnlyFitArgs(params, launch)
 	}
 	return params
 }
@@ -1175,9 +1388,7 @@ func appendSplitModeArgs(params []string, launch llamaServerLaunchConfig) []stri
 		if !slices.Contains(params, "-ngl") {
 			params = append(params, "-ngl", "all")
 		}
-		if !slices.Contains(params, "--fit") {
-			params = append(params, "--fit", "off")
-		}
+		params = ensureCLIArgValue(params, "--fit", "off")
 		return append(params, "--split-mode", "tensor")
 	case "layer":
 		return append(params, "--split-mode", "layer")
@@ -1287,6 +1498,11 @@ func (launch llamaServerLaunchConfig) applyHostKVCacheEnvs(base map[string]strin
 
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	baseEnvs := launch.applyHostKVCacheEnvs(launch.extraEnvs)
+	if launch.config.GPUOnly {
+		// server-context.cpp natively measures mmproj memory via mtmd_get_memory_usage()
+		// and adds it directly to fit_params_target when --fit gpu-only is active.
+		return baseEnvs
+	}
 	pad, ok := launch.mmprojFitTargetMiB()
 	if !ok {
 		return baseEnvs
@@ -1669,6 +1885,9 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 		_ = s.stopProcess()
 		return nil, err
 	}
+	if fp := s.FittedParallel(); fp > 0 && fp < max(s.launch.numParallel, 1) {
+		s.sem = semaphore.NewWeighted(int64(fp))
+	}
 
 	// Verify that buffer size parsing captured GPU allocations.
 	// If parsing failed (e.g., llama-server log format changed), warn so the
@@ -1771,6 +1990,13 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memCPUMappedModel = 0
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
+	s.fittedNumCtx = 0
+	s.fittedNumParallel = 0
+	if s.output != nil {
+		clear(s.output.buffers)
+		s.output.pendingLine = nil
+		s.output.inSpeculativeInit = false
+	}
 	for k := range s.vramByDevice {
 		delete(s.vramByDevice, k)
 	}
@@ -3460,25 +3686,45 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	return total, vram
 }
 
-// PredictServerVRAM estimates VRAM usage for a model without spawning llama-server.
-// Uses model file size as a proxy for weights plus a rough KV cache estimate.
-// This is intentionally conservative — it overestimates to avoid VRAM contention.
+// PredictServerVRAM estimates VRAM usage for a model without spawning llama-server,
+// honoring hybrid recurrent/attention architectures and the active KV cache quantization type.
 func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
+	return PredictServerVRAMForParallel(modelPath, f, numCtx, 1)
+}
+
+// cpuResidentInputWeightBytes returns the byte size of input embedding tensors that
+// llama.cpp permanently pins to CPU RAM (llama-model.cpp: pimpl->dev_input = { cpu_dev, ... })
+// and does not duplicate onto GPU dev_output (i.e., when a dedicated output.weight or cls.weight exists).
+func cpuResidentInputWeightBytes(f *gguf.Model) uint64 {
+	if f == nil {
+		return 0
+	}
+	tensors := f.Tensors()
+	hasDedicatedOutput := len(tensors.Items("output.weight")) > 0 || len(tensors.Items("cls.weight")) > 0
+	if !hasDedicatedOutput {
+		return 0
+	}
+	return tensors.Size("token_embd.weight", "per_layer_token_embd.weight")
+}
+
+// PredictServerVRAMForParallel estimates VRAM usage for a model with unified KV pool size numCtx
+// and numParallel concurrent sequence slots (accounting for per-slot FP32 recurrent state buffers
+// on hybrid/SSM/DeltaNet architectures while keeping pure-attention unified KV slot-invariant).
+func PredictServerVRAMForParallel(modelPath string, f *gguf.Model, numCtx int, numParallel int) uint64 {
 	weights := modelFileSize(modelPath, f)
-
-	// KV cache: 2 (K+V) * layers * kv_heads * head_dim * context * 2 bytes (f16)
-	layers := f.KV().BlockCount()
-	kvHeads := f.KV().HeadCountKVMin()
-	if kvHeads == 0 {
-		kvHeads = 1
+	if f == nil {
+		return weights
 	}
-	headDim := uint64(0)
-	if f.KV().HeadCountMax() > 0 {
-		headDim = f.KV().EmbeddingLength() / f.KV().HeadCountMax()
+	if cpuInput := cpuResidentInputWeightBytes(f); cpuInput > 0 && weights > cpuInput {
+		weights -= cpuInput
 	}
-	kvCache := 2 * layers * kvHeads * headDim * uint64(numCtx) * 2
-
-	return weights + kvCache
+	var kvCache uint64
+	if numCtx > 0 {
+		kvCache = ComputeKVBytesPerToken(f, envconfig.KvCacheType()) * uint64(numCtx)
+	}
+	slots := uint64(max(numParallel, 1))
+	recurrent := ComputeRecurrentBytesPerSlot(f) * slots
+	return weights + kvCache + recurrent
 }
 
 // memoryParsingWriter wraps an io.Writer and parses llama-server log output
@@ -3497,9 +3743,11 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
 //	init_rotation:         CUDA0 rotation buffer size =    23.04 MiB
 //	main: CUDA0 h_nextn buffer size =    32.00 MiB  (b12257: emitted as h_nextn_dev_alloc: MTL0 ... = 16.01 MiB)
 type memoryParsingWriter struct {
-	inner   io.Writer
-	runner  *llamaServerRunner
-	buffers map[memoryBufferKey]memoryBuffer
+	inner             io.Writer
+	runner            *llamaServerRunner
+	buffers           map[memoryBufferKey]memoryBuffer
+	pendingLine       []byte
+	inSpeculativeInit bool
 }
 
 type memoryBufferKey struct {
@@ -3526,6 +3774,7 @@ var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
+	gpuOnlyFittedRegex        = regexp.MustCompile(`common_fit_gpu_only:\s+fitted\s+n_ctx\s*=\s*(\d+),\s*n_slots\s*=\s*(\d+)`)
 )
 
 func parseMetaBackendDevices(name string) ([]string, bool) {
@@ -3581,8 +3830,8 @@ func deviceName(backendName string) string {
 }
 
 func (w *memoryParsingWriter) Write(b []byte) (int, error) {
-	if w.runner != nil {
-		if len(b) > 0 && w.runner.loadTracking.Load() {
+	if w.runner != nil && len(b) > 0 {
+		if w.runner.loadTracking.Load() {
 			w.runner.noteLoadActivity(time.Now())
 		}
 
@@ -3590,43 +3839,91 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 			w.runner.memoryMu.Lock()
 			defer w.runner.memoryMu.Unlock()
 
-			if match := deviceFreeRegex.FindSubmatch(b); match != nil {
-				devName := string(match[1])
-				if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
-					w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
+			w.pendingLine = append(w.pendingLine, b...)
+			for {
+				nl := bytes.IndexByte(w.pendingLine, '\n')
+				if nl < 0 {
+					break
 				}
+				line := w.pendingLine[:nl]
+				w.parseLogLineLocked(line)
+				w.pendingLine = w.pendingLine[nl+1:]
 			}
-			for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
-				loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
-				total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
-				if loadedErr == nil && totalErr == nil {
-					w.runner.gpuLayers = loaded
-					w.runner.totalLayers = total
-				}
-			}
-			for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
-				overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
-				if err == nil && overflowing > 0 {
-					w.runner.gpuLayerOverflow += int(overflowing)
-				}
-			}
-			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
-				backendName := string(match[2])
-				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
-					if w.buffers == nil {
-						w.buffers = make(map[memoryBufferKey]memoryBuffer)
-					}
-					w.buffers[memoryBufferKey{
-						component: string(match[1]),
-						backend:   backendName,
-						kind:      string(match[3]),
-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-					w.updateRunnerMemoryLocked()
-				}
+			if len(w.pendingLine) == 0 && cap(w.pendingLine) > 4096 {
+				w.pendingLine = nil
 			}
 		}()
 	}
 	return w.inner.Write(b)
+}
+
+func (w *memoryParsingWriter) parseLogLineLocked(line []byte) {
+	if bytes.Contains(line, []byte("common_speculative_init_result: loading draft model")) ||
+		bytes.Contains(line, []byte("common_speculative_init_result: creating MTP draft context")) ||
+		bytes.Contains(line, []byte("adding speculative implementation")) {
+		w.inSpeculativeInit = true
+	} else if bytes.Contains(line, []byte("mtmd_model:")) ||
+		bytes.Contains(line, []byte("alloc_compute_meta:")) ||
+		bytes.Contains(line, []byte("loaded multimodal model")) ||
+		bytes.Contains(line, []byte("initializing, n_slots =")) ||
+		bytes.Contains(line, []byte("speculative decoding context initialized")) ||
+		bytes.Contains(line, []byte("failed to create MTP context")) ||
+		bytes.Contains(line, []byte("failed to load draft model")) {
+		w.inSpeculativeInit = false
+	} else if !w.inSpeculativeInit && bytes.Contains(line, []byte("llama_model_loader: loaded meta data")) {
+		for k := range w.buffers {
+			if strings.HasPrefix(k.component, "spec_") {
+				delete(w.buffers, k)
+			}
+		}
+	}
+
+	if match := deviceFreeRegex.FindSubmatch(line); match != nil {
+		devName := string(match[1])
+		if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
+			w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
+		}
+	}
+	for _, match := range offloadedLayersRegex.FindAllSubmatch(line, -1) {
+		loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
+		total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
+		if loadedErr == nil && totalErr == nil {
+			w.runner.gpuLayers = loaded
+			w.runner.totalLayers = total
+		}
+	}
+	for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(line, -1) {
+		overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
+		if err == nil && overflowing > 0 {
+			w.runner.gpuLayerOverflow += int(overflowing)
+		}
+	}
+	if match := gpuOnlyFittedRegex.FindSubmatch(line); match != nil {
+		if fittedCtx, err := strconv.Atoi(string(match[1])); err == nil && fittedCtx > 0 {
+			w.runner.fittedNumCtx = fittedCtx
+		}
+		if fittedSlots, err := strconv.Atoi(string(match[2])); err == nil && fittedSlots > 0 {
+			w.runner.fittedNumParallel = fittedSlots
+		}
+	}
+	for _, match := range bufferSizeRegex.FindAllSubmatch(line, -1) {
+		component := string(match[1])
+		if w.inSpeculativeInit {
+			component = "spec_" + component
+		}
+		backendName := string(match[2])
+		if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
+			if w.buffers == nil {
+				w.buffers = make(map[memoryBufferKey]memoryBuffer)
+			}
+			w.buffers[memoryBufferKey{
+				component: component,
+				backend:   backendName,
+				kind:      string(match[3]),
+			}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+			w.updateRunnerMemoryLocked()
+		}
+	}
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {

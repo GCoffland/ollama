@@ -2799,3 +2799,536 @@ func TestSchedGPUOnlyIdleEvictionAndContention503(t *testing.T) {
 		require.Contains(t, msg, "available GPU VRAM")
 	})
 }
+
+func TestSchedGPUOnlyHybridQ8FitsAndCapsAutoParallelAndPagedPool(t *testing.T) {
+	createHybridModelWithSize := func(t *testing.T, name string, byteSize uint64) *Model {
+		t.Helper()
+		p, _ := createBinFile(t, gguftest.KV{
+			"general.architecture":           "qwen35",
+			"qwen35.context_length":          uint32(262144),
+			"qwen35.embedding_length":        uint32(5120),
+			"qwen35.block_count":             uint32(64),
+			"qwen35.attention.head_count":    uint32(24),
+			"qwen35.attention.head_count_kv": uint32(4),
+			"qwen35.attention.key_length":    uint32(256),
+			"qwen35.attention.value_length":  uint32(256),
+			"qwen35.full_attention_interval": uint32(4),
+			"qwen35.nextn_predict_layers":    uint32(1),
+			"qwen35.ssm.conv_kernel":         uint32(4),
+			"qwen35.ssm.inner_size":          uint32(8192),
+			"qwen35.ssm.state_size":          uint32(128),
+			"qwen35.ssm.group_count":         uint32(16),
+			"tokenizer.ggml.tokens":          []string{" "},
+			"tokenizer.ggml.scores":          []float32{0},
+			"tokenizer.ggml.token_type":      []int32{0},
+		}, []*gguftest.Tensor{
+			{Name: "blk.0.attn.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+			{Name: "output.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		})
+		require.NoError(t, os.Truncate(p, int64(byteSize)))
+		return &Model{
+			Name:      name,
+			ShortName: name,
+			ModelPath: p,
+			Config:    model.ConfigV2{Capabilities: []string{"completion"}},
+		}
+	}
+
+	gpus := []ml.DeviceInfo{{
+		DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
+		Name:        "ROCm0",
+		TotalMemory: 34_342_961_152, // 32 GiB physical (~31.54 GiB usable after reserve)
+		FreeMemory:  34_301_018_112, // ~31.50 GiB free usable
+	}}
+	sysInfo := ml.SystemInfo{TotalMemory: 64 * format.GibiByte, FreeMemory: 64 * format.GibiByte}
+
+	t.Run("28.13 GiB hybrid Q8_0 + MTP model at explicit 64K context fits 32 GiB GPU and auto-caps recurrent slots", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+		t.Setenv("OLLAMA_NUM_PARALLEL", "0")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		s := InitScheduler(ctx)
+		m := createHybridModelWithSize(t, "hybrid-q8-64k", 30_201_577_088)
+
+		var gotParallel int
+		var gotPoolTokens int
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			gotParallel = numParallel
+			gotPoolTokens = cfg.KVPoolTokens
+			return &mockLlm{modelPath: modelPath}, nil
+		}
+
+		opts := api.DefaultOptions()
+		opts.NumCtx = 65536
+		req := &LlmRequest{
+			ctx:        ctx,
+			model:      m,
+			opts:       opts,
+			numCtxAuto: false,
+			successCh:  make(chan *runnerRef, 1),
+			errCh:      make(chan error, 1),
+		}
+		needEvict := s.load(req, sysInfo, gpus, false)
+		require.False(t, needEvict)
+		select {
+		case err := <-req.errCh:
+			t.Fatalf("expected hybrid Q8_0 64K load to succeed on 32 GiB GPU, got error: %v", err)
+		case r := <-req.successCh:
+			require.NotNil(t, r)
+		}
+		require.Equal(t, 65536, gotPoolTokens)
+		// 16 recurrent slots (~3.11 GiB) would overflow 31.5 GiB; auto-parallel must cap slots into [1, 3].
+		require.GreaterOrEqual(t, gotParallel, 1)
+		require.LessOrEqual(t, gotParallel, 3)
+	})
+
+	t.Run("explicit OLLAMA_NUM_PARALLEL=4 with explicit 64K context right-sizes shared paged KV pool instead of failing 507", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+		t.Setenv("OLLAMA_NUM_PARALLEL", "4")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		s := InitScheduler(ctx)
+		m := createHybridModelWithSize(t, "hybrid-q8-np4", 30_201_577_088)
+
+		var gotParallel int
+		var gotPoolTokens int
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			gotParallel = numParallel
+			gotPoolTokens = cfg.KVPoolTokens
+			return &mockLlm{modelPath: modelPath}, nil
+		}
+
+		opts := api.DefaultOptions()
+		opts.NumCtx = 65536
+		req := &LlmRequest{
+			ctx:        ctx,
+			model:      m,
+			opts:       opts,
+			numCtxAuto: false,
+			successCh:  make(chan *runnerRef, 1),
+			errCh:      make(chan error, 1),
+		}
+		needEvict := s.load(req, sysInfo, gpus, false)
+		require.False(t, needEvict)
+		select {
+		case err := <-req.errCh:
+			t.Fatalf("expected OLLAMA_NUM_PARALLEL=4 unified paged KV load to right-size pool and succeed, got: %v", err)
+		case r := <-req.successCh:
+			require.NotNil(t, r)
+		}
+		require.Equal(t, 4, gotParallel)
+		require.GreaterOrEqual(t, gotPoolTokens, 65536)
+		require.LessOrEqual(t, gotPoolTokens, 75000)
+		require.Zero(t, gotPoolTokens%llm.PagedKVBlockSize)
+	})
+
+	t.Run("automatic num_ctx fine-grains paged KV pool to exact 16-token VRAM headroom", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+		t.Setenv("OLLAMA_NUM_PARALLEL", "0")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		s := InitScheduler(ctx)
+		// ~29.24 GiB weights: after 1 recurrent slot + runtime/MTP scratch reserve, ~1.39 GiB remains for KV (~35,632 tokens: < 65536, > 32768)
+		m := createHybridModelWithSize(t, "hybrid-tight-auto", 31_400_000_000)
+
+		var gotPoolTokens int
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			gotPoolTokens = cfg.KVPoolTokens
+			return &mockLlm{modelPath: modelPath}, nil
+		}
+
+		opts := api.DefaultOptions()
+		opts.NumCtx = 65536
+		req := &LlmRequest{
+			ctx:        ctx,
+			model:      m,
+			opts:       opts,
+			numCtxAuto: true,
+			successCh:  make(chan *runnerRef, 1),
+			errCh:      make(chan error, 1),
+		}
+		needEvict := s.load(req, sysInfo, gpus, false)
+		require.False(t, needEvict)
+		select {
+		case err := <-req.errCh:
+			t.Fatalf("expected auto num_ctx load to fit remaining VRAM, got: %v", err)
+		case r := <-req.successCh:
+			require.NotNil(t, r)
+		}
+		require.Greater(t, gotPoolTokens, 32768, "must utilize remaining VRAM above power-of-two 32768 cliff")
+		require.Less(t, gotPoolTokens, 65536)
+		require.Zero(t, gotPoolTokens%llm.PagedKVBlockSize)
+	})
+
+	t.Run("multimodal + MTP hybrid Q8_0 model preserves runtime scratch reserve instead of inflating to 4 slots / 82432 ctx", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+
+		pText, _ := createBinFile(t, gguftest.KV{
+			"general.architecture":               "qwen35",
+			"qwen35.context_length":              uint32(262144),
+			"qwen35.embedding_length":            uint32(5120),
+			"qwen35.block_count":                 uint32(64),
+			"qwen35.attention.head_count":        uint32(24),
+			"qwen35.attention.head_count_kv":     uint32(4),
+			"qwen35.attention.key_length":        uint32(256),
+			"qwen35.attention.value_length":      uint32(256),
+			"qwen35.full_attention_interval":     uint32(4),
+			"qwen35.nextn_predict_layers":        uint32(1),
+			"qwen35.ssm.conv_kernel":             uint32(4),
+			"qwen35.ssm.inner_size":              uint32(4096),
+			"qwen35.ssm.state_size":              uint32(128),
+			"qwen35.ssm.group_count":             uint32(16),
+			"qwen35.ssm.time_step_rank":          uint32(32),
+			"tokenizer.ggml.tokens":              []string{" "},
+			"tokenizer.ggml.scores":              []float32{0},
+			"tokenizer.ggml.token_type":          []int32{0},
+		}, []*gguftest.Tensor{
+			{Name: "blk.0.attn.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+			{Name: "output.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		})
+		require.NoError(t, os.Truncate(pText, 29_270_388_000))
+
+		fProj, err := os.CreateTemp(t.TempDir(), "mmproj*.gguf")
+		require.NoError(t, err)
+		pProj := fProj.Name()
+		_, err = fProj.Write([]byte("mmproj"))
+		require.NoError(t, err)
+		require.NoError(t, fProj.Close())
+		require.NoError(t, os.Truncate(pProj, 931_189_088)) // 888 MiB vision projector
+
+		mmModel := &Model{
+			Name:           "hybrid-vl-mtp-q8",
+			ShortName:      "hybrid-vl-mtp-q8",
+			ModelPath:      pText,
+			ProjectorPaths: []string{pProj},
+			Config:         model.ConfigV2{Capabilities: []string{"completion", "vision"}},
+		}
+
+		// 1. Auto parallel (OLLAMA_NUM_PARALLEL=0): must keep n_slots=1 and monotonic slot capping
+		// rather than dropping the scratch cushion and packing 4 slots into the last ~900 MiB.
+		t.Setenv("OLLAMA_NUM_PARALLEL", "0")
+		ctx1, cancel1 := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel1()
+		s1 := InitScheduler(ctx1)
+		var gotParallelAuto, gotPoolAuto int
+		s1.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			gotParallelAuto = numParallel
+			gotPoolAuto = cfg.KVPoolTokens
+			return &mockLlm{modelPath: modelPath}, nil
+		}
+		opts1 := api.DefaultOptions()
+		opts1.NumCtx = 65536
+		req1 := &LlmRequest{
+			ctx:        ctx1,
+			model:      mmModel,
+			opts:       opts1,
+			numCtxAuto: false,
+			successCh:  make(chan *runnerRef, 1),
+			errCh:      make(chan error, 1),
+		}
+		require.False(t, s1.load(req1, sysInfo, gpus, false))
+		select {
+		case err := <-req1.errCh:
+			t.Fatalf("expected multimodal+MTP Q8_0 load to succeed, got: %v", err)
+		case r := <-req1.successCh:
+			require.NotNil(t, r)
+		}
+		require.Equal(t, 1, gotParallelAuto, "must preserve runtime scratch/vision/MTP headroom instead of dropping cushion to 4 slots")
+		require.Equal(t, 65536, gotPoolAuto)
+
+		// 2. Explicit OLLAMA_NUM_PARALLEL=4: must clamp unified KV pool to 65536 instead of inflating to 82432
+		// and starving ggml_cuda_pool_leg + mtmd + MTP compute buffers at runtime.
+		t.Setenv("OLLAMA_NUM_PARALLEL", "4")
+		ctx2, cancel2 := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel2()
+		s2 := InitScheduler(ctx2)
+		var gotParallel4, gotPool4 int
+		s2.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			gotParallel4 = numParallel
+			gotPool4 = cfg.KVPoolTokens
+			return &mockLlm{modelPath: modelPath}, nil
+		}
+		opts2 := api.DefaultOptions()
+		opts2.NumCtx = 65536
+		req2 := &LlmRequest{
+			ctx:        ctx2,
+			model:      mmModel,
+			opts:       opts2,
+			numCtxAuto: false,
+			successCh:  make(chan *runnerRef, 1),
+			errCh:      make(chan error, 1),
+		}
+		require.False(t, s2.load(req2, sysInfo, gpus, false))
+		select {
+		case err := <-req2.errCh:
+			t.Fatalf("expected OLLAMA_NUM_PARALLEL=4 load to clamp to 65536 and succeed, got: %v", err)
+		case r := <-req2.successCh:
+			require.NotNil(t, r)
+		}
+		require.Equal(t, 4, gotParallel4)
+		require.Equal(t, 65536, gotPool4, "must clamp to 65536 rather than packing 82432 tokens and leaving 0 B for runtime compute scratch")
+	})
+
+	t.Run("numCtxAuto is monotonically non-increasing across reserve and 4096 floor and placeFree<placeTotal preserves reserve", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		t.Setenv("OLLAMA_KV_CACHE_TYPE", "q4_0")
+		t.Setenv("OLLAMA_NUM_PARALLEL", "0")
+
+		// Small-KV hybrid+MTP model (~20.25 KiB/tok at q4_0 + f16 MTP => 28672 * bytesPerTok ~= 567 MiB < 768 MiB reserve).
+		mSmallKV := createHybridModelWithSize(t, "hybrid-monotonic-q4", 30_000_000_000)
+
+		freeSteps := []uint64{
+			34_300_000_000,
+			32_200_000_000,
+			31_800_000_000,
+			31_600_000_000,
+			31_520_000_000,
+			31_480_000_000, // crosses below reserve + 4096*bytesPerTok while 32768*bytesPerTok still fits raw capBytes
+			31_400_000_000,
+		}
+
+		prevTokens := 1 << 30
+		for _, freeBytes := range freeSteps {
+			ctxStep, cancelStep := context.WithTimeout(t.Context(), 2*time.Second)
+			sStep := InitScheduler(ctxStep)
+			var gotTokens int
+			sStep.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+				gotTokens = cfg.KVPoolTokens
+				return &mockLlm{modelPath: modelPath}, nil
+			}
+			stepGPU := []ml.DeviceInfo{{
+				DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
+				Name:        "ROCm0",
+				TotalMemory: freeBytes,
+				FreeMemory:  freeBytes,
+			}}
+			optsStep := api.DefaultOptions()
+			optsStep.NumCtx = 65536
+			reqStep := &LlmRequest{
+				ctx:        ctxStep,
+				model:      mSmallKV,
+				opts:       optsStep,
+				numCtxAuto: true,
+				successCh:  make(chan *runnerRef, 1),
+				errCh:      make(chan error, 1),
+			}
+			require.False(t, sStep.load(reqStep, sysInfo, stepGPU, false))
+			select {
+			case err := <-reqStep.errCh:
+				cancelStep()
+				t.Fatalf("freeBytes=%d load failed unexpectedly: %v", freeBytes, err)
+			case <-reqStep.successCh:
+			}
+			cancelStep()
+
+			require.LessOrEqual(t, gotTokens, prevTokens, "KV pool tokens jumped UP as VRAM decreased at freeBytes=%d (prev=%d, cur=%d)", freeBytes, prevTokens, gotTokens)
+			require.GreaterOrEqual(t, gotTokens, 4096)
+			prevTokens = gotTokens
+		}
+		require.Equal(t, 4096, prevTokens, "tightest step must clamp monotonically to the 4096 auto-context floor")
+
+		// Also verify placeFree < placeTotal when placeFree - reserve < predictedForLoad <= placeFree with OLLAMA_NUM_PARALLEL=4.
+		t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+		t.Setenv("OLLAMA_NUM_PARALLEL", "4")
+		mNP4 := createHybridModelWithSize(t, "hybrid-partial-free", 29_500_000_000)
+		partialGPUs := []ml.DeviceInfo{{
+			DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
+			Name:        "ROCm0",
+			TotalMemory: 34_342_961_152, // placeTotal ~= 33.86 GB (allows ~78K pool after reserve)
+			FreeMemory:  32_800_000_000, // placeFree  ~= 32.32 GB (predictedForLoad from placeTotal <= placeFree, but > placeFree - reserve!)
+		}}
+		ctxP, cancelP := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancelP()
+		sP := InitScheduler(ctxP)
+		var gotPartialPool int
+		sP.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			gotPartialPool = cfg.KVPoolTokens
+			return &mockLlm{modelPath: modelPath}, nil
+		}
+		optsP := api.DefaultOptions()
+		optsP.NumCtx = 32768
+		reqP := &LlmRequest{
+			ctx:        ctxP,
+			model:      mNP4,
+			opts:       optsP,
+			numCtxAuto: false,
+			successCh:  make(chan *runnerRef, 1),
+			errCh:      make(chan error, 1),
+		}
+		require.False(t, sP.load(reqP, sysInfo, partialGPUs, false))
+		select {
+		case err := <-reqP.errCh:
+			t.Fatalf("partial free VRAM load failed: %v", err)
+		case <-reqP.successCh:
+		}
+		// Must right-size multi-slot pool against placeFree - reserve (~32768), NOT leave placeTotal's ~65K+ pool starving placeFree's scratch reserve.
+		require.Equal(t, 32768, gotPartialPool)
+	})
+}
+
+func TestSchedGPUOnly8BitHybridVisionMTPAnd4BitNo256KBloat(t *testing.T) {
+	createHybridVisionMTPModel := func(t *testing.T, name string, trunkBytes uint64, projBytes uint64) *Model {
+		t.Helper()
+		p, _ := createBinFile(t, gguftest.KV{
+			"general.architecture":                      "qwen35",
+			"qwen35.context_length":                     uint32(262144),
+			"qwen35.embedding_length":                   uint32(5120),
+			"qwen35.block_count":                        uint32(64),
+			"qwen35.nextn_predict_layers":               uint32(1),
+			"qwen35.full_attention_interval":            uint32(4),
+			"qwen35.attention.head_count":               uint32(24),
+			"qwen35.attention.head_count_kv":            uint32(4),
+			"qwen35.attention.key_length":               uint32(256),
+			"qwen35.attention.value_length":             uint32(256),
+			"qwen35.ssm.conv_kernel":                    uint32(4),
+			"qwen35.ssm.inner_size":                     uint32(6144),
+			"qwen35.ssm.state_size":                     uint32(128),
+			"qwen35.ssm.time_step_rank":                 uint32(48),
+			"qwen35.ssm.group_count":                    uint32(16),
+			"qwen35.attention.layer_norm_rms_epsilon":   float32(1e-6),
+			"tokenizer.ggml.model":                      "gpt2",
+			"tokenizer.ggml.tokens":                     []string{"a", "b"},
+			"tokenizer.ggml.scores":                     []float32{0, 0},
+			"tokenizer.ggml.token_type":                 []int32{1, 1},
+		}, []*gguftest.Tensor{
+			{Name: "blk.0.attn.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+			{Name: "output.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		})
+		require.NoError(t, os.Truncate(p, int64(trunkBytes)))
+
+		projFile, err := os.CreateTemp(t.TempDir(), "mmproj-*.gguf")
+		require.NoError(t, err)
+		projPath := projFile.Name()
+		require.NoError(t, projFile.Close())
+		require.NoError(t, os.Truncate(projPath, int64(projBytes)))
+
+		return &Model{
+			Name:           name,
+			ShortName:      name,
+			ModelPath:      p,
+			ProjectorPaths: []string{projPath},
+			Config:         model.ConfigV2{Capabilities: []string{"completion", "vision"}},
+		}
+	}
+
+	mi100 := []ml.DeviceInfo{{
+		DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
+		Name:        "ROCm0",
+		TotalMemory: 34_342_961_152, // 32 GiB MI100 (~31.54 GiB usable)
+		FreeMemory:  34_301_018_112, // ~31.50 GiB free usable
+	}}
+	sysInfo := ml.SystemInfo{TotalMemory: 128 * format.GibiByte, FreeMemory: 120 * format.GibiByte}
+
+	t.Run("8-bit 27B hybrid + vision mmproj + MTP loads with OLLAMA_NUM_PARALLEL=4 and OLLAMA_CONTEXT_LENGTH=65536", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+		t.Setenv("OLLAMA_NUM_PARALLEL", "4")
+		t.Setenv("OLLAMA_CONTEXT_LENGTH", "65536")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		s := InitScheduler(ctx)
+		// ~29.2 GB GPU trunk weights + ~931 MB mmproj (~30.13 GB before KV/RS/compute, so 4 slots + 64K overflows 31.5 GiB MI100!)
+		m8 := createHybridVisionMTPModel(t, "qwen38-27b-q8", 29_200_000_000, 931_135_488)
+
+		var gotParallel int
+		var gotPoolTokens int
+		var gotCfg llm.LlamaServerConfig
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			gotParallel = numParallel
+			gotPoolTokens = cfg.KVPoolTokens
+			gotCfg = cfg
+			return &mockLlm{modelPath: modelPath}, nil
+		}
+
+		srv := &Server{}
+		opts, err := srv.modelOptions(m8, nil)
+		require.NoError(t, err)
+		numCtxAuto := usesAutomaticNumCtx(m8, nil)
+		numCtxFromEnv := usesEnvDefaultNumCtx(m8, nil)
+
+		req := &LlmRequest{
+			ctx:           ctx,
+			model:         m8,
+			opts:          opts,
+			numCtxAuto:    numCtxAuto,
+			numCtxFromEnv: numCtxFromEnv,
+			numBatchAuto:  true,
+			successCh:     make(chan *runnerRef, 1),
+			errCh:         make(chan error, 1),
+		}
+		require.False(t, s.load(req, sysInfo, mi100, true))
+		select {
+		case err := <-req.errCh:
+			t.Fatalf("8-bit hybrid + vision + MTP model failed to load on 32 GiB MI100: %v", err)
+		case <-req.successCh:
+		}
+		// Must step recurrent slots down from OLLAMA_NUM_PARALLEL=4 and allow C++ --fit gpu-only to right-size down to 4096 / 1 slot
+		require.Less(t, gotParallel, 4)
+		require.GreaterOrEqual(t, gotParallel, 1)
+		require.Equal(t, 4096, gotCfg.FitMinCtx)
+		require.Equal(t, 1, gotCfg.FitMinSlots)
+		require.GreaterOrEqual(t, gotPoolTokens, 32768)
+		require.LessOrEqual(t, gotPoolTokens, 65536)
+	})
+
+	t.Run("4-bit 27B hybrid + vision + MTP with OLLAMA_NUM_PARALLEL=4 and 64K context does not 4x bloat KV pool to 256K", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+		t.Setenv("OLLAMA_NUM_PARALLEL", "4")
+		t.Setenv("OLLAMA_CONTEXT_LENGTH", "65536")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		s := InitScheduler(ctx)
+		m4 := createHybridVisionMTPModel(t, "qwen38-27b-q4", 17_500_000_000, 931_135_488)
+
+		var gotPoolTokens int
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			gotPoolTokens = cfg.KVPoolTokens
+			return &mockLlm{modelPath: modelPath}, nil
+		}
+
+		srv := &Server{}
+		opts, err := srv.modelOptions(m4, nil)
+		require.NoError(t, err)
+		req := &LlmRequest{
+			ctx:           ctx,
+			model:         m4,
+			opts:          opts,
+			numCtxAuto:    usesAutomaticNumCtx(m4, nil),
+			numCtxFromEnv: usesEnvDefaultNumCtx(m4, nil),
+			numBatchAuto:  true,
+			successCh:     make(chan *runnerRef, 1),
+			errCh:         make(chan error, 1),
+		}
+		require.False(t, s.load(req, sysInfo, mi100, true))
+		select {
+		case err := <-req.errCh:
+			t.Fatalf("4-bit load failed: %v", err)
+		case <-req.successCh:
+		}
+		// Unified block-paged KV must allocate 65536 tokens, NOT 4 * 65536 = 262144 tokens!
+		require.Equal(t, 65536, gotPoolTokens)
+	})
+
+	t.Run("stateless embedding model does not inherit 65536 OLLAMA_CONTEXT_LENGTH", func(t *testing.T) {
+		t.Setenv("OLLAMA_CONTEXT_LENGTH", "65536")
+		mEmbed := &Model{
+			Name:   "qwen3-embedding:0.6b",
+			Config: model.ConfigV2{Capabilities: []string{"embedding"}},
+		}
+		srv := &Server{}
+		opts, err := srv.modelOptions(mEmbed, nil)
+		require.NoError(t, err)
+		require.Equal(t, defaultMaxEmbeddingNumCtx, opts.NumCtx)
+		require.True(t, usesAutomaticNumCtx(mEmbed, nil))
+	})
+}

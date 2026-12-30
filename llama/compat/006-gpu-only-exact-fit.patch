@@ -1,0 +1,596 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 84c413878..d29aa836c 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2873,13 +2873,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         }
+     ).set_env("LLAMA_ARG_MAIN_GPU"));
+     add_opt(common_arg(
+-        { "-fit", "--fit" }, "[on|off]",
+-        string_format("whether to adjust unset arguments to fit in device memory ('on' or 'off', default: '%s')", params.fit_params ? "on" : "off"),
++        { "-fit", "--fit" }, "[on|off|gpu-only]",
++        string_format("whether to adjust arguments to fit in device memory ('on', 'off', or 'gpu-only', default: '%s')", params.fit_params ? "on" : "off"),
+         [](common_params & params, const std::string & value) {
+-            if (is_truthy(value)) {
++            if (value == "gpu-only" || value == "gpu_only") {
++                params.fit_params = true;
++                params.fit_params_gpu_only = true;
++            } else if (is_truthy(value)) {
+                 params.fit_params = true;
++                params.fit_params_gpu_only = false;
+             } else if (is_falsey(value)) {
+                 params.fit_params = false;
++                params.fit_params_gpu_only = false;
+             } else {
+                 throw std::runtime_error(
+                     string_format("error: unknown value for --fit: '%s'\n", value.c_str()));
+@@ -2932,6 +2937,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.fit_params_min_ctx = value;
+         }
+     ).set_env("LLAMA_ARG_FIT_CTX"));
++    add_opt(common_arg(
++        { "--fit-min-slots" }, "N",
++        string_format("minimum parallel slot count that can be set by --fit gpu-only, default: %" PRId32, params.fit_params_min_slots),
++        [](common_params & params, int value) {
++            params.fit_params_min_slots = std::max(1, value);
++        }
++    ).set_env("LLAMA_ARG_FIT_MIN_SLOTS"));
+     add_opt(common_arg(
+         {"--check-tensors"},
+         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
+diff --git a/common/common.cpp b/common/common.cpp
+index 5cd1fcbb9..e510805a3 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1239,9 +1239,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+     return info;
+ }
+ 
+-void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
++bool common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+     if (!params.fit_params) {
+-        return;
++        return true;
+     }
+ 
+     COM_TRC("%s", "fitting params to device memory ...\n");
+@@ -1268,6 +1268,24 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+     };
+ 
++    if (params.fit_params_gpu_only) {
++        const auto status = common_fit_params_gpu_only(
++            params.model.get_paths(), &mparams, &cparams,
++            params.fit_params_target.data(),
++            params.fit_params_min_ctx,
++            static_cast<uint32_t>(std::max<int32_t>(1, params.fit_params_min_slots)),
++            has_draft || spec_mtp ? &extra : nullptr,
++            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
++            &params.fit_params_device_extra);
++        if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
++            return false;
++        }
++        params.n_ctx        = static_cast<int32_t>(cparams.n_ctx);
++        params.n_parallel   = static_cast<int32_t>(cparams.n_seq_max);
++        params.n_gpu_layers = mparams.n_gpu_layers;
++        return true;
++    }
++
+     common_fit_params(params.model.get_paths(), &mparams, &cparams,
+         params.tensor_split,
+         params.tensor_buft_overrides.data(),
+@@ -1275,6 +1293,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+         params.fit_params_min_ctx,
+         has_draft || spec_mtp ? &extra : nullptr,
+         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
++    return true;
+ }
+ 
+ common_init_result::common_init_result(common_params & params, bool model_only) :
+@@ -1282,7 +1301,9 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+     auto mparams = common_model_params_to_llama(params);
+     auto cparams = common_context_params_to_llama(params);
+ 
+-    common_fit_apply(params, mparams, cparams);
++    if (!common_fit_apply(params, mparams, cparams)) {
++        return;
++    }
+ 
+     llama_model * model = common_model_load(params.model.get_paths(), mparams);
+     if (model == NULL) {
+diff --git a/common/common.h b/common/common.h
+index 84b507d8d..16f038416 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -507,12 +507,15 @@ struct common_params {
+     int32_t n_gpu_layers       = -1;    // number of layers to store in VRAM, -1 is auto, <= -2 is all
+     int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors
+     float   tensor_split[128]  = {0};   // how split tensors should be distributed across GPUs
+-    bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
+-    bool    fit_params_print   = false; // print the estimated required memory to run the model
+-    int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
++    bool    fit_params           = true;  // whether to fit unset model/context parameters to free device memory
++    bool    fit_params_gpu_only  = false; // fit slots/KV strictly on GPU using exact C++ dry-run, failing instead of spilling layers to CPU
++    bool    fit_params_print     = false; // print the estimated required memory to run the model
++    int32_t fit_params_min_ctx   = 4096;  // minimum context size to set when trying to reduce memory use
++    int32_t fit_params_min_slots = 1;     // minimum parallel slot count when --fit gpu-only steps down recurrent slots
+ 
+     // margin per device in bytes for fitting parameters to free memory:
+     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
++    std::map<ggml_backend_dev_t, size_t> fit_params_device_extra; // per-device extra bytes (e.g. mmproj) keyed by backend device handle
+ 
+     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
+     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
+@@ -1053,8 +1056,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+ struct llama_model_params   common_model_params_to_llama  (      common_params & params);
+ struct llama_context_params common_context_params_to_llama(const common_params & params);
+ 
+-// apply --fit to mparams and cparams, no-op if params.fit_params is false
+-void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
++// apply --fit to mparams and cparams, no-op if params.fit_params is false; returns false on hard fit failure (gpu-only)
++bool common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
+ 
+ struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
+ 
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7ab89cc09..e75f1dd2c 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -1004,6 +1004,239 @@ enum common_params_fit_status common_fit_params(
+     return status;
+ }
+ 
++enum common_params_fit_status common_fit_params_gpu_only(
++        const std::vector<std::string> & paths_model,
++        llama_model_params * mparams,
++        llama_context_params * cparams,
++        size_t * margins,
++        uint32_t n_ctx_min,
++        uint32_t n_slots_min,
++        const common_fit_extra_model * extra,
++        ggml_log_level log_level,
++        const std::map<ggml_backend_dev_t, size_t> * extra_dev_margins) {
++    constexpr double MiB = 1024.0 * 1024.0;
++    using dmds_t = std::vector<llama_device_memory_data>;
++
++    if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
++        LOG_ERR("%s", "OLLAMA_GPU_ONLY: --fit gpu-only is not supported for SPLIT_MODE_TENSOR\n");
++        return COMMON_PARAMS_FIT_STATUS_ERROR;
++    }
++
++    if (mparams->n_gpu_layers < 0) {
++        mparams->n_gpu_layers = INT32_MAX;
++    }
++    if (extra != nullptr && extra->mparams != nullptr && extra->mparams->n_gpu_layers < 0) {
++        extra->mparams->n_gpu_layers = INT32_MAX;
++    }
++
++    std::vector<ggml_backend_dev_t> devs;
++    uint32_t hp_ngl = 0;
++    uint32_t hp_nsk = 0;
++    uint32_t hp_nct = 0;
++    uint32_t hp_nex = 0;
++
++    auto dev_margin = [&](size_t id) -> int64_t {
++        int64_t m = margins != nullptr ? static_cast<int64_t>(margins[id]) : 0;
++        if (extra_dev_margins != nullptr && id < devs.size()) {
++            auto it = extra_dev_margins->find(devs[id]);
++            if (it != extra_dev_margins->end()) {
++                m += static_cast<int64_t>(it->second);
++            }
++        }
++        return m;
++    };
++
++    auto measure_state = [&](uint32_t try_ctx, uint32_t try_slots, dmds_t & out_dmds, int64_t & out_min_surplus) -> bool {
++        cparams->n_ctx     = try_ctx;
++        cparams->n_seq_max = try_slots;
++        devs.clear();
++        out_dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
++        if (devs.empty()) {
++            throw common_params_fit_exception("no GPU backend devices available");
++        }
++        if (extra != nullptr && extra->mparams != nullptr && extra->cparams != nullptr) {
++            std::vector<ggml_backend_dev_t> devs_extra;
++            uint32_t ngl_e = 0, nsk_e = 0, nct_e = 0, nex_e = 0;
++            extra->cparams->n_ctx     = try_ctx;
++            extra->cparams->n_seq_max = try_slots;
++            try {
++                dmds_t dmds_e = common_get_device_memory_data_impl(
++                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_e, nsk_e, nct_e, nex_e, log_level);
++                for (size_t je = 0; je < devs_extra.size(); ++je) {
++                    for (size_t id = 0; id < devs.size(); ++id) {
++                        if (devs_extra[je] == devs[id]) {
++                            if (!extra->shares_model) {
++                                out_dmds[id].mb.model += dmds_e[je].mb.model;
++                            }
++                            out_dmds[id].mb.context += dmds_e[je].mb.context;
++                            out_dmds[id].mb.compute += dmds_e[je].mb.compute;
++                            break;
++                        }
++                    }
++                }
++            } catch (const std::runtime_error & e) {
++                LOG_WRN("%s: failed to measure speculative/extra context memory, continuing with main model: %s\n", __func__, e.what());
++            }
++        }
++
++        out_min_surplus = INT64_MAX;
++        for (size_t id = 0; id < devs.size(); ++id) {
++            const int64_t free_b   = static_cast<int64_t>(out_dmds[id].free);
++            const int64_t used_b   = static_cast<int64_t>(out_dmds[id].mb.total());
++            const int64_t margin_b = dev_margin(id);
++            const int64_t surplus  = free_b - used_b - margin_b;
++            out_min_surplus = std::min(out_min_surplus, surplus);
++        }
++        return out_min_surplus >= 0;
++    };
++
++    auto sum_gpu_used = [&](const dmds_t & dmds) -> uint64_t {
++        uint64_t total = 0;
++        for (size_t id = 0; id < devs.size(); ++id) {
++            total += dmds[id].mb.total();
++        }
++        return total;
++    };
++    auto sum_gpu_free = [&](const dmds_t & dmds) -> uint64_t {
++        uint64_t total = 0;
++        for (size_t id = 0; id < devs.size(); ++id) {
++            total += dmds[id].free;
++        }
++        return total;
++    };
++    auto sum_gpu_margins = [&]() -> uint64_t {
++        uint64_t total = 0;
++        for (size_t id = 0; id < devs.size(); ++id) {
++            total += static_cast<uint64_t>(std::max<int64_t>(0, dev_margin(id)));
++        }
++        return total;
++    };
++
++    try {
++        uint32_t cur_slots = std::max<uint32_t>(1u, cparams->n_seq_max);
++        uint32_t cur_ctx   = cparams->n_ctx;
++        dmds_t dmds_cur;
++        int64_t min_surplus = 0;
++
++        if (cur_ctx == 0) {
++            measure_state(4096, cur_slots, dmds_cur, min_surplus);
++            const uint32_t n_streams = cparams->kv_unified ? 1u : cur_slots;
++            cur_ctx = static_cast<uint32_t>(std::min<uint64_t>(uint64_t(hp_nct) * n_streams, UINT32_MAX));
++        }
++
++        const uint32_t eff_min_slots = std::min<uint32_t>(std::max<uint32_t>(1u, n_slots_min), cur_slots);
++        // Non-unified KV caches pad cells to 256 (LLAMA_KV_PAD for FlashAttention), whereas unified block-paged KV allocates in 16-token pages.
++        const uint32_t align         = cparams->kv_unified ? 16u : 256u * eff_min_slots;
++        const uint32_t eff_min_ctx   = std::min<uint32_t>(std::max<uint32_t>(align, n_ctx_min == UINT32_MAX ? cur_ctx : n_ctx_min), cur_ctx);
++
++        auto commit_and_log = [&](uint32_t fitted_ctx, uint32_t fitted_slots, const dmds_t & dmds) -> common_params_fit_status {
++            cparams->n_ctx     = fitted_ctx;
++            cparams->n_seq_max = fitted_slots;
++            if (extra != nullptr && extra->cparams != nullptr) {
++                extra->cparams->n_ctx     = fitted_ctx;
++                extra->cparams->n_seq_max = fitted_slots;
++            }
++            LOG_INF("common_fit_gpu_only: fitted n_ctx = %u, n_slots = %u (GPU used = %.2f MiB, free = %.2f MiB, margin = %.2f MiB)\n",
++                fitted_ctx, fitted_slots, sum_gpu_used(dmds) / MiB, sum_gpu_free(dmds) / MiB, sum_gpu_margins() / MiB);
++            return COMMON_PARAMS_FIT_STATUS_SUCCESS;
++        };
++
++        if (measure_state(cur_ctx, cur_slots, dmds_cur, min_surplus)) {
++            return commit_and_log(cur_ctx, cur_slots, dmds_cur);
++        }
++
++        // Step 1: If auto-parallel recurrent slots (> eff_min_slots) consume GPU state memory, step down slots first.
++        if (cur_slots > eff_min_slots) {
++            const uint64_t used_high = sum_gpu_used(dmds_cur);
++            dmds_t dmds_low_slots;
++            int64_t surplus_low_slots = 0;
++            const bool fits_low_slots = measure_state(cur_ctx, eff_min_slots, dmds_low_slots, surplus_low_slots);
++            const uint64_t used_low = sum_gpu_used(dmds_low_slots);
++
++            if (used_high > used_low) {
++                if (fits_low_slots) {
++                    uint32_t cand_slots = cur_slots - 1;
++                    const uint64_t slot_span = cur_slots - eff_min_slots;
++                    for (size_t id = 0; id < devs.size(); ++id) {
++                        const int64_t used_hi  = static_cast<int64_t>(dmds_cur[id].mb.total());
++                        const int64_t used_lo  = static_cast<int64_t>(dmds_low_slots[id].mb.total());
++                        const int64_t margin_b = dev_margin(id);
++                        const int64_t avail_hi = static_cast<int64_t>(dmds_low_slots[id].free) - margin_b - used_lo;
++                        if (used_hi > used_lo && avail_hi >= 0) {
++                            const uint32_t dev_slots = eff_min_slots + static_cast<uint32_t>(
++                                std::min<uint64_t>(slot_span - 1,
++                                    (slot_span * static_cast<uint64_t>(avail_hi)) / static_cast<uint64_t>(used_hi - used_lo)));
++                            cand_slots = std::min(cand_slots, dev_slots);
++                        }
++                    }
++                    while (cand_slots > eff_min_slots) {
++                        if (measure_state(cur_ctx, cand_slots, dmds_cur, min_surplus)) {
++                            return commit_and_log(cur_ctx, cand_slots, dmds_cur);
++                        }
++                        --cand_slots;
++                    }
++                    return commit_and_log(cur_ctx, eff_min_slots, dmds_low_slots);
++                }
++                cur_slots   = eff_min_slots;
++                dmds_cur    = std::move(dmds_low_slots);
++                min_surplus = surplus_low_slots;
++            } else {
++                // Pure-attention unified KV is slot-invariant; keep requested cur_slots.
++                cparams->n_seq_max = cur_slots;
++            }
++        }
++
++        // Step 2: Right-size KV pool down toward eff_min_ctx on exact page / FlashAttention padding boundaries.
++        const uint32_t ctx_align = cparams->kv_unified ? 16u : 256u * cur_slots;
++        if (cur_ctx > eff_min_ctx) {
++            dmds_t dmds_min;
++            int64_t surplus_min = 0;
++            if (!measure_state(eff_min_ctx, cur_slots, dmds_min, surplus_min)) {
++                LOG_ERR("OLLAMA_GPU_ONLY: exact C++ dry-run requires %.2f MiB (+ %.2f MiB margin) at min_ctx=%u, slots=%u, exceeding %.2f MiB free GPU VRAM\n",
++                    sum_gpu_used(dmds_min) / MiB, sum_gpu_margins() / MiB, eff_min_ctx, cur_slots, sum_gpu_free(dmds_min) / MiB);
++                return COMMON_PARAMS_FIT_STATUS_FAILURE;
++            }
++
++            uint32_t cand_ctx = cur_ctx;
++            for (size_t id = 0; id < devs.size(); ++id) {
++                const int64_t used_hi  = static_cast<int64_t>(dmds_cur[id].mb.total());
++                const int64_t used_lo  = static_cast<int64_t>(dmds_min[id].mb.total());
++                const int64_t margin_b = dev_margin(id);
++                const int64_t avail_hi = static_cast<int64_t>(dmds_min[id].free) - margin_b - used_lo;
++                if (used_hi > used_lo && avail_hi >= 0) {
++                    const uint64_t span = cur_ctx - eff_min_ctx;
++                    const uint32_t dev_ctx = eff_min_ctx + static_cast<uint32_t>(
++                        (span * static_cast<uint64_t>(avail_hi)) / static_cast<uint64_t>(used_hi - used_lo));
++                    cand_ctx = std::min(cand_ctx, dev_ctx);
++                }
++            }
++            if (cand_ctx >= cur_ctx) {
++                cand_ctx = cur_ctx > ctx_align ? cur_ctx - ctx_align : eff_min_ctx;
++            }
++            cand_ctx = std::max(eff_min_ctx, cand_ctx - (cand_ctx % ctx_align));
++
++            while (cand_ctx > eff_min_ctx) {
++                if (measure_state(cand_ctx, cur_slots, dmds_cur, min_surplus)) {
++                    return commit_and_log(cand_ctx, cur_slots, dmds_cur);
++                }
++                cand_ctx = cand_ctx > eff_min_ctx + ctx_align ? cand_ctx - ctx_align : eff_min_ctx;
++            }
++
++            return commit_and_log(eff_min_ctx, cur_slots, dmds_min);
++        }
++
++        LOG_ERR("OLLAMA_GPU_ONLY: exact C++ dry-run requires %.2f MiB (+ %.2f MiB margin) at ctx=%u, slots=%u, exceeding %.2f MiB free GPU VRAM\n",
++            sum_gpu_used(dmds_cur) / MiB, sum_gpu_margins() / MiB, cur_ctx, cur_slots, sum_gpu_free(dmds_cur) / MiB);
++        return COMMON_PARAMS_FIT_STATUS_FAILURE;
++    } catch (const common_params_fit_exception & e) {
++        LOG_ERR("OLLAMA_GPU_ONLY: %s\n", e.what());
++        return COMMON_PARAMS_FIT_STATUS_FAILURE;
++    } catch (const std::runtime_error & e) {
++        LOG_ERR("OLLAMA_GPU_ONLY: error during exact C++ GPU memory dry-run: %s\n", e.what());
++        return COMMON_PARAMS_FIT_STATUS_ERROR;
++    }
++}
++
+ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {
+     const auto * model = llama_get_model(ctx);
+ 
+diff --git a/common/fit.h b/common/fit.h
+index 431c41836..4309f8da4 100644
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -3,6 +3,7 @@
+ #include "ggml.h"
+ #include "llama.h"
+ 
++#include <map>
+ #include <string>
+ #include <vector>
+ 
+@@ -38,6 +39,19 @@ common_params_fit_status common_fit_params(
+        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
+                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+ 
++// fits cparams (slots and 16-token paged KV pool) strictly onto GPU devices using exact C++ no_alloc graph dry-runs,
++// returning COMMON_PARAMS_FIT_STATUS_FAILURE instead of spilling any layers to CPU memory.
++common_params_fit_status common_fit_params_gpu_only(
++     const std::vector<std::string> & paths_model,
++                 llama_model_params * mparams,
++               llama_context_params * cparams,
++                             size_t * margins,
++                           uint32_t   n_ctx_min,
++                           uint32_t   n_slots_min,
++       const common_fit_extra_model * extra,
++                     ggml_log_level   log_level,
++ const std::map<ggml_backend_dev_t, size_t> * extra_dev_margins = nullptr);
++
+ // print estimated memory to stdout
+ void common_fit_print(
+      const std::vector<std::string> & paths_model,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 9dda7cf3d..f568f61bb 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -388,26 +388,45 @@ static ggml_cuda_device_info ggml_cuda_init() {
+     for (int id = 0; id < info.device_count; ++id) {
+         const int physical_id = info.devices[id].physical_device;
+ 
++        cudaDeviceProp prop;
++        CUDA_CHECK(cudaGetDeviceProperties(&prop, physical_id));
++
+         int device_vmm = 0;
+ 
+ #if defined(GGML_USE_VMM)
+-        CUdevice device;
+-        CU_CHECK(cuDeviceGet(&device, physical_id));
+-        CU_CHECK(cuDeviceGetAttribute(&device_vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, device));
+-
+-        if (device_vmm) {
+-            CUmemAllocationProp alloc_prop = {};
+-            alloc_prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+-            alloc_prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+-            alloc_prop.location.id = physical_id;
+-            CU_CHECK(cuMemGetAllocationGranularity(&info.devices[id].vmm_granularity, &alloc_prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
++        bool allow_vmm = true;
++#if defined(GGML_USE_HIP)
++        if (const char * vmm_env = getenv("GGML_HIP_VMM")) {
++            const std::string val(vmm_env);
++            if (val == "0" || val == "false" || val == "FALSE" || val == "off" || val == "OFF") {
++                allow_vmm = false;
++            }
++        } else {
++            const std::string arch_name(prop.gcnArchName);
++            if (prop.integrated != 0 || prop.major == 12 || arch_name.rfind("gfx12", 0) == 0) {
++                // Protect AMD APUs (unified GTT host memory) and RDNA4 gfx12xx (nonzero-offset
++                // hipMemSetAccess driver bug, llama.cpp #32350) by falling back to ggml_cuda_pool_leg,
++                // while keeping VMM active on discrete CDNA / RDNA1-3 GPUs.
++                allow_vmm = false;
++            }
++        }
++#endif // defined(GGML_USE_HIP)
++        if (allow_vmm) {
++            CUdevice device;
++            CU_CHECK(cuDeviceGet(&device, physical_id));
++            CU_CHECK(cuDeviceGetAttribute(&device_vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, device));
++
++            if (device_vmm) {
++                CUmemAllocationProp alloc_prop = {};
++                alloc_prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++                alloc_prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++                alloc_prop.location.id = physical_id;
++                CU_CHECK(cuMemGetAllocationGranularity(&info.devices[id].vmm_granularity, &alloc_prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
++            }
+         }
+ #endif // defined(GGML_USE_VMM)
+         info.devices[id].vmm = !!device_vmm;
+ 
+-        cudaDeviceProp prop;
+-        CUDA_CHECK(cudaGetDeviceProperties(&prop, physical_id));
+-
+         // a virtual device owns only a share of its physical GPU's memory; report that share so the
+         // logged per-device VRAM sums to the physical total above.
+         GGML_ASSERT(physical_share_count[physical_id] > 0);
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index 920552711..6d7f8971a 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -4564,6 +4564,10 @@ struct mtmd_model_loader {
+             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+             // read the weight from file
+             if (!no_alloc) {
++                if (model.buf) {
++                    LOG_INF("mtmd_model: %12s model buffer size = %8.2f MiB\n",
++                        ggml_backend_buft_name(buft), ggml_backend_buffer_get_size(model.buf.get()) / 1024.0 / 1024.0);
++                }
+                 size_t data_loaded = 0;
+                 for (auto & t : tensors_to_load) {
+                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index eb45f3702..f4d8113a4 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1325,14 +1325,28 @@ private:
+                 SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
+                 GGML_ASSERT(!params_base.fit_params_target.empty());
+                 for (auto & [dev, size] : mmproj_mem) {
++                    if (params_base.fit_params_gpu_only) {
++                        SRV_DBG("[mtmd] adding %.2f MiB to fit_params_device_extra for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
++                        params_base.fit_params_device_extra[dev] += size;
++                        continue;
++                    }
++                    // With GGML_BACKEND_DL=ON, CPU registers at ggml_backend_dev_get(0) before GPU backends,
++                    // while common_fit_params indexes fit_params_target by GPU ordinal (skipping CPU/ACCELERATOR).
++                    size_t gpu_idx = 0;
+                     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+-                        if (ggml_backend_dev_get(i) == dev) {
+-                            if (i < params_base.fit_params_target.size()) {
+-                                SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
+-                                params_base.fit_params_target[i] += size;
++                        ggml_backend_dev_t cand = ggml_backend_dev_get(i);
++                        const auto cand_type = ggml_backend_dev_type(cand);
++                        if (cand_type != GGML_BACKEND_DEVICE_TYPE_GPU && cand_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                            continue;
++                        }
++                        if (cand == dev) {
++                            if (gpu_idx < params_base.fit_params_target.size()) {
++                                SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target[%zu] for device %s\n", size / (1024.0 * 1024.0), gpu_idx, ggml_backend_dev_name(dev));
++                                params_base.fit_params_target[gpu_idx] += size;
+                             }
+                             break;
+                         }
++                        gpu_idx++;
+                     }
+                 }
+             } else {
+@@ -2069,7 +2083,7 @@ public:
+ 
+ private:
+ 
+-    void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX, bool flush_l2 = true) {
++    void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX, bool flush_l2 = true, bool save_ckpt = true) {
+         if (!is_paged_kv_active()) {
+             return;
+         }
+@@ -2119,7 +2133,7 @@ private:
+ 
+         std::vector<uint8_t> data_spec;
+         const bool at_exact_end = (size_t) (pos_max_tgt + 1) == n_avail && (!sep_dft || (size_t) (llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) + 1) == n_avail);
+-        const bool has_spec_aux = at_exact_end && spec && common_speculative_get_state(spec.get(), slot.id, data_spec) && !data_spec.empty();
++        const bool has_spec_aux = save_ckpt && at_exact_end && spec && common_speculative_get_state(spec.get(), slot.id, data_spec) && !data_spec.empty();
+ 
+         const llama_token * raw_toks = &stoks[0];
+         const uint32_t committed_tgt = llama_kv_radix_commit_seq_v2(
+@@ -2128,7 +2142,7 @@ private:
+             raw_toks,
+             n_avail,
+             lora_hash,
+-            /* save_partial_checkpoint = */ true,
++            /* save_partial_checkpoint = */ save_ckpt,
+             has_spec_aux ? data_spec.data() : nullptr,
+             has_spec_aux ? data_spec.size() : 0,
+             flush_l2);
+@@ -2140,7 +2154,7 @@ private:
+                 raw_toks,
+                 committed_tgt,
+                 lora_hash,
+-                /* save_partial_checkpoint = */ true,
++                /* save_partial_checkpoint = */ save_ckpt,
+                 nullptr,
+                 0,
+                 flush_l2);
+@@ -2260,11 +2274,20 @@ private:
+             slot.prompt.n_tokens() >= LLAMA_KV_PAGE_SIZE;
+ 
+         if (can_commit) {
+-            slot_radix_commit(slot, (size_t) slot.prompt.n_tokens());
++            slot_radix_commit(slot, (size_t) slot.prompt.n_tokens(), /* flush_l2 = */ true, /* save_ckpt = */ true);
++        }
++        // On pure-attention non-MTP models (or when n_tokens ends on an exact 16-token boundary so the
++        // tail checkpoint was stored in the RadixTree), unpin slot pages immediately when idle.
++        // On hybrid recurrent / MTP models ending off a 16-token boundary, keep the idle slot's live
++        // state warm for instant multi-turn reuse; try_clear_idle_slots() reclaims it on demand if needed.
++        const bool needs_boundary_ckpt =
++            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
++            n_swa > 0 ||
++            spec != nullptr;
++        if (!can_commit || !needs_boundary_ckpt || (slot.prompt.n_tokens() % LLAMA_KV_PAGE_SIZE) == 0) {
++            slot.prompt_clear();
+         }
+-        // Always unpin slot sequence pages when idle so completed blocks remain
+-        // zero-copy shareable and LRU-evictable in the global RadixTree.
+-        slot.prompt_clear();
+     }
+ 
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+@@ -4814,7 +4837,8 @@ private:
+                         slot.prompt.n_tokens() >= LLAMA_KV_PAGE_SIZE &&
+                         (size_t) slot.prompt.n_tokens() <= input_text_prefix &&
+                         (slot.prompt.n_tokens() % LLAMA_KV_PAGE_SIZE) == 0) {
+-                        slot_radix_commit(slot, (size_t) slot.prompt.n_tokens(), /* flush_l2 = */ false);
++                        const bool at_prompt_final_page = (input_text_prefix - (size_t) slot.prompt.n_tokens()) < LLAMA_KV_PAGE_SIZE;
++                        slot_radix_commit(slot, (size_t) slot.prompt.n_tokens(), /* flush_l2 = */ false, /* save_ckpt = */ at_prompt_final_page);
+                     }
+ 
+                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt

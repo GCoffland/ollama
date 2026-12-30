@@ -77,11 +77,15 @@ type LlamaServer interface {
 	ContextLength() int
 }
 
+const DefaultGPUOnlyFitTargetMiB = 256
+
 type LlamaServerConfig struct {
 	DisableJinja         bool
 	ContextShift         bool
 	EnableMTP            bool
 	GPUOnly              bool
+	FitMinCtx            int
+	FitMinSlots          int
 	SplitMode            string
 	KVVRAMBudget         string
 	KVPoolTokens         int
