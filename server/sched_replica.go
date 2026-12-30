@@ -775,14 +775,17 @@ func maxFittingPagedKVTokens(m *Model, f *gguf.Model, numParallel int, batchMemo
 }
 
 func (s *Scheduler) resolvePagedKVPoolTokens(numCtx int, f *gguf.Model, gpus []ml.DeviceInfo, kvParallelScale int, completion bool) int {
-	base := effectiveLlamaServerContext(numCtx, f, max(kvParallelScale, 1))
 	if !completion {
-		return base
+		return effectiveLlamaServerContext(numCtx, f, max(kvParallelScale, 1))
 	}
-	base = llm.AlignPagedKVTokens(base)
+	singleCtx := effectiveModelContext(numCtx, f)
+	scaledCtx := effectiveLlamaServerContext(numCtx, f, max(kvParallelScale, 1))
+	// Unified block-paged KV (--kv-unified + Host-RAM L2) dynamically shares one pool across all slots;
+	// scale small per-slot contexts up to at most 64K rather than multiplying 64K * N into 256K+ VRAM bloat.
+	base := llm.AlignPagedKVTokens(min(scaledCtx, max(singleCtx, 65536)))
 	if budget := s.KVVRAMBudget(); budget != "" && f != nil {
 		if budgetBytes, ok := llm.ParseKVVRAMBudgetBytes(budget, gpus); ok && budgetBytes > 0 {
-			if budgeted := llm.ComputePagedKVTokensFromBudget(f, envconfig.KvCacheType(), budgetBytes, effectiveModelContext(numCtx, f)); budgeted > 0 {
+			if budgeted := llm.ComputePagedKVTokensFromBudget(f, envconfig.KvCacheType(), budgetBytes, singleCtx); budgeted > 0 {
 				return budgeted
 			}
 		}

@@ -133,8 +133,24 @@ func init() {
 
 var errRequired = errors.New("is required")
 
+const defaultMaxEmbeddingNumCtx = 8192
+
 func (s *Server) modelOptions(model *Model, requestOpts map[string]any) (api.Options, error) {
 	return s.modelOptionsWithEmbeddingBatchDefault(model, requestOpts, shouldApplyEmbeddingBatchDefault(model, requestOpts))
+}
+
+func isStatelessEmbeddingOnlyModel(m *Model) bool {
+	if m == nil {
+		return false
+	}
+	hasEmbed := slices.Contains(m.Config.Capabilities, string(model.CapabilityEmbedding)) ||
+		(m.ModelPath != "" && m.CheckCapabilities(model.CapabilityEmbedding) == nil)
+	if !hasEmbed {
+		return false
+	}
+	hasCompletion := slices.Contains(m.Config.Capabilities, string(model.CapabilityCompletion)) ||
+		(m.ModelPath != "" && m.CheckCapabilities(model.CapabilityCompletion) == nil)
+	return !hasCompletion
 }
 
 func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts map[string]any, applyEmbeddingBatchDefault bool) (api.Options, error) {
@@ -164,6 +180,11 @@ func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts
 
 	if applyEmbeddingBatchDefault {
 		opts.NumBatch = llm.DefaultEmbeddingNumBatch
+	}
+	if isStatelessEmbeddingOnlyModel(model) && !hasOption(requestOpts, "num_ctx") && (model == nil || !hasOption(model.Options, "num_ctx")) {
+		if opts.NumCtx <= 0 || opts.NumCtx > defaultMaxEmbeddingNumCtx {
+			opts.NumCtx = defaultMaxEmbeddingNumCtx
+		}
 	}
 
 	if model != nil && model.DraftPath == "" && !draftNumPredictSet {
@@ -209,7 +230,25 @@ func usesAutomaticNumCtx(model *Model, requestOpts map[string]any) bool {
 			return false
 		}
 	}
+	if isStatelessEmbeddingOnlyModel(model) {
+		return true
+	}
 	return envconfig.ContextLength() == 0
+}
+
+func usesEnvDefaultNumCtx(model *Model, requestOpts map[string]any) bool {
+	if _, ok := requestOpts["num_ctx"]; ok {
+		return false
+	}
+	if model != nil {
+		if _, ok := model.Options["num_ctx"]; ok {
+			return false
+		}
+	}
+	if isStatelessEmbeddingOnlyModel(model) {
+		return false
+	}
+	return envconfig.ContextLength() > 0
 }
 
 func usesAutomaticNumBatch(model *Model, requestOpts map[string]any) bool {
@@ -296,6 +335,7 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	}
 
 	numCtxAuto := usesAutomaticNumCtx(m, requestOpts)
+	numCtxFromEnv := usesEnvDefaultNumCtx(m, requestOpts)
 	embeddingBatchDefault := shouldApplyEmbeddingBatchDefault(m, requestOpts)
 	numBatchAuto := usesAutomaticNumBatch(m, requestOpts) && !embeddingBatchDefault
 	opts, err := s.modelOptionsWithEmbeddingBatchDefault(m, requestOpts, embeddingBatchDefault)
@@ -303,7 +343,7 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
-	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+	runnerCh, errCh := s.sched.getRunnerWithCtxSource(ctx, m, opts, keepAlive, numCtxAuto, numCtxFromEnv, numBatchAuto, shift)
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:

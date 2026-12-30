@@ -47,6 +47,10 @@ type LlmRequest struct {
 	// default rather than explicit request, model, or environment config.
 	numCtxAuto bool
 
+	// numCtxFromEnv is true when NumCtx was inherited from OLLAMA_CONTEXT_LENGTH
+	// rather than explicitly set on the request or Modelfile.
+	numCtxFromEnv bool
+
 	// numBatchAuto is true when NumBatch came from Ollama's default options
 	// rather than an explicit request or model option.
 	numBatchAuto bool
@@ -328,18 +332,23 @@ func minimumRunnerContextLength(m *Model) int {
 }
 
 func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
+	return s.getRunnerWithCtxSource(c, m, opts, sessionDuration, numCtxAuto, false, numBatchAuto, shift)
+}
+
+func (s *Scheduler) getRunnerWithCtxSource(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numCtxFromEnv bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
 	opts.NumCtx = max(opts.NumCtx, minimumRunnerContextLength(m))
 	meta := schedulingMetaFromContext(c)
 
 	req := &LlmRequest{
-		ctx:             c,
-		model:           m,
-		opts:            opts,
-		sessionDuration: sessionDuration,
-		successCh:       make(chan *runnerRef, 1),
-		errCh:           make(chan error, 1),
-		numCtxAuto:      numCtxAuto,
-		numBatchAuto:    numBatchAuto,
+		ctx:              c,
+		model:            m,
+		opts:             opts,
+		sessionDuration:  sessionDuration,
+		successCh:        make(chan *runnerRef, 1),
+		errCh:            make(chan error, 1),
+		numCtxAuto:       numCtxAuto,
+		numCtxFromEnv:    numCtxFromEnv,
+		numBatchAuto:     numBatchAuto,
 		shift:           shift,
 		priority:        meta.priority,
 		prefixHashes:    meta.prefixHashes,
@@ -892,13 +901,15 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				return false
 			}
 
+			gpuOnly := s.gpuOnlyEnabled()
+			canShrinkRecurrentSlots := autoParallel || (gpuOnly && llm.ComputeRecurrentBytesPerSlot(f) > 0)
+			canShrinkCtx := req.numCtxAuto || (gpuOnly && req.numCtxFromEnv)
 			placementSlots := numParallel
-			if autoParallel {
+			if canShrinkRecurrentSlots {
 				placementSlots = 1
 			}
 			predictedCtx := s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, gpus, kvParallelScale, completion)
 			predicted := predictModelVRAM(req.model, f, predictedCtx, placementSlots)
-			gpuOnly := s.gpuOnlyEnabled()
 			if gpuOnly {
 				allFree, allTotal, allCount := usableGPUVRAM(systemInfo, gpus)
 				if req.opts.NumGPU == 0 {
@@ -969,11 +980,20 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						}
 					}
 				}
-				// When num_ctx is automatic, fit monotonically to the exact 16-token page capacity of remaining VRAM
-				// (preserving runtime scratch headroom down to the 4096 floor) so tight models neither lose KV
-				// headroom to power-of-two cliffs nor jump upward across the 4096 boundary.
-				if req.numCtxAuto && exceedsSafeCap() && completion && s.KVVRAMBudget() == "" {
-					if autoParallel && numParallel > 1 {
+				// If explicit OLLAMA_NUM_PARALLEL recurrent state buffers push a tight model over physical capBytes
+				// even after clamping the shared KV pool to minSingleCtx, step recurrent slots down so Go preflight
+				// admits the model instead of failing 507/503 (C++ --fit gpu-only --fit-min-slots 1 then refines to the exact byte).
+				if !autoParallel && canShrinkRecurrentSlots && predictedForLoad > capBytes {
+					for numParallel > 1 && predictedForLoad > capBytes {
+						numParallel--
+						recomputeLoadPrediction()
+					}
+				}
+				// When num_ctx is automatic (or inherited from global OLLAMA_CONTEXT_LENGTH under OLLAMA_GPU_ONLY),
+				// fit monotonically to the exact 16-token page capacity of remaining VRAM (preserving runtime
+				// scratch headroom down to the 4096 floor) so tight 8-bit models load cleanly without CPU spill.
+				if canShrinkCtx && exceedsSafeCap() && completion && s.KVVRAMBudget() == "" {
+					if canShrinkRecurrentSlots && numParallel > 1 {
 						numParallel = 1
 						recomputeLoadPrediction()
 					}
@@ -988,7 +1008,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						}
 					}
 				}
-				for req.numCtxAuto && exceedsSafeCap() {
+				for canShrinkCtx && exceedsSafeCap() {
 					nextCtx, ok := nextLowerAutoNumCtx(effectiveModelContext(req.opts.NumCtx, f))
 					if !ok || nextCtx >= req.opts.NumCtx {
 						break
@@ -1111,12 +1131,12 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			config.ContextShift = launchContextShift(req.shift, req.model)
 			config.GPUOnly = gpuOnly
 			if gpuOnly {
-				if req.numCtxAuto {
+				if canShrinkCtx {
 					config.FitMinCtx = 4096
 				} else if completion {
 					config.FitMinCtx = llm.AlignPagedKVTokens(effectiveModelContext(req.opts.NumCtx, f))
 				}
-				if autoParallel {
+				if canShrinkRecurrentSlots {
 					config.FitMinSlots = 1
 				} else {
 					config.FitMinSlots = max(numParallel, 1)

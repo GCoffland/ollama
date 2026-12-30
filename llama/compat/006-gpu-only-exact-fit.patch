@@ -39,7 +39,7 @@ index 84c413878..d29aa836c 100644
          {"--check-tensors"},
          string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
 diff --git a/common/common.cpp b/common/common.cpp
-index 5cd1fcbb9..4f3817a06 100644
+index 5cd1fcbb9..e510805a3 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1239,9 +1239,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
@@ -54,7 +54,7 @@ index 5cd1fcbb9..4f3817a06 100644
      }
  
      COM_TRC("%s", "fitting params to device memory ...\n");
-@@ -1268,6 +1268,23 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1268,6 +1268,24 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
      };
  
@@ -65,7 +65,8 @@ index 5cd1fcbb9..4f3817a06 100644
 +            params.fit_params_min_ctx,
 +            static_cast<uint32_t>(std::max<int32_t>(1, params.fit_params_min_slots)),
 +            has_draft || spec_mtp ? &extra : nullptr,
-+            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
++            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
++            &params.fit_params_device_extra);
 +        if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
 +            return false;
 +        }
@@ -78,7 +79,7 @@ index 5cd1fcbb9..4f3817a06 100644
      common_fit_params(params.model.get_paths(), &mparams, &cparams,
          params.tensor_split,
          params.tensor_buft_overrides.data(),
-@@ -1275,6 +1292,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1275,6 +1293,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          params.fit_params_min_ctx,
          has_draft || spec_mtp ? &extra : nullptr,
          params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
@@ -86,7 +87,7 @@ index 5cd1fcbb9..4f3817a06 100644
  }
  
  common_init_result::common_init_result(common_params & params, bool model_only) :
-@@ -1282,7 +1300,9 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1282,7 +1301,9 @@ common_init_result::common_init_result(common_params & params, bool model_only)
      auto mparams = common_model_params_to_llama(params);
      auto cparams = common_context_params_to_llama(params);
  
@@ -98,10 +99,10 @@ index 5cd1fcbb9..4f3817a06 100644
      llama_model * model = common_model_load(params.model.get_paths(), mparams);
      if (model == NULL) {
 diff --git a/common/common.h b/common/common.h
-index 84b507d8d..040c59928 100644
+index 84b507d8d..16f038416 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -507,9 +507,11 @@ struct common_params {
+@@ -507,12 +507,15 @@ struct common_params {
      int32_t n_gpu_layers       = -1;    // number of layers to store in VRAM, -1 is auto, <= -2 is all
      int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors
      float   tensor_split[128]  = {0};   // how split tensors should be distributed across GPUs
@@ -116,7 +117,11 @@ index 84b507d8d..040c59928 100644
  
      // margin per device in bytes for fitting parameters to free memory:
      std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
-@@ -1053,8 +1055,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
++    std::map<ggml_backend_dev_t, size_t> fit_params_device_extra; // per-device extra bytes (e.g. mmproj) keyed by backend device handle
+ 
+     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
+     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
+@@ -1053,8 +1056,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
  struct llama_model_params   common_model_params_to_llama  (      common_params & params);
  struct llama_context_params common_context_params_to_llama(const common_params & params);
  
@@ -128,10 +133,10 @@ index 84b507d8d..040c59928 100644
  struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
  
 diff --git a/common/fit.cpp b/common/fit.cpp
-index 7ab89cc09..c2c4fb030 100644
+index 7ab89cc09..e75f1dd2c 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
-@@ -1004,6 +1004,228 @@ enum common_params_fit_status common_fit_params(
+@@ -1004,6 +1004,239 @@ enum common_params_fit_status common_fit_params(
      return status;
  }
  
@@ -143,7 +148,8 @@ index 7ab89cc09..c2c4fb030 100644
 +        uint32_t n_ctx_min,
 +        uint32_t n_slots_min,
 +        const common_fit_extra_model * extra,
-+        ggml_log_level log_level) {
++        ggml_log_level log_level,
++        const std::map<ggml_backend_dev_t, size_t> * extra_dev_margins) {
 +    constexpr double MiB = 1024.0 * 1024.0;
 +    using dmds_t = std::vector<llama_device_memory_data>;
 +
@@ -164,6 +170,17 @@ index 7ab89cc09..c2c4fb030 100644
 +    uint32_t hp_nsk = 0;
 +    uint32_t hp_nct = 0;
 +    uint32_t hp_nex = 0;
++
++    auto dev_margin = [&](size_t id) -> int64_t {
++        int64_t m = margins != nullptr ? static_cast<int64_t>(margins[id]) : 0;
++        if (extra_dev_margins != nullptr && id < devs.size()) {
++            auto it = extra_dev_margins->find(devs[id]);
++            if (it != extra_dev_margins->end()) {
++                m += static_cast<int64_t>(it->second);
++            }
++        }
++        return m;
++    };
 +
 +    auto measure_state = [&](uint32_t try_ctx, uint32_t try_slots, dmds_t & out_dmds, int64_t & out_min_surplus) -> bool {
 +        cparams->n_ctx     = try_ctx;
@@ -202,7 +219,7 @@ index 7ab89cc09..c2c4fb030 100644
 +        for (size_t id = 0; id < devs.size(); ++id) {
 +            const int64_t free_b   = static_cast<int64_t>(out_dmds[id].free);
 +            const int64_t used_b   = static_cast<int64_t>(out_dmds[id].mb.total());
-+            const int64_t margin_b = margins != nullptr ? static_cast<int64_t>(margins[id]) : 0;
++            const int64_t margin_b = dev_margin(id);
 +            const int64_t surplus  = free_b - used_b - margin_b;
 +            out_min_surplus = std::min(out_min_surplus, surplus);
 +        }
@@ -225,10 +242,8 @@ index 7ab89cc09..c2c4fb030 100644
 +    };
 +    auto sum_gpu_margins = [&]() -> uint64_t {
 +        uint64_t total = 0;
-+        if (margins != nullptr) {
-+            for (size_t id = 0; id < devs.size(); ++id) {
-+                total += margins[id];
-+            }
++        for (size_t id = 0; id < devs.size(); ++id) {
++            total += static_cast<uint64_t>(std::max<int64_t>(0, dev_margin(id)));
 +        }
 +        return total;
 +    };
@@ -246,7 +261,8 @@ index 7ab89cc09..c2c4fb030 100644
 +        }
 +
 +        const uint32_t eff_min_slots = std::min<uint32_t>(std::max<uint32_t>(1u, n_slots_min), cur_slots);
-+        const uint32_t align         = cparams->kv_unified ? 16u : 16u * eff_min_slots;
++        // Non-unified KV caches pad cells to 256 (LLAMA_KV_PAD for FlashAttention), whereas unified block-paged KV allocates in 16-token pages.
++        const uint32_t align         = cparams->kv_unified ? 16u : 256u * eff_min_slots;
 +        const uint32_t eff_min_ctx   = std::min<uint32_t>(std::max<uint32_t>(align, n_ctx_min == UINT32_MAX ? cur_ctx : n_ctx_min), cur_ctx);
 +
 +        auto commit_and_log = [&](uint32_t fitted_ctx, uint32_t fitted_slots, const dmds_t & dmds) -> common_params_fit_status {
@@ -280,7 +296,7 @@ index 7ab89cc09..c2c4fb030 100644
 +                    for (size_t id = 0; id < devs.size(); ++id) {
 +                        const int64_t used_hi  = static_cast<int64_t>(dmds_cur[id].mb.total());
 +                        const int64_t used_lo  = static_cast<int64_t>(dmds_low_slots[id].mb.total());
-+                        const int64_t margin_b = margins != nullptr ? static_cast<int64_t>(margins[id]) : 0;
++                        const int64_t margin_b = dev_margin(id);
 +                        const int64_t avail_hi = static_cast<int64_t>(dmds_low_slots[id].free) - margin_b - used_lo;
 +                        if (used_hi > used_lo && avail_hi >= 0) {
 +                            const uint32_t dev_slots = eff_min_slots + static_cast<uint32_t>(
@@ -306,8 +322,8 @@ index 7ab89cc09..c2c4fb030 100644
 +            }
 +        }
 +
-+        // Step 2: Right-size unified paged KV pool down toward eff_min_ctx on exact 16-token page boundaries.
-+        const uint32_t ctx_align = cparams->kv_unified ? 16u : 16u * cur_slots;
++        // Step 2: Right-size KV pool down toward eff_min_ctx on exact page / FlashAttention padding boundaries.
++        const uint32_t ctx_align = cparams->kv_unified ? 16u : 256u * cur_slots;
 +        if (cur_ctx > eff_min_ctx) {
 +            dmds_t dmds_min;
 +            int64_t surplus_min = 0;
@@ -321,7 +337,7 @@ index 7ab89cc09..c2c4fb030 100644
 +            for (size_t id = 0; id < devs.size(); ++id) {
 +                const int64_t used_hi  = static_cast<int64_t>(dmds_cur[id].mb.total());
 +                const int64_t used_lo  = static_cast<int64_t>(dmds_min[id].mb.total());
-+                const int64_t margin_b = margins != nullptr ? static_cast<int64_t>(margins[id]) : 0;
++                const int64_t margin_b = dev_margin(id);
 +                const int64_t avail_hi = static_cast<int64_t>(dmds_min[id].free) - margin_b - used_lo;
 +                if (used_hi > used_lo && avail_hi >= 0) {
 +                    const uint64_t span = cur_ctx - eff_min_ctx;
@@ -361,10 +377,18 @@ index 7ab89cc09..c2c4fb030 100644
      const auto * model = llama_get_model(ctx);
  
 diff --git a/common/fit.h b/common/fit.h
-index 431c41836..e6d2db153 100644
+index 431c41836..4309f8da4 100644
 --- a/common/fit.h
 +++ b/common/fit.h
-@@ -38,6 +38,18 @@ common_params_fit_status common_fit_params(
+@@ -3,6 +3,7 @@
+ #include "ggml.h"
+ #include "llama.h"
+ 
++#include <map>
+ #include <string>
+ #include <vector>
+ 
+@@ -38,6 +39,19 @@ common_params_fit_status common_fit_params(
         const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
                       ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
  
@@ -378,7 +402,8 @@ index 431c41836..e6d2db153 100644
 +                           uint32_t   n_ctx_min,
 +                           uint32_t   n_slots_min,
 +       const common_fit_extra_model * extra,
-+                     ggml_log_level   log_level);
++                     ggml_log_level   log_level,
++ const std::map<ggml_backend_dev_t, size_t> * extra_dev_margins = nullptr);
 +
  // print estimated memory to stdout
  void common_fit_print(
@@ -461,3 +486,111 @@ index 920552711..6d7f8971a 100644
                  size_t data_loaded = 0;
                  for (auto & t : tensors_to_load) {
                      ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index eb45f3702..f4d8113a4 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1325,14 +1325,28 @@ private:
+                 SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
+                 GGML_ASSERT(!params_base.fit_params_target.empty());
+                 for (auto & [dev, size] : mmproj_mem) {
++                    if (params_base.fit_params_gpu_only) {
++                        SRV_DBG("[mtmd] adding %.2f MiB to fit_params_device_extra for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
++                        params_base.fit_params_device_extra[dev] += size;
++                        continue;
++                    }
++                    // With GGML_BACKEND_DL=ON, CPU registers at ggml_backend_dev_get(0) before GPU backends,
++                    // while common_fit_params indexes fit_params_target by GPU ordinal (skipping CPU/ACCELERATOR).
++                    size_t gpu_idx = 0;
+                     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+-                        if (ggml_backend_dev_get(i) == dev) {
+-                            if (i < params_base.fit_params_target.size()) {
+-                                SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
+-                                params_base.fit_params_target[i] += size;
++                        ggml_backend_dev_t cand = ggml_backend_dev_get(i);
++                        const auto cand_type = ggml_backend_dev_type(cand);
++                        if (cand_type != GGML_BACKEND_DEVICE_TYPE_GPU && cand_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                            continue;
++                        }
++                        if (cand == dev) {
++                            if (gpu_idx < params_base.fit_params_target.size()) {
++                                SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target[%zu] for device %s\n", size / (1024.0 * 1024.0), gpu_idx, ggml_backend_dev_name(dev));
++                                params_base.fit_params_target[gpu_idx] += size;
+                             }
+                             break;
+                         }
++                        gpu_idx++;
+                     }
+                 }
+             } else {
+@@ -2069,7 +2083,7 @@ public:
+ 
+ private:
+ 
+-    void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX, bool flush_l2 = true) {
++    void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX, bool flush_l2 = true, bool save_ckpt = true) {
+         if (!is_paged_kv_active()) {
+             return;
+         }
+@@ -2119,7 +2133,7 @@ private:
+ 
+         std::vector<uint8_t> data_spec;
+         const bool at_exact_end = (size_t) (pos_max_tgt + 1) == n_avail && (!sep_dft || (size_t) (llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) + 1) == n_avail);
+-        const bool has_spec_aux = at_exact_end && spec && common_speculative_get_state(spec.get(), slot.id, data_spec) && !data_spec.empty();
++        const bool has_spec_aux = save_ckpt && at_exact_end && spec && common_speculative_get_state(spec.get(), slot.id, data_spec) && !data_spec.empty();
+ 
+         const llama_token * raw_toks = &stoks[0];
+         const uint32_t committed_tgt = llama_kv_radix_commit_seq_v2(
+@@ -2128,7 +2142,7 @@ private:
+             raw_toks,
+             n_avail,
+             lora_hash,
+-            /* save_partial_checkpoint = */ true,
++            /* save_partial_checkpoint = */ save_ckpt,
+             has_spec_aux ? data_spec.data() : nullptr,
+             has_spec_aux ? data_spec.size() : 0,
+             flush_l2);
+@@ -2140,7 +2154,7 @@ private:
+                 raw_toks,
+                 committed_tgt,
+                 lora_hash,
+-                /* save_partial_checkpoint = */ true,
++                /* save_partial_checkpoint = */ save_ckpt,
+                 nullptr,
+                 0,
+                 flush_l2);
+@@ -2260,11 +2274,20 @@ private:
+             slot.prompt.n_tokens() >= LLAMA_KV_PAGE_SIZE;
+ 
+         if (can_commit) {
+-            slot_radix_commit(slot, (size_t) slot.prompt.n_tokens());
++            slot_radix_commit(slot, (size_t) slot.prompt.n_tokens(), /* flush_l2 = */ true, /* save_ckpt = */ true);
++        }
++        // On pure-attention non-MTP models (or when n_tokens ends on an exact 16-token boundary so the
++        // tail checkpoint was stored in the RadixTree), unpin slot pages immediately when idle.
++        // On hybrid recurrent / MTP models ending off a 16-token boundary, keep the idle slot's live
++        // state warm for instant multi-turn reuse; try_clear_idle_slots() reclaims it on demand if needed.
++        const bool needs_boundary_ckpt =
++            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
++            n_swa > 0 ||
++            spec != nullptr;
++        if (!can_commit || !needs_boundary_ckpt || (slot.prompt.n_tokens() % LLAMA_KV_PAGE_SIZE) == 0) {
++            slot.prompt_clear();
+         }
+-        // Always unpin slot sequence pages when idle so completed blocks remain
+-        // zero-copy shareable and LRU-evictable in the global RadixTree.
+-        slot.prompt_clear();
+     }
+ 
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+@@ -4814,7 +4837,8 @@ private:
+                         slot.prompt.n_tokens() >= LLAMA_KV_PAGE_SIZE &&
+                         (size_t) slot.prompt.n_tokens() <= input_text_prefix &&
+                         (slot.prompt.n_tokens() % LLAMA_KV_PAGE_SIZE) == 0) {
+-                        slot_radix_commit(slot, (size_t) slot.prompt.n_tokens(), /* flush_l2 = */ false);
++                        const bool at_prompt_final_page = (input_text_prefix - (size_t) slot.prompt.n_tokens()) < LLAMA_KV_PAGE_SIZE;
++                        slot_radix_commit(slot, (size_t) slot.prompt.n_tokens(), /* flush_l2 = */ false, /* save_ckpt = */ at_prompt_final_page);
+                     }
+ 
+                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
