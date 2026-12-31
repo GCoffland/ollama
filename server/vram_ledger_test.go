@@ -2,7 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +18,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 )
@@ -277,3 +284,202 @@ func TestReplicaCostRouterTransferVsRecomputeAndUnparkPenalty(t *testing.T) {
 
 // Compile-time check that newServerFn signatures still compile cleanly with gguf.Model.
 var _ *gguf.Model
+
+func writeExecutableLlamaGGUFForServerTest(t *testing.T, nLayer, nEmbd, nHead, nFF, nCtxTrain int) string {
+	t.Helper()
+	const nVocab = 260
+	f32Tensor := func(seed uint32, name string, dims ...uint64) *gguftest.Tensor {
+		elems := uint64(1)
+		shape := make([]uint64, len(dims))
+		for i, d := range dims {
+			shape[i] = d
+			elems *= d
+		}
+		buf := make([]byte, elems*4)
+		state := seed + 1
+		for i := uint64(0); i < elems; i++ {
+			state = state*1664525 + 1013904223
+			val := (float32(int32(state>>16)-32768) / 32768.0) * 0.02
+			if len(dims) == 1 {
+				val = 1.0
+			}
+			binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(val))
+		}
+		return &gguftest.Tensor{
+			Name:     name,
+			Type:     gguf.TensorTypeF32,
+			Shape:    shape,
+			WriterTo: strings.NewReader(string(buf)),
+		}
+	}
+	toks := make([]string, nVocab)
+	scores := make([]float32, nVocab)
+	tokTypes := make([]int32, nVocab)
+	toks[0], tokTypes[0] = "<unk>", 2
+	toks[1], tokTypes[1] = "<s>", 3
+	toks[2], tokTypes[2] = "</s>", 3
+	toks[3], tokTypes[3] = "\n", 1
+	// Full 256 byte-fallback tokens (<0x00>..<0xFF>, token_type=6 BYTE) so SPM tokenizes any string without exception.
+	for b := range 256 {
+		toks[4+b] = fmt.Sprintf("<0x%02X>", b)
+		tokTypes[4+b] = 6
+	}
+	tensors := []*gguftest.Tensor{
+		f32Tensor(1, "token_embd.weight", uint64(nEmbd), nVocab),
+		f32Tensor(2, "output_norm.weight", uint64(nEmbd)),
+		f32Tensor(3, "output.weight", uint64(nEmbd), nVocab),
+	}
+	for l := range nLayer {
+		base := uint32((l + 1) * 100)
+		pfx := fmt.Sprintf("blk.%d.", l)
+		tensors = append(tensors,
+			f32Tensor(base+1, pfx+"attn_norm.weight", uint64(nEmbd)),
+			f32Tensor(base+2, pfx+"attn_q.weight", uint64(nEmbd), uint64(nEmbd)),
+			f32Tensor(base+3, pfx+"attn_k.weight", uint64(nEmbd), uint64(nEmbd)),
+			f32Tensor(base+4, pfx+"attn_v.weight", uint64(nEmbd), uint64(nEmbd)),
+			f32Tensor(base+5, pfx+"attn_output.weight", uint64(nEmbd), uint64(nEmbd)),
+			f32Tensor(base+6, pfx+"ffn_norm.weight", uint64(nEmbd)),
+			f32Tensor(base+7, pfx+"ffn_gate.weight", uint64(nEmbd), uint64(nFF)),
+			f32Tensor(base+8, pfx+"ffn_up.weight", uint64(nEmbd), uint64(nFF)),
+			f32Tensor(base+9, pfx+"ffn_down.weight", uint64(nFF), uint64(nEmbd)),
+		)
+	}
+	path, _ := createBinFile(t, gguftest.KV{
+		"general.architecture":                   "llama",
+		"llama.context_length":                   uint32(nCtxTrain),
+		"llama.embedding_length":                 uint32(nEmbd),
+		"llama.feed_forward_length":              uint32(nFF),
+		"llama.block_count":                      uint32(nLayer),
+		"llama.attention.head_count":             uint32(nHead),
+		"llama.attention.head_count_kv":          uint32(nHead),
+		"llama.attention.layer_norm_rms_epsilon": float32(1e-5),
+		"llama.rope.freq_base":                   float32(10000.0),
+		"tokenizer.ggml.model":                   "llama",
+		"tokenizer.ggml.tokens":                  toks,
+		"tokenizer.ggml.scores":                  scores,
+		"tokenizer.ggml.token_type":              tokTypes,
+		"tokenizer.ggml.bos_token_id":            uint32(1),
+		"tokenizer.ggml.eos_token_id":            uint32(2),
+		"tokenizer.ggml.unknown_token_id":        uint32(0),
+	}, tensors)
+	return path
+}
+
+func TestLiveSchedulerAndLlamaServerEndToEndOnGPU(t *testing.T) {
+	buildLibDir, err := filepath.Abs(filepath.Join("..", "build", "lib", "ollama"))
+	require.NoError(t, err)
+	rocmDir := filepath.Join(buildLibDir, "rocm_v7_2")
+	if _, err := os.Stat(filepath.Join(buildLibDir, "llama-server")); err != nil {
+		t.Skip("compiled build/lib/ollama/llama-server not present")
+	}
+	if _, err := os.Stat(filepath.Join(rocmDir, "libggml-hip.so")); err != nil {
+		t.Skip("compiled build/lib/ollama/rocm_v7_2/libggml-hip.so not present")
+	}
+
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	repoRoot := filepath.Dir(filepath.Dir(filepath.Dir(buildLibDir)))
+	require.NoError(t, os.Chdir(repoRoot))
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	origLibPath := ml.LibOllamaPath
+	ml.LibOllamaPath = buildLibDir
+	t.Cleanup(func() { ml.LibOllamaPath = origLibPath })
+
+	t.Setenv("OLLAMA_LIBRARY_PATH", buildLibDir)
+	t.Setenv("GGML_BACKEND_PATH", filepath.Join(rocmDir, "libggml-hip.so"))
+	t.Setenv("LD_LIBRARY_PATH", strings.Join([]string{buildLibDir, rocmDir, "/opt/rocm/lib", "/opt/rocm/lib/rocm_sysdeps/lib"}, ":"))
+	t.Setenv("OLLAMA_GPU_ONLY", "")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	defer cancel()
+	s := InitScheduler(ctx)
+	gpus := s.getGpuFn(ctx, nil)
+	if len(gpus) == 0 {
+		t.Skip("no live GPU discovered for end-to-end scheduler test")
+	}
+	defer s.unloadAllRunners()
+	s.Run(ctx)
+
+	// Verify out-of-the-box admin config defaults
+	cfg := s.CurrentAdminConfig()
+	require.NotNil(t, cfg.GPUOnly)
+	require.True(t, *cfg.GPUOnly)
+	require.NotNil(t, cfg.AgingDeadlineMS)
+	require.Equal(t, 20000, *cfg.AgingDeadlineMS)
+
+	pathA := writeExecutableLlamaGGUFForServerTest(t, 4, 512, 8, 1536, 65536)
+	pathB := writeExecutableLlamaGGUFForServerTest(t, 2, 256, 4, 768, 16384)
+	modelA := &Model{Name: "live-a:latest", ShortName: "live-a:latest", ModelPath: pathA}
+	modelB := &Model{Name: "live-b:latest", ShortName: "live-b:latest", ModelPath: pathB}
+
+	keepAlive := &api.Duration{Duration: 5 * time.Minute}
+
+	runCompletion := func(m *Model, numCtx int, prompt string) (int, string) {
+		reqCtx, reqDone := context.WithCancel(ctx)
+		defer reqDone()
+		opts := api.DefaultOptions()
+		opts.NumCtx = numCtx
+		opts.NumPredict = 5
+		opts.Temperature = 0
+		opts.Seed = 42
+
+		rCh, errCh := s.getRunner(reqCtx, m, opts, keepAlive, false, true, nil)
+		var r *runnerRef
+		select {
+		case r = <-rCh:
+		case rErr := <-errCh:
+			require.NoError(t, rErr)
+		}
+		pid := r.llama.Pid()
+		var out strings.Builder
+		cErr := r.llama.Completion(reqCtx, llm.CompletionRequest{
+			Prompt:  prompt,
+			Options: &opts,
+		}, func(cr llm.CompletionResponse) {
+			out.WriteString(cr.Content)
+		})
+		require.NoError(t, cErr)
+		return pid, out.String()
+	}
+
+	// 1. Load Model A at num_ctx=32768 and run real GPU completion.
+	pidA1, outA1 := runCompletion(modelA, 32768, "t2 t3 t4 t5 t6")
+	require.Greater(t, pidA1, 0)
+	require.NotEmpty(t, outA1)
+
+	// 2. Call Model A at smaller num_ctx=4096 -> MUST reuse the exact same llama-server process (zero restart!).
+	pidA2, outA2 := runCompletion(modelA, 4096, "t2 t3 t4 t5 t6")
+	require.Equal(t, pidA1, pidA2, "shared-resource runner must not restart when per-request num_ctx varies within capacity")
+	require.Equal(t, outA1, outA2)
+
+	// 3. Load co-resident Model B alongside Model A on the same GPU -> both stay resident!
+	pidB1, outB1 := runCompletion(modelB, 4096, "t2 t3 t4")
+	require.Greater(t, pidB1, 0)
+	require.NotEmpty(t, outB1)
+	require.Len(t, s.loadedModels(), 2, "both Model A and Model B must co-reside simultaneously on GPU")
+
+	// 4. Exercise live Tier 1-3 reclamation across real C++ llama-server processes:
+	// borrow >= 8 MiB from idle Model A without killing pidA1!
+	freed := s.reclaimVRAMForLoad(ctx, schedulerModelKey(modelB), 8*uint64(format.MebiByte))
+	require.GreaterOrEqual(t, freed, uint64(8*format.MebiByte))
+
+	var snapA *loadedModel
+	for _, lm := range s.loadedModels() {
+		if lm.model.ModelPath == pathA {
+			lmCopy := lm
+			snapA = &lmCopy
+			break
+		}
+	}
+	require.NotNil(t, snapA)
+	require.Greater(t, snapA.vramParkedBytes, uint64(0), "expected live C++ VMM weight slabs parked on Model A")
+	require.Less(t, snapA.sizeVRAM, int64(snapA.vramVirtualBytes), "PsHandler SizeVRAM must reflect reduced physical mapped VRAM")
+
+	// 5. Dispatch another completion to parked Model A -> Scheduler wakes & unparks Model A automatically,
+	// preserving pidA1 and producing bit-identical greedy output!
+	pidA3, outA3 := runCompletion(modelA, 8192, "t2 t3 t4 t5 t6")
+	require.Equal(t, pidA1, pidA3, "Tier 3 partial weight park+wake must keep original llama-server PID alive")
+	require.Equal(t, outA1, outA3, "greedy output after live GPU VMM weight park+wake must be bit-identical")
+}
+

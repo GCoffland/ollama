@@ -84,6 +84,35 @@ func (runner *runnerRef) refreshVRAMTelemetry(ctx context.Context) {
 	runner.refMu.Unlock()
 }
 
+func (s *Scheduler) refreshAllVRAMTelemetry(ctx context.Context) {
+	s.loadedMu.Lock()
+	runners := s.allLoadedRunnersLocked()
+	s.loadedMu.Unlock()
+	if len(runners) == 0 {
+		return
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	for _, r := range runners {
+		r.refreshVRAMTelemetry(pollCtx)
+	}
+}
+
+func (s *Scheduler) hasReclaimableVRAMLocked() bool {
+	for _, list := range s.loaded {
+		for _, r := range list {
+			if r.refMu.TryLock() {
+				reclaim := !r.unloaded && (r.vramReclaimableBytes > 0 || (r.isIdleLocked() && r.vramStatus.WeightsVMM && r.vramStatus.WeightsMappedBytes > 0))
+				r.refMu.Unlock()
+				if reclaim {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (runner *runnerRef) applyVRAMStatusLocked(st llm.VRAMStatus) {
 	runner.vramLiveTelemetry = true
 	runner.vramStatus = st

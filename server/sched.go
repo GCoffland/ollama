@@ -489,6 +489,7 @@ func (s *Scheduler) dispatchHighestPriorityRunnable(ctx context.Context, maxRunn
 				}
 				*maxRunners = uint(defaultModelsPerGPU * max(gpuCountForLimit, 1))
 			}
+			s.refreshAllVRAMTelemetry(ctx)
 			s.updateFreeSpace(gpus)
 
 			canScale := false
@@ -610,6 +611,7 @@ func (s *Scheduler) executePendingLoadOrDispatch(ctx context.Context, pending *L
 				*maxRunners = uint(defaultModelsPerGPU * max(gpuCountForLimit, 1))
 				slog.Debug("updating default concurrency", "OLLAMA_MAX_LOADED_MODELS", *maxRunners, "gpu_count", len(gpus))
 			}
+			s.refreshAllVRAMTelemetry(ctx)
 			s.updateFreeSpace(gpus)
 
 			wantSpawnReplica := false
@@ -661,7 +663,12 @@ func (s *Scheduler) executePendingLoadOrDispatch(ctx context.Context, pending *L
 				// Tier 1 -> Tier 2 -> Tier 3 reclamation across loaded VMM runners before Tier 4 process eviction!
 				if !pending.vmmReclaimAttempted {
 					pending.vmmReclaimAttempted = true
-					wantBytes := max(uint64(2*format.GibiByte), uint64(modelFileSize(pending.model.ModelPath)))
+					freeSum, _, _ := usableGPUVRAM(systemInfo, gpus)
+					estNeed := uint64(modelFileSize(pending.model.ModelPath)) + uint64(512*format.MebiByte)
+					wantBytes := uint64(512 * format.MebiByte)
+					if estNeed > freeSum {
+						wantBytes = max(wantBytes, estNeed-freeSum)
+					}
 					if freed := s.reclaimVRAMForLoad(ctx, pendingKey, wantBytes); freed > 0 {
 						slog.Info("reclaimed VRAM via VMM page table without unloading runners",
 							"for_model", pendingKey, "freed", format.HumanBytes2(freed))
@@ -1070,8 +1077,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					return false
 				}
 				if predictedForLoad > placeFree {
-					if requireFull && len(s.loaded) > 0 && s.hasIdleLoadedRunnerLocked() {
-						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM, evicting idle runner before loading",
+					if requireFull && len(s.loaded) > 0 && (s.hasIdleLoadedRunnerLocked() || (!req.vmmReclaimAttempted && s.hasReclaimableVRAMLocked())) {
+						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM, reclaiming/evicting before loading",
 							"required", format.HumanBytes2(predictedForLoad),
 							"available", format.HumanBytes2(placeFree))
 						s.loadedMu.Unlock()
@@ -1085,8 +1092,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					}
 				} else if placeFree > 0 {
 					freeReserve := autoFitRuntimeReserve(req.model, f, batchMemory)
-					if (placeFree <= freeReserve || predictedForLoad > placeFree-freeReserve) && requireFull && len(s.loaded) > 0 && s.hasIdleLoadedRunnerLocked() {
-						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM for runtime scratch reserve, evicting idle runner before loading",
+					if (placeFree <= freeReserve || predictedForLoad > placeFree-freeReserve) && requireFull && len(s.loaded) > 0 && (s.hasIdleLoadedRunnerLocked() || (!req.vmmReclaimAttempted && s.hasReclaimableVRAMLocked())) {
+						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM for runtime scratch reserve, reclaiming/evicting before loading",
 							"required", format.HumanBytes2(predictedForLoad+freeReserve),
 							"available", format.HumanBytes2(placeFree))
 						s.loadedMu.Unlock()
