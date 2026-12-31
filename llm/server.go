@@ -125,6 +125,65 @@ type KVPagedStatsProvider interface {
 	FetchKVPagedStats(ctx context.Context) (KVPagedStats, bool)
 }
 
+// VRAMStatus reports live VMM physical vs. virtual memory residency and auxiliary
+// state for a loaded llama-server runner.
+type VRAMStatus struct {
+	VMMSupported         bool   `json:"vmm_supported"`
+	KVVMM                bool   `json:"kv_vmm_active"`
+	KVVirtualBytes       uint64 `json:"kv_virtual_bytes"`
+	KVMappedBytes        uint64 `json:"kv_mapped_bytes"`
+	KVPinnedBytes        uint64 `json:"kv_pinned_bytes"`
+	KVReclaimableBytes   uint64 `json:"kv_reclaimable_bytes"`
+	RSVirtualBytes       uint64 `json:"rs_virtual_bytes"`
+	RSMappedBytes        uint64 `json:"rs_mapped_bytes"`
+	RSReclaimableBytes   uint64 `json:"rs_reclaimable_bytes"`
+	MMProjConfigured     bool   `json:"mmproj_configured"`
+	MMProjLazy           bool   `json:"mmproj_lazy"`
+	MMProjResident       bool   `json:"mmproj_resident"`
+	MMProjEstimatedBytes uint64 `json:"mmproj_estimated_bytes"`
+	MMProjInflight       int    `json:"mmproj_inflight"`
+	WeightsVMM           bool   `json:"weights_vmm_active"`
+	WeightsVirtualBytes  uint64 `json:"weights_virtual_bytes"`
+	WeightsMappedBytes   uint64 `json:"weights_mapped_bytes"`
+	WeightsParkedBytes   uint64 `json:"weights_parked_bytes"`
+	ActiveSlots          int    `json:"active_slots"`
+}
+
+type VRAMTrimRequest struct {
+	KV     bool `json:"kv"`
+	MMProj bool `json:"mmproj"`
+	RS     bool `json:"rs"`
+}
+
+type VRAMTrimResponse struct {
+	FreedBytes       uint64     `json:"freed_bytes"`
+	FreedKVBytes     uint64     `json:"freed_kv_bytes"`
+	FreedMMProjBytes uint64     `json:"freed_mmproj_bytes"`
+	FreedRSBytes     uint64     `json:"freed_rs_bytes"`
+	Status           VRAMStatus `json:"status"`
+}
+
+type VRAMParkResponse struct {
+	FreedBytes         uint64     `json:"freed_bytes"`
+	WeightsParkedBytes uint64     `json:"weights_parked_bytes"`
+	Status             VRAMStatus `json:"status"`
+}
+
+type VRAMUnparkResponse struct {
+	RestoredBytes uint64     `json:"restored_bytes"`
+	ElapsedMS     float64    `json:"elapsed_ms"`
+	Status        VRAMStatus `json:"status"`
+}
+
+// VRAMVirtualizer is an optional interface implemented by runners supporting
+// demand-paged VMM KV/RS buffers, lazy mmproj, and partial tail-weight parking.
+type VRAMVirtualizer interface {
+	FetchVRAMStatus(ctx context.Context) (VRAMStatus, bool)
+	TrimVRAM(ctx context.Context, req VRAMTrimRequest) (VRAMTrimResponse, error)
+	ParkWeights(ctx context.Context, bytes uint64) (VRAMParkResponse, error)
+	UnparkWeights(ctx context.Context) (VRAMUnparkResponse, error)
+}
+
 // IsLlamaCPP reports whether the server is backed by the llama.cpp
 // llama-server runner implementation.
 func IsLlamaCPP(s LlamaServer) bool {

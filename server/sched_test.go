@@ -86,6 +86,7 @@ func TestLoadedMmapModelSize(t *testing.T) {
 }
 
 func TestSchedLoad(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_ONLY", "false")
 	ctx, done := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer done()
 	s := InitScheduler(ctx)
@@ -180,6 +181,7 @@ func TestSchedLoad(t *testing.T) {
 }
 
 func TestSchedLoadStoresEffectiveContextLength(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_ONLY", "false")
 	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer done()
 
@@ -201,6 +203,7 @@ func TestSchedLoadStoresEffectiveContextLength(t *testing.T) {
 }
 
 func TestSchedLoadStoresEffectiveExplicitContextLength(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_ONLY", "false")
 	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer done()
 
@@ -440,6 +443,7 @@ func TestSchedRequestsSimpleReloadSameModel(t *testing.T) {
 }
 
 func TestSchedRequestsMultipleLoadedModels(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_ONLY", "false")
 	slog.Info("TestRequestsMultipleLoadedModels")
 	ctx, done := context.WithTimeout(t.Context(), 1000*time.Millisecond)
 	defer done()
@@ -726,6 +730,7 @@ func TestSchedGetRunnerReusesSameDigestWhenModelPathEmpty(t *testing.T) {
 }
 
 func TestSchedExpireRunner(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_ONLY", "false")
 	ctx, done := context.WithCancel(t.Context())
 	defer done()
 	s := InitScheduler(ctx)
@@ -1187,7 +1192,7 @@ func TestSchedNeedsReloadUsesEffectiveExplicitContext(t *testing.T) {
 	require.False(t, runner.needsReload(ctx, req))
 
 	req.opts.NumCtx = 1024
-	require.True(t, runner.needsReload(ctx, req))
+	require.False(t, runner.needsReload(ctx, req))
 }
 
 func TestSchedNeedsReloadIgnoresAutomaticNumBatchDerivation(t *testing.T) {
@@ -1537,6 +1542,7 @@ func TestSchedLlamaServerEvictsWhenVRAMInsufficient(t *testing.T) {
 }
 
 func TestSchedLlamaServerExplicitPartialNumGPUSkipsFullFitEviction(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_ONLY", "false")
 	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer done()
 	s := InitScheduler(ctx)
@@ -3331,4 +3337,55 @@ func TestSchedGPUOnly8BitHybridVisionMTPAnd4BitNo256KBloat(t *testing.T) {
 		require.Equal(t, defaultMaxEmbeddingNumCtx, opts.NumCtx)
 		require.True(t, usesAutomaticNumCtx(mEmbed, nil))
 	})
+}
+
+func TestSchedGPUOnlyDefaultAndSharedRunnerNumCtxReuse(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_ONLY", "")
+
+	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer done()
+
+	s := InitScheduler(ctx)
+	require.True(t, s.gpuOnlyEnabled(), "OLLAMA_GPU_ONLY must default to true when unset")
+
+	llmMock := &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}}
+	opts := api.DefaultOptions()
+	opts.NumCtx = 65536
+	m := &Model{ModelPath: "shared-model.gguf"}
+	runner := &runnerRef{
+		Options:       &opts,
+		llama:         llmMock,
+		numParallel:   1,
+		contextShift:  true,
+		trainContext:  262144,
+		kvTotalTokens: 131072,
+	}
+	runner.model.Store(m)
+
+	// Any explicit per-request num_ctx <= max(Options.NumCtx, kvTotalTokens) reuses the warm runner with zero reload.
+	for _, reqCtx := range []int{2048, 16384, 65536, 131072} {
+		req := &LlmRequest{
+			model: m,
+			opts:  api.DefaultOptions(),
+		}
+		req.opts.NumCtx = reqCtx
+		require.False(t, runner.needsReload(ctx, req), "expected shared runner reuse for num_ctx=%d", reqCtx)
+	}
+
+	// An explicit per-request num_ctx exceeding runner capacity triggers a reload to expand capacity.
+	reqGrow := &LlmRequest{
+		model: m,
+		opts:  api.DefaultOptions(),
+	}
+	reqGrow.opts.NumCtx = 200000
+	require.True(t, runner.needsReload(ctx, reqGrow), "expected reload when explicit num_ctx exceeds runner capacity")
+
+	// Uncapped models (e.g. 2M+ trainContext or unspecified trainContext=0) are never artificially capped at 1M.
+	runner.trainContext = 0
+	reqUncapped := &LlmRequest{
+		model: m,
+		opts:  api.DefaultOptions(),
+	}
+	reqUncapped.opts.NumCtx = 2097152
+	require.True(t, runner.needsReload(ctx, reqUncapped), "expected reload when 2M explicit num_ctx exceeds 128K runner capacity")
 }

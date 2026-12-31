@@ -682,10 +682,26 @@ func (s *llamaServerRunner) tokenizerAddsBOS() bool {
 	return kv.String("tokenizer.ggml.pre") == "lfm2"
 }
 
+func (s *llamaServerRunner) effectiveRequestNumCtx(reqNumCtx int) int {
+	runnerCtx := s.ContextLength()
+	if runnerCtx <= 0 {
+		runnerCtx = s.options.NumCtx
+	}
+	if reqNumCtx > 0 && (runnerCtx <= 0 || reqNumCtx < runnerCtx) {
+		return reqNumCtx
+	}
+	return runnerCtx
+}
+
 func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req CompletionRequest) (any, error) {
+	var reqNumCtx int
+	if req.Options != nil {
+		reqNumCtx = req.Options.NumCtx
+	}
+	effCtx := s.effectiveRequestNumCtx(reqNumCtx)
 	prompt := s.completionPrompt(req.Prompt, req.LeadingBOS)
-	noShift := s.requestDisablesShift(req.Shift)
-	if !noShift && (!req.Truncate || len(req.Media) > 0 || s.options.NumCtx <= 1 || len(prompt) < s.options.NumCtx) {
+	noShift := s.requestDisablesShift(req.Shift, reqNumCtx, effCtx)
+	if !noShift && (!req.Truncate || len(req.Media) > 0 || effCtx <= 1 || len(prompt) < effCtx) {
 		return prompt, nil
 	}
 
@@ -695,11 +711,11 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	}
 
 	if noShift {
-		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, len(tokens))
+		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, effCtx, len(tokens))
 		return tokens, err
 	}
 
-	fullPromptLimit := s.options.NumCtx - 1
+	fullPromptLimit := effCtx - 1
 	if len(tokens) <= fullPromptLimit {
 		return prompt, nil
 	}
@@ -717,7 +733,7 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	}
 	nKeep = min(nKeep, fullPromptLimit)
 
-	limit := contextShiftPromptLimit(s.options.NumCtx, nKeep)
+	limit := contextShiftPromptLimit(effCtx, nKeep)
 	discard := len(tokens) - limit
 	truncated := make([]int, 0, limit)
 	truncated = append(truncated, tokens[:nKeep]...)
@@ -728,11 +744,13 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 }
 
 // requestDisablesShift reports whether a shift:false request must be enforced
-// here because the runner was launched with context shift. llama-server
-// disables context shift whenever a projector is loaded, so those runners
-// (and the media prompts only they accept) never need it.
-func (s *llamaServerRunner) requestDisablesShift(shift bool) bool {
-	return s.launch.config.ContextShift && len(s.launch.projectors) == 0 && !shift && s.options.NumCtx > 1
+// here because the runner was launched with context shift (or with a larger
+// shared context capacity than this request's per-call num_ctx).
+func (s *llamaServerRunner) requestDisablesShift(shift bool, reqNumCtx, effCtx int) bool {
+	if shift || effCtx <= 1 || len(s.launch.projectors) > 0 {
+		return false
+	}
+	return s.launch.config.ContextShift || (reqNumCtx > 0 && effCtx < s.ContextLength())
 }
 
 // noShiftNumPredict caps numPredict so generation stops when the context is
@@ -810,6 +828,78 @@ func (s *llamaServerRunner) FetchKVPagedStats(ctx context.Context) (KVPagedStats
 		return KVPagedStats{}, false
 	}
 	return *payload.KVCache, true
+}
+
+func (s *llamaServerRunner) FetchVRAMStatus(ctx context.Context) (VRAMStatus, bool) {
+	if s.port <= 0 || s.HasExited() {
+		return VRAMStatus{}, false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/internal/vram/status", s.port), nil)
+	if err != nil {
+		return VRAMStatus{}, false
+	}
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return VRAMStatus{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return VRAMStatus{}, false
+	}
+	var st VRAMStatus
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		return VRAMStatus{}, false
+	}
+	return st, true
+}
+
+func (s *llamaServerRunner) postInternalVRAM(ctx context.Context, path string, reqBody any, respOut any, timeout time.Duration) error {
+	if s.port <= 0 || s.HasExited() {
+		return errors.New("llama-server is not running")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	bodyBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", s.port, path), bytes.NewReader(bodyBytes))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("internal vram %s failed (%d): %s", path, resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return json.NewDecoder(resp.Body).Decode(respOut)
+}
+
+func (s *llamaServerRunner) TrimVRAM(ctx context.Context, trimReq VRAMTrimRequest) (VRAMTrimResponse, error) {
+	var out VRAMTrimResponse
+	err := s.postInternalVRAM(ctx, "/internal/vram/trim", trimReq, &out, 5*time.Second)
+	return out, err
+}
+
+func (s *llamaServerRunner) ParkWeights(ctx context.Context, targetBytes uint64) (VRAMParkResponse, error) {
+	var out VRAMParkResponse
+	err := s.postInternalVRAM(ctx, "/internal/vram/park", map[string]uint64{"bytes": targetBytes}, &out, 10*time.Second)
+	return out, err
+}
+
+func (s *llamaServerRunner) UnparkWeights(ctx context.Context) (VRAMUnparkResponse, error) {
+	var out VRAMUnparkResponse
+	err := s.postInternalVRAM(ctx, "/internal/vram/unpark", map[string]any{}, &out, 2*time.Minute)
+	return out, err
 }
 
 // FindLlamaServer locates the llama-server binary in lib/ollama/.
@@ -1403,6 +1493,9 @@ func appendMMProjArgs(params []string, launch llamaServerLaunchConfig) []string 
 	}
 
 	params = append(params, "--mmproj", launch.projectors[0])
+	if envconfig.LazyMMProj() {
+		params = append(params, "--mmproj-lazy")
+	}
 	if disable, reason := launch.mmprojOffloadDisabled(); disable {
 		slog.Info("disabling multimodal projector offload", "reason", reason, "model", launch.modelPath, "projector", launch.projectors[0])
 		params = append(params, "--no-mmproj-offload")
@@ -2498,7 +2591,8 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	}
 	defer s.sem.Release(1)
 
-	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.options.NumCtx)
+	effCtx := s.effectiveRequestNumCtx(req.Options.NumCtx)
+	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, effCtx)
 
 	status, err := s.getServerStatusRetry(ctx)
 	if err != nil {
@@ -2525,7 +2619,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		MinP:            req.Options.MinP,
 		Stop:            req.Options.Stop,
 		RepeatPenalty:   req.Options.RepeatPenalty,
-		RepeatLastN:     llamaServerRepeatLastN(req.Options.RepeatLastN, s.options.NumCtx),
+		RepeatLastN:     llamaServerRepeatLastN(req.Options.RepeatLastN, effCtx),
 		FreqPenalty:     req.Options.FrequencyPenalty,
 		PresPenalty:     req.Options.PresencePenalty,
 		TypicalP:        req.Options.TypicalP,
@@ -2889,7 +2983,8 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 	}
 	defer s.sem.Release(1)
 
-	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.options.NumCtx)
+	effCtx := s.effectiveRequestNumCtx(req.Options.NumCtx)
+	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, effCtx)
 
 	status, err := s.getServerStatusRetry(ctx)
 	if err != nil {
@@ -2898,7 +2993,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 		return fmt.Errorf("unexpected server status: %s", status)
 	}
 
-	if s.requestDisablesShift(req.Shift) {
+	if s.requestDisablesShift(req.Shift, req.Options.NumCtx, effCtx) {
 		prompt, err := s.ApplyChatTemplate(ctx, req)
 		if err != nil {
 			return err
@@ -2907,7 +3002,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 		if err != nil {
 			return err
 		}
-		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, len(tokens))
+		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, effCtx, len(tokens))
 		if err != nil {
 			return err
 		}
@@ -3153,7 +3248,7 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 		"min_p":             req.Options.MinP,
 		"stop":              req.Options.Stop,
 		"repeat_penalty":    req.Options.RepeatPenalty,
-		"repeat_last_n":     llamaServerRepeatLastN(req.Options.RepeatLastN, s.options.NumCtx),
+		"repeat_last_n":     llamaServerRepeatLastN(req.Options.RepeatLastN, s.effectiveRequestNumCtx(req.Options.NumCtx)),
 		"frequency_penalty": req.Options.FrequencyPenalty,
 		"presence_penalty":  req.Options.PresencePenalty,
 		"typical_p":         req.Options.TypicalP,

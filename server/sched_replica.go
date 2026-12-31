@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
@@ -121,6 +122,7 @@ type RuntimeAdminConfig struct {
 	KVVRAMBudget        *string  `json:"kv_vram_budget,omitempty"`
 	SplitMode           *string  `json:"split_mode,omitempty"`
 	HostKVCacheGB       *float64 `json:"host_kv_cache_gb,omitempty"`
+	AgingDeadlineMS     *int     `json:"aging_deadline_ms,omitempty"`
 }
 
 func initHostKVCacheStoreDir(requiredBytes ...uint64) (dir string, owned bool) {
@@ -281,12 +283,14 @@ func (s *Scheduler) CurrentAdminConfig() RuntimeAdminConfig {
 	splitMode := s.SplitMode()
 	hostBytes, _ := s.HostKVCacheBytes()
 	hostGB := float64(hostBytes) / float64(format.GibiByte)
+	agingMS := int(s.AgingDeadline() / time.Millisecond)
 	return RuntimeAdminConfig{
 		GPUOnly:             &gpuOnly,
 		MaxReplicasPerModel: &maxRep,
 		KVVRAMBudget:        &kvBudget,
 		SplitMode:           &splitMode,
 		HostKVCacheGB:       &hostGB,
+		AgingDeadlineMS:     &agingMS,
 	}
 }
 
@@ -311,6 +315,10 @@ func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminCon
 		b := uint64(gb * float64(format.GibiByte))
 		validatedHostBytes = &b
 	}
+	validatedAging, err := validateAgingDeadlineMS(update.AgingDeadlineMS)
+	if err != nil {
+		return RuntimeAdminConfig{}, err
+	}
 
 	s.cfgMu.Lock()
 	if update.GPUOnly != nil {
@@ -332,6 +340,10 @@ func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminCon
 	if validatedHostBytes != nil {
 		v := *validatedHostBytes
 		s.hostKVCacheBytesOverride = &v
+	}
+	if validatedAging != nil {
+		v := *validatedAging
+		s.agingDeadlineOverride = &v
 	}
 	s.cfgMu.Unlock()
 
@@ -397,6 +409,9 @@ func (s *Scheduler) enqueueWaiter(req *LlmRequest) {
 	if req.enqueueSeq == 0 {
 		req.enqueueSeq = s.enqueueSeq.Add(1)
 	}
+	if req.enqueuedAt.IsZero() {
+		req.enqueuedAt = time.Now()
+	}
 
 	w := &queuedWaiter{req: req}
 	w.stopCancel = context.AfterFunc(req.ctx, func() {
@@ -450,12 +465,88 @@ func (s *Scheduler) removeWaiter(target *LlmRequest) bool {
 }
 
 func (s *Scheduler) orderedWaitQueueSnapshot() []*LlmRequest {
+	// Snapshot hot resident (unparked) model set without holding waitMu across loadedMu/refMu.
+	s.loadedMu.Lock()
+	allRunners := s.allLoadedRunnersLocked()
+	s.loadedMu.Unlock()
+
+	hotResident := make(map[string]bool, len(allRunners))
+	for _, r := range allRunners {
+		r.refMu.Lock()
+		isHot := !r.unloaded && (!r.vramLiveTelemetry || r.weightsParkedBytes == 0)
+		mKey := r.modelKey
+		r.refMu.Unlock()
+		if isHot && mKey != "" {
+			hotResident[mKey] = true
+		}
+	}
+
+	agingDeadline := s.AgingDeadline()
+	now := time.Now()
+
 	s.waitMu.Lock()
-	defer s.waitMu.Unlock()
 	out := make([]*LlmRequest, len(s.waitQueue))
 	for i, w := range s.waitQueue {
 		out[i] = w.req
 	}
+	s.waitMu.Unlock()
+
+	if len(out) <= 1 {
+		return out
+	}
+
+	// Compute per-model oldest wait duration so that once a waiting model crosses agingDeadline,
+	// ALL queued requests for that promoted model batch-drain together before swapping again.
+	oldestEnqueued := make(map[string]time.Time, len(out))
+	promotedModel := make(map[string]bool, len(out))
+	for _, r := range out {
+		if r == nil {
+			continue
+		}
+		k := schedulerModelKey(r.model)
+		ts := r.enqueuedAt
+		if prev, ok := oldestEnqueued[k]; !ok || ts.Before(prev) {
+			oldestEnqueued[k] = ts
+		}
+		if agingDeadline > 0 && !ts.IsZero() && now.Sub(ts) >= agingDeadline {
+			promotedModel[k] = true
+		}
+	}
+
+	slices.SortStableFunc(out, func(a, b *LlmRequest) int {
+		ka := schedulerModelKey(a.model)
+		kb := schedulerModelKey(b.model)
+
+		// 1. Anti-starvation promotion: models that crossed agingDeadline jump ahead and batch together.
+		pa := promotedModel[ka]
+		pb := promotedModel[kb]
+		if pa != pb {
+			if pa {
+				return -1
+			}
+			return 1
+		}
+		if pa && pb && ka != kb {
+			return cmp.Compare(oldestEnqueued[ka].UnixNano(), oldestEnqueued[kb].UnixNano())
+		}
+
+		// 2. Work-conserving throughput affinity: drain models already hot & unparked in VRAM first.
+		ha := hotResident[ka]
+		hb := hotResident[kb]
+		if ha != hb {
+			if ha {
+				return -1
+			}
+			return 1
+		}
+
+		// 3. Optional tie-breaker priority, then strict FIFO enqueueSeq.
+		if a.priority != b.priority {
+			return cmp.Compare(b.priority, a.priority)
+		}
+		return cmp.Compare(a.enqueueSeq, b.enqueueSeq)
+	})
+
 	return out
 }
 
@@ -592,14 +683,20 @@ func (s *Scheduler) tryAcquireIdleReplica(ctx context.Context, req *LlmRequest) 
 	if best == nil {
 		return false
 	}
+	if err := s.wakeParkedRunnerIfNeeded(ctx, best); err != nil {
+		return false
+	}
 	return req.tryUseIdleRunner(best, s.finishedReqCh)
 }
 
 func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle bool) *runnerRef {
 	var best *runnerRef
+	bestCostMS := math.Inf(1)
 	bestPrefix := -1
 	bestFreeKV := -1
 	bestInFlight := int(^uint(0) >> 1)
+
+	totalReqTokens := max(req.estimatedTokens, len(req.prefixHashes)*(prefixHashChunkBytes/3))
 
 	for _, r := range candidates {
 		r.refMu.Lock()
@@ -615,6 +712,8 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 		}
 		capOK := !r.loading && slotOK
 		prefixMatch := r.prefixMatchScoreLocked(req.prefixHashes)
+		parkedBytes := r.weightsParkedBytes
+		hasHostL2 := r.kvL2CachedBytes > 0 || r.kvL2HitTokens > 0
 		r.refMu.Unlock()
 
 		if requireIdle && !idle {
@@ -624,9 +723,18 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 			continue
 		}
 
+		// Estimate time-to-first-token cost (ms): weight unpark H2D DMA + missing-prefix L2/recompute + queue load.
+		unparkMS := float64(parkedBytes) / float64(assumedPCIeBytesPerMS)
+		matchedTokens := min(totalReqTokens, prefixMatch*(prefixHashChunkBytes/3))
+		missingTokens := max(totalReqTokens-matchedTokens, 0)
+		prefixCostMS := estimatePrefixRestoreOrRecomputeMS(missingTokens, hasHostL2)
+		costMS := unparkMS + prefixCostMS + float64(inFlight)*25.0
+
 		better := false
 		if best == nil {
 			better = true
+		} else if math.Abs(costMS-bestCostMS) > 1e-6 {
+			better = costMS < bestCostMS
 		} else if prefixMatch != bestPrefix {
 			better = prefixMatch > bestPrefix
 		} else if freeKV != bestFreeKV {
@@ -636,6 +744,7 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 		}
 		if better {
 			best = r
+			bestCostMS = costMS
 			bestPrefix = prefixMatch
 			bestFreeKV = freeKV
 			bestInFlight = inFlight

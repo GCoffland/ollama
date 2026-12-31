@@ -12,18 +12,22 @@ Start building with open models. Access the latest releases locally or in the cl
 
 ## Fork Features & Enhancements
 
-### 1. Hard GPU-Only Placement (`OLLAMA_GPU_ONLY`) & Byte-Exact C++ Graph Fitting
-- Enforces **100% GPU residency** for model weights, multimodal projectors (`mmproj`), KV cache pools, recurrent state buffers, MTP draft contexts, and compute graphs when `OLLAMA_GPU_ONLY=true` (`1`).
+### 1. Hard GPU-Only Placement (`OLLAMA_GPU_ONLY=true` Default), Virtualized VMM Memory & 5-Tier Page Table
+- Enforces **100% GPU residency by default** (`OLLAMA_GPU_ONLY=true`; set `OLLAMA_GPU_ONLY=false` to opt out) for model weights, multimodal projectors (`mmproj`), KV cache pools, recurrent state buffers, MTP draft contexts, and compute graphs.
+- **Shared-Resource Runners & Per-Request `num_ctx` Reuse:** Loaded runners treat `options.num_ctx` as a per-request token budget rather than restarting `llama-server` whenever a request asks for $\le$ the runner's logical capacity, with no artificial hardcoded maximum context ceiling.
+- **Demand-Paged VMM KV/RS Slabs & Zero-PCIe-Write Partial Weight Parking (`007-vmm-elastic-paging.patch` + `server/vram_ledger.go`):**
+  - On VMM-capable CUDA and ROCm GPUs, `llama_kv_cache` and `llama_memory_recurrent` reserve virtual address space up front (`0 B` physical VRAM) and demand-map `2 MiB`-aligned physical HBM2/GDDR slabs as lowest-page-first 16-token Radix blocks grow, unmapping cold slabs via `POST /internal/vram/trim` after Host-RAM L2 flush.
+  - Multimodal projectors default to **thread-safe lazy loading** (`OLLAMA_LAZY_MMPROJ=true` / `--mmproj-lazy`), saving ~1+ GiB of VRAM on text-only turns until a request containing media arrives, and reclaiming `mmproj` when idle under VRAM pressure.
+  - Read-only GPU model weights allocate inside VMM virtual ranges backed by persistent Host-RAM GGUF `mmap` / repack intervals. Before ever terminating an idle runner (Tier 4), the Go **5-Tier GPU Page Table** reclaims unpinned KV slabs (Tier 1), idle `mmproj`/recurrent slots (Tier 2), and **partial tail weight slabs of idle runners** (`POST /internal/vram/park`, Tier 3 — `0 B` PCIe write on eviction, fast partial H2D wake, while Tier 0 active runners are un-evictable).
 - **Two-Stage Admission + Exact C++ `--fit gpu-only` Right-Sizing (`006-gpu-only-exact-fit.patch`):**
-  - First, the Go scheduler runs a fast pre-flight placement and idle-runner eviction pass (evicting idle runners before rejecting a load, or failing fast with HTTP `503` / `507` if minimum requirements exceed usable VRAM).
-  - Second, inside `llama-server`, `--fit gpu-only` (`--fit-target 256`, `--fit-ctx`, `--fit-min-slots`) constructs real `no_alloc = true` `ggml` graphs after HIP/CUDA + `rocBLAS`/`cuBLAS` context initialization (combining trunk weights, 16-token paged KV, recurrent `RS` slot buffers, speculative/MTP `ctx_dft`, and `mtmd_get_memory_usage()` vision projector + vision compute buffers) to right-size optional recurrent parallel slots and unified paged KV tokens onto exact 16-token boundaries while **strictly forbidding CPU layer spill**.
-- **Accurate Multi-Context `ollama ps` VRAM Accounting:** Accumulates trunk, speculative/MTP (`ctx_dft`), and multimodal projector (`mtmd_model` + `alloc_compute_meta`) GPU buffers without colliding on shared device keys, while replacing dry-run fit-probe measurements cleanly.
+  - First, the Go scheduler runs a fast pre-flight placement and 5-tier reclamation pass (trimming/parking idle slabs before evicting runners, or failing fast with HTTP `503` / `507` if minimum requirements exceed usable VRAM).
+  - Second, inside `llama-server`, `--fit gpu-only` (`--fit-target 256`, `--fit-ctx`, `--fit-min-slots`) constructs real `no_alloc = true` `ggml` graphs after HIP/CUDA + `rocBLAS`/`cuBLAS` context initialization to right-size optional recurrent parallel slots and unified paged KV tokens onto exact 16-token boundaries while **strictly forbidding CPU layer spill**.
+- **Accurate Multi-Context `ollama ps` VRAM Accounting:** Accumulates trunk, speculative/MTP (`ctx_dft`), and multimodal projector (`mtmd_model` + `alloc_compute_meta`) GPU buffers, subtracting unmapped VMM KV/RS capacity and parked weight slabs from `SizeVRAM` while reporting `vram_virtual_bytes`, `vram_parked_bytes`, and `vram_reclaimable_bytes`.
 
-### 2. Elastic Multi-GPU Replica Scheduler, Priority Queue & Hot Reload
+### 2. Elastic Multi-GPU Replica Scheduler, Work-Conserving Batch-Affinity & Aging
 - **Dynamic `1 -> N` Replica Scaling (`OLLAMA_MAX_REPLICAS_PER_MODEL`):** Automatically spawns additional single-GPU or multi-GPU model replicas across idle GPUs when concurrent requests arrive, tracked with per-GPU atomic VRAM reservations.
-- **Prefix-Locality & Load-Aware Routing:** Computes rolling 64-byte chained FNV-1a hashes over incoming system/chat/prompt prefixes and routes requests to the loaded replica with the longest matching cached prefix and available KV headroom.
-- **Multi-GPU Pooling & Coordinated Eviction:** Pools idle GPUs and evicts lower-priority idle single-GPU replicas atomically when scheduling large multi-GPU models.
-- **Three-Tier Request Priority Queue (`X-Ollama-Priority`):** Supports `X-Ollama-Priority: high | normal | low` HTTP request headers with strict priority ordering and immediate queue cleanup on client context cancellation.
+- **Transfer-vs-Recompute Cost & Prefix-Locality Routing:** Scores candidate replicas by weight-unpark H2D DMA cost + `min(recompute_time, host_l2_dma_time)` (restoring prefixes $\ge 128$ tokens from Host-RAM L2 over PCIe while recomputing tiny $< 128$-token prefixes directly) + active queue depth.
+- **Work-Conserving Batch-Affinity + $4 \times T_{\text{wake}}$ Anti-Thrash Quantum + Starvation-Free Aging:** Drains queued requests for hot unparked GPU models first to maximize throughput without requiring manual priority headers, enforces a minimum residency quantum ($4 \times T_{\text{wake}}$) after weight wakeups, and promotes waiting models once their oldest request crosses `OLLAMA_SCHED_AGING_MS` (default `20000` ms) so all requests complete without starvation. (`X-Ollama-Priority: high | normal | low` remains supported as an optional tie-breaker.)
 - **Zero-Downtime Config Reload:** Reload scheduler parameters live via `SIGHUP` (re-reading `~/.ollama/server.json`) or localhost-only `GET /api/admin/config` and `POST /api/admin/config`:
   ```bash
   curl -s http://127.0.0.1:11434/api/admin/config \
@@ -57,7 +61,9 @@ Start building with open models. Access the latest releases locally or in the cl
 
 | Variable / Header / Endpoint | Default | Description |
 |---|---|---|
-| `OLLAMA_GPU_ONLY` | `false` | Require 100% GPU VRAM fit via exact C++ `--fit gpu-only`; refuse CPU layer spill or CPU fallback (`503`/`507`). |
+| `OLLAMA_GPU_ONLY` | `true` | Require 100% GPU VRAM fit via exact C++ `--fit gpu-only`; refuse CPU layer spill or CPU fallback (`503`/`507`). Set `false` to opt out. |
+| `OLLAMA_LAZY_MMPROJ` | `true` | Defer loading multimodal `mmproj` weights until the first request containing media (`--mmproj-lazy`), reclaiming when idle under VRAM pressure. |
+| `OLLAMA_SCHED_AGING_MS` | `20000` | Bounded anti-starvation aging deadline (ms) before queued requests for unloaded/parked models promote ahead of resident work. |
 | `LLAMA_ARG_FIT_TARGET` | `256` (when `OLLAMA_GPU_ONLY=true`) | Per-device free-VRAM safety margin in MiB preserved by `llama-server --fit`. |
 | `GGML_HIP_VMM` | auto (`1` discrete CDNA/RDNA1–3, `0` RDNA4/APU) | Runtime override (`0` or `1`) for HIP Virtual Memory Management (`ggml_cuda_pool_vmm`). |
 | `OLLAMA_MAX_REPLICAS_PER_MODEL` | `0` (auto) | Maximum elastic GPU replicas per loaded model across available GPUs. |

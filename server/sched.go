@@ -62,12 +62,14 @@ type LlmRequest struct {
 	shift *bool
 
 	assignedRunner   *runnerRef
-	spawningReplica  bool
-	prefixHashes     []uint64
+	spawningReplica     bool
+	vmmReclaimAttempted bool
+	prefixHashes        []uint64
 	estimatedTokens  int
 	reservedKVTokens int
 	priority         int
 	enqueueSeq       uint64
+	enqueuedAt       time.Time
 }
 
 type Scheduler struct {
@@ -93,6 +95,7 @@ type Scheduler struct {
 	kvBudgetOverride         *string
 	splitModeOverride        *string
 	hostKVCacheBytesOverride *uint64
+	agingDeadlineOverride    *time.Duration
 	hostKVCacheDir           string
 	ownsHostKVCacheDir       bool
 
@@ -354,6 +357,7 @@ func (s *Scheduler) getRunnerWithCtxSource(c context.Context, m *Model, opts api
 		prefixHashes:    meta.prefixHashes,
 		estimatedTokens: meta.estimatedTokens,
 		enqueueSeq:      s.enqueueSeq.Add(1),
+		enqueuedAt:      time.Now(),
 	}
 
 	if s.tryAcquireIdleReplica(c, req) {
@@ -453,6 +457,10 @@ func (s *Scheduler) dispatchHighestPriorityRunnable(ctx context.Context, maxRunn
 		// Step 1 & 2: Idle compatible replica holding longest matching prefix, else any idle replica.
 		if idleBest := selectBestReplica(compatibleReplicas, pending, true); idleBest != nil {
 			if !s.removeWaiter(pending) {
+				continue
+			}
+			if err := s.wakeParkedRunnerIfNeeded(ctx, idleBest); err != nil {
+				s.enqueueWaiter(pending)
 				continue
 			}
 			if pending.tryUseIdleRunner(idleBest, s.finishedReqCh) {
@@ -573,9 +581,11 @@ func (s *Scheduler) executePendingLoadOrDispatch(ctx context.Context, pending *L
 		}
 
 		if idleBest := selectBestReplica(compatibleReplicas, pending, true); idleBest != nil {
-			if pending.tryUseIdleRunner(idleBest, s.finishedReqCh) {
-				logutil.Trace("dispatched to idle replica", "model", pendingKey, "replica", idleBest.replicaID)
-				return true
+			if err := s.wakeParkedRunnerIfNeeded(ctx, idleBest); err == nil {
+				if pending.tryUseIdleRunner(idleBest, s.finishedReqCh) {
+					logutil.Trace("dispatched to idle replica", "model", pendingKey, "replica", idleBest.replicaID)
+					return true
+				}
 			}
 		}
 
@@ -647,6 +657,16 @@ func (s *Scheduler) executePendingLoadOrDispatch(ctx context.Context, pending *L
 				if !needEvict {
 					slog.Debug("new model/replica fits with existing models, loading")
 					return true
+				}
+				// Tier 1 -> Tier 2 -> Tier 3 reclamation across loaded VMM runners before Tier 4 process eviction!
+				if !pending.vmmReclaimAttempted {
+					pending.vmmReclaimAttempted = true
+					wantBytes := max(uint64(2*format.GibiByte), uint64(modelFileSize(pending.model.ModelPath)))
+					if freed := s.reclaimVRAMForLoad(ctx, pendingKey, wantBytes); freed > 0 {
+						slog.Info("reclaimed VRAM via VMM page table without unloading runners",
+							"for_model", pendingKey, "freed", format.HumanBytes2(freed))
+						continue
+					}
 				}
 				if pending.oomRetryAttempted {
 					if !s.evictAllAndWait(ctx, pendingKey) {
@@ -1957,6 +1977,7 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 					if res := r.reservedVRAM[gpu.DeviceID]; res > used {
 						used = res
 					}
+					used = r.effectiveMappedVRAMForGPULocked(gpu.DeviceID, used)
 					predMap[gpu.DeviceID] += used
 				}
 			} else {
@@ -2022,6 +2043,15 @@ type runnerRef struct {
 	kvL2CachedBytes     uint64
 	kvLiveTelemetry     bool
 
+	// VMM 5-tier page table & anti-thrash residency quantum tracking
+	vramLiveTelemetry    bool
+	vramStatus           llm.VRAMStatus
+	vramUnmappedDelta    uint64
+	vramReclaimableBytes uint64
+	weightsParkedBytes   uint64
+	lastWakeDuration     time.Duration
+	residencyHoldUntil   time.Time
+
 	sessionDuration time.Duration
 	expireTimer     *time.Timer
 	expiresAt       time.Time
@@ -2081,7 +2111,8 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	optsExisting := runner.Options.Runner
 	optsNew := req.opts.Runner
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
-	if runner.numCtxAuto && req.numCtxAuto {
+	runnerCap := max(optsExisting.NumCtx, runner.kvTotalTokens)
+	if (runner.numCtxAuto && req.numCtxAuto) || (optsNew.NumCtx > 0 && optsNew.NumCtx <= runnerCap) {
 		optsNew.NumCtx = optsExisting.NumCtx
 	}
 	if runner.numBatchAuto && req.numBatchAuto {
@@ -2481,6 +2512,9 @@ type loadedModel struct {
 	l2HitTokens       uint64
 	l2CachedBytes     uint64
 	splitMode         string
+	vramVirtualBytes     uint64
+	vramParkedBytes      uint64
+	vramReclaimableBytes uint64
 }
 
 // loadedModels returns a snapshot of the currently loaded models for status
@@ -2498,6 +2532,7 @@ func (s *Scheduler) loadedModels() []loadedModel {
 	models := make([]loadedModel, 0, len(runners))
 	for _, r := range runners {
 		r.refreshKVTelemetry(pollCtx)
+		r.refreshVRAMTelemetry(pollCtx)
 		r.refMu.Lock()
 		m := r.model.Load()
 		if m == nil {
@@ -2540,8 +2575,14 @@ func (s *Scheduler) loadedModels() []loadedModel {
 			lm.contextLength = r.llama.ContextLength()
 			total, vram := r.llama.MemorySize()
 			lm.size = int64(total)
-			lm.sizeVRAM = int64(vram)
+			lm.sizeVRAM = int64(r.effectiveMappedVRAMLocked(vram))
+			lm.vramVirtualBytes = vram
+		} else {
+			lm.sizeVRAM = int64(r.effectiveMappedVRAMLocked(r.vramSize))
+			lm.vramVirtualBytes = r.vramSize
 		}
+		lm.vramParkedBytes = r.weightsParkedBytes
+		lm.vramReclaimableBytes = r.vramReclaimableBytes
 		// The scheduler waits to set expiresAt, so a model that is still
 		// loading may have the zero value. Estimate expiration from the
 		// session duration instead.

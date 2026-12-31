@@ -196,6 +196,13 @@ func Bool(k string) func() bool {
 	}
 }
 
+func BoolTrue(k string) func() bool {
+	withDefault := BoolWithDefault(k)
+	return func() bool {
+		return withDefault(true)
+	}
+}
+
 // LogLevel returns the log level for the application.
 // Values are 0 or false INFO (Default), 1 or true DEBUG, 2 TRACE
 func LogLevel() slog.Level {
@@ -234,8 +241,10 @@ var (
 	NoPrune = Bool("OLLAMA_NOPRUNE")
 	// SchedSpread allows scheduling models across all GPUs.
 	SchedSpread = Bool("OLLAMA_SCHED_SPREAD")
-	// GpuOnly refuses to load models that cannot fit 100% in GPU VRAM without CPU layer spill.
-	GpuOnly = Bool("OLLAMA_GPU_ONLY")
+	// GpuOnly refuses to load models that cannot fit 100% in GPU VRAM without CPU layer spill (default: true).
+	GpuOnly = BoolTrue("OLLAMA_GPU_ONLY")
+	// LazyMMProj defers loading multimodal mmproj weights until the first request containing media (default: true).
+	LazyMMProj = BoolTrue("OLLAMA_LAZY_MMPROJ")
 	// MaxReplicasPerModel caps dynamic single-GPU replicas per model (0 = auto up to GPU count).
 	MaxReplicasPerModel = Uint("OLLAMA_MAX_REPLICAS_PER_MODEL", 0)
 	// KvVRAMBudget configures per-runner GPU KV page pool budget (bytes, GiB/MiB, or fraction).
@@ -357,7 +366,8 @@ func AsMap() map[string]EnvVar {
 		"OLLAMA_NUM_PARALLEL":         {"OLLAMA_NUM_PARALLEL", NumParallel(), "Maximum number of parallel requests (0 selects the backend default)"},
 		"OLLAMA_ORIGINS":              {"OLLAMA_ORIGINS", AllowedOrigins(), "A comma separated list of allowed origins"},
 		"OLLAMA_SCHED_SPREAD":           {"OLLAMA_SCHED_SPREAD", SchedSpread(), "Always schedule model across all GPUs"},
-		"OLLAMA_GPU_ONLY":               {"OLLAMA_GPU_ONLY", GpuOnly(), "Require 100% GPU VRAM fit and refuse CPU layer offloading"},
+		"OLLAMA_GPU_ONLY":               {"OLLAMA_GPU_ONLY", GpuOnly(), "Require 100% GPU VRAM fit and refuse CPU layer offloading (default: true)"},
+		"OLLAMA_LAZY_MMPROJ":            {"OLLAMA_LAZY_MMPROJ", LazyMMProj(), "Defer loading multimodal projector weights until media arrives (default: true)"},
 		"OLLAMA_MAX_REPLICAS_PER_MODEL": {"OLLAMA_MAX_REPLICAS_PER_MODEL", MaxReplicasPerModel(), "Maximum dynamic replicas per model across GPUs (0 = auto)"},
 		"OLLAMA_KV_VRAM_BUDGET":         {"OLLAMA_KV_VRAM_BUDGET", KvVRAMBudget(), "Per-runner GPU KV cache VRAM budget (e.g. 12GiB or 0.85)"},
 		"OLLAMA_SPLIT_MODE":             {"OLLAMA_SPLIT_MODE", SplitMode(), "Multi-GPU split mode: auto, tp, or layer"},

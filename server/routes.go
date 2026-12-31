@@ -3007,9 +3007,12 @@ func (s *Server) PsHandler(c *gin.Context) {
 			KVUtilization:     kvUtil,
 			RadixCachedTokens: v.radixCachedTokens,
 			RadixHitTokens:    v.radixHitTokens,
-			L2HitTokens:       v.l2HitTokens,
-			L2CachedBytes:     v.l2CachedBytes,
-			SplitMode:         v.splitMode,
+			L2HitTokens:          v.l2HitTokens,
+			L2CachedBytes:        v.l2CachedBytes,
+			SplitMode:            v.splitMode,
+			VRAMVirtualBytes:     v.vramVirtualBytes,
+			VRAMParkedBytes:      v.vramParkedBytes,
+			VRAMReclaimableBytes: v.vramReclaimableBytes,
 		}
 
 		models = append(models, mr)
