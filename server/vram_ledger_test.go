@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ollama/ollama/api"
@@ -496,5 +498,211 @@ func TestLiveSchedulerAndLlamaServerEndToEndOnGPU(t *testing.T) {
 	require.Equal(t, 5, gotGPULayers)
 	require.Greater(t, gotDevCount, 0)
 	require.Greater(t, gotPCIe, 0.0, "expected live measured PCIe H2D throughput from UnparkWeights")
+}
+
+func TestPsPhysicalSize100PercentGPUAndRetryQueueSuperseding(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	s := InitScheduler(ctx)
+	gpuID := ml.DeviceID{ID: "0", Library: "ROCm"}
+
+	// 1. Verify 100% GPU runner with unmapped VMM KV + parked weights sets lm.size == lm.sizeVRAM
+	// so ollama ps reports "100% GPU (... parked)" instead of bogus "6%/94% CPU/GPU".
+	virt := &mockVirtualLlm{
+		mockLlm: mockLlm{
+			vramSize:  31 * format.GibiByte,
+			totalSize: 31 * format.GibiByte,
+			vramByGPU: map[ml.DeviceID]uint64{gpuID: 31 * format.GibiByte},
+		},
+		status: llm.VRAMStatus{
+			VMMSupported:        true,
+			KVVMM:               true,
+			KVVirtualBytes:      2 * format.GibiByte,
+			KVMappedBytes:       128 * format.MebiByte,
+			WeightsVMM:          true,
+			WeightsVirtualBytes: 28 * format.GibiByte,
+			WeightsMappedBytes:  (28 * format.GibiByte) - (512 * format.MebiByte),
+			WeightsParkedBytes:  512 * format.MebiByte,
+		},
+	}
+	r := &runnerRef{
+		llama:     virt,
+		modelKey:  "qwen38-27b",
+		gpus:      []ml.DeviceID{gpuID},
+		vramSize:  31 * format.GibiByte,
+		totalSize: 31 * format.GibiByte,
+	}
+	r.model.Store(&Model{Name: "qwen3.8:27b", ShortName: "qwen3.8:27b", ModelPath: "qwen38-27b"})
+	s.loadedMu.Lock()
+	s.addLoadedRunnerLocked(r)
+	s.loadedMu.Unlock()
+
+	loaded := s.loadedModels()
+	require.Len(t, loaded, 1)
+	require.Equal(t, loaded[0].sizeVRAM, loaded[0].size, "100% GPU VMM model must report physical Size == SizeVRAM")
+	require.Equal(t, uint64(31*format.GibiByte), loaded[0].vramVirtualBytes)
+	require.Equal(t, uint64(512*format.MebiByte), loaded[0].vramParkedBytes)
+
+	// 2. Verify Retry Queue Superseding: when the same client sends Retry #2 for the exact same request
+	// (same clientID + same requestDigest) while Attempt #1 is still queued in waitQueue, Attempt #1 is
+	// superseded immediately with context.Canceled (499) so duplicate zombie retries never pile up!
+	m := &Model{Name: "qwen3.8:27b", ModelPath: "qwen38-27b"}
+	attempt1 := &LlmRequest{
+		ctx:           ctx,
+		model:         m,
+		clientID:      "192.0.2.84",
+		requestDigest: 0xdeadbeefcafe0001,
+		enqueuedAt:    time.Now().Add(-10 * time.Second),
+		errCh:         make(chan error, 1),
+	}
+	retry2 := &LlmRequest{
+		ctx:             ctx,
+		model:           m,
+		clientID:        "192.0.2.84",
+		requestDigest:   0xdeadbeefcafe0001,
+		isExplicitRetry: true,
+		errCh:           make(chan error, 1),
+	}
+	s.enqueueWaiter(attempt1)
+	s.enqueueWaiter(retry2)
+
+	snap := s.orderedWaitQueueSnapshot()
+	require.Len(t, snap, 1, "retry from same client with identical requestDigest must supersede stale queued attempt")
+	require.Equal(t, retry2, snap[0])
+	select {
+	case err1 := <-attempt1.errCh:
+		require.ErrorIs(t, err1, context.Canceled)
+	default:
+		t.Fatal("superseded attempt1 did not receive context.Canceled")
+	}
+
+	// 2b. Simultaneous parallel burst delayed >= 5s before entering waitQueue MUST NOT cancel each other,
+	// and re-parking an older request (lower enqueueSeq) MUST NOT cancel a newer queued request!
+	sBurst := InitScheduler(ctx)
+	burstTime := time.Now().Add(-8 * time.Second)
+	b1 := &LlmRequest{ctx: ctx, model: m, clientID: "192.0.2.84", requestDigest: 0x1111, enqueueSeq: 10, enqueuedAt: burstTime, errCh: make(chan error, 1)}
+	b2 := &LlmRequest{ctx: ctx, model: m, clientID: "192.0.2.84", requestDigest: 0x1111, enqueueSeq: 11, enqueuedAt: burstTime.Add(50 * time.Millisecond), errCh: make(chan error, 1)}
+	sBurst.enqueueWaiter(b1)
+	sBurst.enqueueWaiter(b2)
+	require.Len(t, sBurst.orderedWaitQueueSnapshot(), 2, "simultaneous parallel burst must never self-cancel even if delayed >= 5s")
+
+	newer := &LlmRequest{ctx: ctx, model: m, clientID: "192.0.2.84", requestDigest: 0x1111, enqueueSeq: 20, enqueuedAt: time.Now(), errCh: make(chan error, 1)}
+	sBurst.removeWaiter(b1)
+	sBurst.removeWaiter(b2)
+	sBurst.enqueueWaiter(newer)
+	// Re-parking older b1 (enqueueSeq 10 < 20) must NOT supersede newer (enqueueSeq 20)!
+	sBurst.enqueueWaiter(b1)
+	require.Len(t, sBurst.orderedWaitQueueSnapshot(), 2, "re-parked older request must never cancel a newer request")
+
+	// 2c. Independent live callers behind a shared NAT/gateway IP (isExplicitRetry=false) >= 5s apart
+	// MUST NOT cancel each other, and retryClientIdentity must use RemoteAddr rather than spoofable X-Forwarded-For!
+	sShared := InitScheduler(ctx)
+	u1 := &LlmRequest{ctx: ctx, model: m, clientID: "192.0.2.84", requestDigest: 0x2222, enqueuedAt: time.Now().Add(-12 * time.Second), errCh: make(chan error, 1)}
+	u2 := &LlmRequest{ctx: ctx, model: m, clientID: "192.0.2.84", requestDigest: 0x2222, isExplicitRetry: false, errCh: make(chan error, 1)}
+	sShared.enqueueWaiter(u1)
+	sShared.enqueueWaiter(u2)
+	require.Len(t, sShared.orderedWaitQueueSnapshot(), 2, "non-retry requests sharing a gateway IP must not cancel live peers")
+
+	gin.SetMode(gin.TestMode)
+	wRec := httptest.NewRecorder()
+	cTest, _ := gin.CreateTestContext(wRec)
+	httpReq := httptest.NewRequest("POST", "/api/chat", nil)
+	httpReq.RemoteAddr = "192.0.2.84:54321"
+	httpReq.Header.Set("X-Forwarded-For", "192.0.2.99")
+	cTest.Request = httpReq
+	cid, isRetry := retryClientIdentity(cTest)
+	require.Equal(t, "192.0.2.84", cid, "retryClientIdentity must ignore spoofable X-Forwarded-For")
+	require.False(t, isRetry)
+	httpReq.Header.Set("X-Stainless-Retry-Count", "2")
+	cid, isRetry = retryClientIdentity(cTest)
+	require.Equal(t, "192.0.2.84", cid)
+	require.True(t, isRetry)
+
+	// 3. Non-idle selectBestReplica(..., requireIdle=false) must NEVER select a runner with parked weights!
+	parkedBusy := &runnerRef{
+		llama:              &mockLlm{},
+		numParallel:        4,
+		vramLiveTelemetry:  true,
+		weightsParkedBytes: 512 * uint64(format.MebiByte),
+	}
+	require.Nil(t, selectBestReplica([]*runnerRef{parkedBusy}, &LlmRequest{opts: api.DefaultOptions()}, false),
+		"non-idle selectBestReplica must never dispatch onto a runner with unmapped parked weights")
+
+	// 4. End-to-end embedding -> large 28 GiB (>80% of 32 GiB!) load order co-residency via real s.load():
+	// Pass 1 returns needEvict=true with exact vmmRequiredDeficit (including freeReserve);
+	// after reclaimVRAMForLoad parks tail slabs on idle embedding donor, Pass 2 s.load(..., requireFull=true)
+	// MUST succeed (needEvict=false) without hitting the legacy 80% non-gpuOnly eviction threshold!
+	t.Setenv("OLLAMA_GPU_ONLY", "true")
+	sCo := InitScheduler(ctx)
+	embedVirt := &mockVirtualLlm{
+		mockLlm: mockLlm{
+			vramSize:  1536 * format.MebiByte,
+			totalSize: 1536 * format.MebiByte,
+			vramByGPU: map[ml.DeviceID]uint64{gpuID: 1536 * format.MebiByte},
+		},
+		status: llm.VRAMStatus{
+			VMMSupported:        true,
+			WeightsVMM:          true,
+			WeightsVirtualBytes: 1280 * format.MebiByte,
+			WeightsMappedBytes:  1280 * format.MebiByte,
+		},
+	}
+	embedRunner := &runnerRef{
+		llama:     embedVirt,
+		modelKey:  "embed-donor",
+		gpus:      []ml.DeviceID{gpuID},
+		vramSize:  1536 * format.MebiByte,
+		totalSize: 1536 * format.MebiByte,
+	}
+	embedRunner.model.Store(&Model{Name: "embed:0.6b", ShortName: "embed:0.6b", ModelPath: "embed-donor"})
+	sCo.loadedMu.Lock()
+	sCo.addLoadedRunnerLocked(embedRunner)
+	sCo.loadedMu.Unlock()
+
+	sCo.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, cfg llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		return &mockLlm{modelPath: modelPath}, nil
+	}
+	bigPath := writeExecutableLlamaGGUFForServerTest(t, 2, 128, 4, 256, 65536)
+	require.NoError(t, os.Truncate(bigPath, 29_500_000_000)) // ~27.47 GiB (> 80% of 32 GiB!)
+	bigModel := &Model{
+		Name:      "big-27b:q8",
+		ShortName: "big-27b:q8",
+		ModelPath: bigPath,
+	}
+	sysInfo := ml.SystemInfo{TotalMemory: 128 * format.GibiByte, FreeMemory: 100 * format.GibiByte}
+	gpusBefore := []ml.DeviceInfo{{
+		DeviceID:    gpuID,
+		Name:        "ROCm0",
+		TotalMemory: 32 * format.GibiByte,
+		FreeMemory:  (32 * format.GibiByte) - (1536 * format.MebiByte), // 30.5 GiB free initially
+	}}
+	// Make bigPath slightly tighter so Pass 1 needs ~900 MiB from embedRunner
+	require.NoError(t, os.Truncate(bigPath, int64(30*format.GibiByte+256*format.MebiByte)))
+	optsBig := api.DefaultOptions()
+	optsBig.NumCtx = 4096
+	reqBig := &LlmRequest{
+		ctx:       ctx,
+		model:     bigModel,
+		opts:      optsBig,
+		successCh: make(chan *runnerRef, 1),
+		errCh:     make(chan error, 1),
+	}
+	needEvict1 := sCo.load(reqBig, sysInfo, gpusBefore, true)
+	require.True(t, needEvict1, "Pass 1 must request VMM reclamation before loading 30.25 GiB model into 30.5 GiB free")
+	require.Greater(t, reqBig.vmmRequiredDeficit, uint64(512*format.MebiByte), "vmmRequiredDeficit must include runtime scratch reserve")
+
+	reqBig.vmmReclaimAttempted = true
+	freed := sCo.reclaimVRAMForLoad(ctx, schedulerModelKey(bigModel), reqBig.vmmRequiredDeficit)
+	require.GreaterOrEqual(t, freed, reqBig.vmmRequiredDeficit)
+
+	gpusAfter := []ml.DeviceInfo{{
+		DeviceID:    gpuID,
+		Name:        "ROCm0",
+		TotalMemory: 32 * format.GibiByte,
+		FreeMemory:  gpusBefore[0].FreeMemory + freed,
+	}}
+	needEvict2 := sCo.load(reqBig, sysInfo, gpusAfter, true)
+	require.False(t, needEvict2, "Pass 2 after VMM partial weight park MUST load without evicting donor runner on 80%% check")
 }
 

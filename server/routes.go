@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"image"
 	"io"
 	"io/fs"
@@ -21,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -295,6 +297,30 @@ func extractNumPredictHint(opts map[string]any) int {
 		}
 	}
 	return 0
+}
+
+func sendResponseItem(consumerDone <-chan struct{}, ch chan<- any, v any) bool {
+	select {
+	case ch <- v:
+		return true
+	case <-consumerDone:
+		return false
+	}
+}
+
+func retryClientIdentity(c *gin.Context) (string, bool) {
+	remoteIP := c.RemoteIP()
+	if idem := strings.TrimSpace(c.GetHeader("Idempotency-Key")); idem != "" {
+		return remoteIP + "|idem:" + idem, true
+	}
+	for _, hdr := range []string{"X-Stainless-Retry-Count", "X-Retry-Count"} {
+		if raw := strings.TrimSpace(c.GetHeader(hdr)); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				return remoteIP, true
+			}
+		}
+	}
+	return remoteIP, false
 }
 
 // scheduleRunner schedules a runner after validating inputs such as capabilities and model options.
@@ -631,12 +657,52 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	if len(req.Format) > 0 {
 		totalGenBytes += len(req.Format)
 	}
-	genSchedCtx := WithRequestSchedulingMetaFull(
+	genHasher := fnv.New64a()
+	_ = json.NewEncoder(genHasher).Encode(struct {
+		Model       string          `json:"model"`
+		System      string          `json:"system,omitempty"`
+		Prompt      string          `json:"prompt"`
+		Suffix      string          `json:"suffix,omitempty"`
+		Images      []api.ImageData `json:"images,omitempty"`
+		Context     []int           `json:"context,omitempty"`
+		Format      json.RawMessage `json:"format,omitempty"`
+		Template    string          `json:"template,omitempty"`
+		Stream      *bool           `json:"stream,omitempty"`
+		Shift       *bool           `json:"shift,omitempty"`
+		Truncate    *bool           `json:"truncate,omitempty"`
+		Raw         bool            `json:"raw,omitempty"`
+		Think       *api.ThinkValue `json:"think,omitempty"`
+		Logprobs    bool            `json:"logprobs,omitempty"`
+		TopLogprobs int             `json:"top_logprobs,omitempty"`
+		Options     map[string]any  `json:"options,omitempty"`
+	}{
+		Model:       req.Model,
+		System:      req.System,
+		Prompt:      req.Prompt,
+		Suffix:      req.Suffix,
+		Images:      req.Images,
+		Context:     req.Context,
+		Format:      req.Format,
+		Template:    req.Template,
+		Stream:      req.Stream,
+		Shift:       req.Shift,
+		Truncate:    req.Truncate,
+		Raw:         req.Raw,
+		Think:       req.Think,
+		Logprobs:    req.Logprobs,
+		TopLogprobs: req.TopLogprobs,
+		Options:     req.Options,
+	})
+	genClientID, genIsRetry := retryClientIdentity(c)
+	genSchedCtx := WithRequestSchedulingMetaAndRetry(
 		c.Request.Context(),
 		ParseRequestPriority(c.GetHeader("X-Ollama-Priority")),
 		genPrefixBuilder.String(),
 		totalGenBytes,
 		extractNumPredictHint(req.Options),
+		genClientID,
+		genHasher.Sum64(),
+		genIsRetry,
 	)
 	r, m, opts, err := s.scheduleRunnerForModel(genSchedCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
@@ -717,6 +783,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			slog.Warn("the context field is deprecated and will be removed in a future version of Ollama")
 			s, err := r.Detokenize(c.Request.Context(), req.Context)
 			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(c.Request.Context().Err(), context.Canceled) {
+					c.JSON(499, gin.H{"error": "request canceled"})
+					return
+				}
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 				return
 			}
@@ -741,6 +811,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					TopLogprobs: req.TopLogprobs,
 				}, genTruncate)
 				if err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(c.Request.Context().Err(), context.Canceled) {
+						c.JSON(499, gin.H{"error": "request canceled"})
+						return
+					}
 					slog.Error("chat template prompt error", "error", err)
 					var serr api.StatusError
 					if errors.As(err, &serr) {
@@ -757,6 +831,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				}
 				prompt, err = r.ApplyChatTemplate(c.Request.Context(), nativeReq)
 				if err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(c.Request.Context().Err(), context.Canceled) {
+						c.JSON(499, gin.H{"error": "request canceled"})
+						return
+					}
 					var serr api.StatusError
 					if errors.As(err, &serr) {
 						c.JSON(serr.StatusCode, gin.H{"error": serr.ErrorMessage})
@@ -773,6 +851,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			} else {
 				prompt, media, err = chatPrompt(c.Request.Context(), m, r.Tokenize, optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
 				if err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(c.Request.Context().Err(), context.Canceled) {
+						c.JSON(499, gin.H{"error": "request canceled"})
+						return
+					}
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
 				}
@@ -826,14 +908,24 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
-	ch := make(chan any)
+	reqCtx := c.Request.Context()
+	consumerDone := make(chan struct{})
+	defer close(consumerDone)
+	ch := make(chan any, 1)
 	go func() {
 		// TODO (jmorganca): avoid building the response twice both here and below
 		var sb strings.Builder
 		defer close(ch)
 
-		ctx, cancel := context.WithCancel(c.Request.Context())
+		ctx, cancel := context.WithCancel(reqCtx)
 		defer cancel()
+		go func() {
+			select {
+			case <-consumerDone:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 		var parserErr error
 
 		// A raw prompt gives no way to tell where the response starts, so the
@@ -895,7 +987,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			}
 
 			if _, err := sb.WriteString(cr.Content); err != nil {
-				ch <- gin.H{"error": err.Error()}
+				sendResponseItem(consumerDone, ch, gin.H{"error": err.Error()})
 			}
 
 			if cr.Done {
@@ -904,9 +996,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 
 				if !req.Raw {
-					tokens, err := r.Tokenize(c.Request.Context(), prompt+sb.String())
+					tokens, err := r.Tokenize(ctx, prompt+sb.String())
 					if err != nil {
-						ch <- gin.H{"error": err.Error()}
+						sendResponseItem(consumerDone, ch, gin.H{"error": err.Error()})
 						return
 					}
 					res.Context = tokens
@@ -918,26 +1010,28 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				// visible content, otherwise generate logprobs disappear for models with
 				// builtin thinking/tool parsers.
 				if res.Response != "" || res.Thinking != "" || res.Done || len(res.ToolCalls) > 0 || len(res.Logprobs) > 0 {
-					ch <- res
+					sendResponseItem(consumerDone, ch, res)
 				}
 
 				return
 			}
 
-			ch <- res
+			sendResponseItem(consumerDone, ch, res)
 		}); err != nil {
 			if parserErr == nil {
 				s.sched.expireRunnersForRuntimeOOM(m, err)
 				var serr api.StatusError
-				if errors.As(err, &serr) {
-					ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
+				if errors.Is(err, context.Canceled) || errors.Is(reqCtx.Err(), context.Canceled) {
+					sendResponseItem(consumerDone, ch, gin.H{"error": "request canceled", "status": 499})
+				} else if errors.As(err, &serr) {
+					sendResponseItem(consumerDone, ch, gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode})
 				} else {
-					ch <- gin.H{"error": err.Error()}
+					sendResponseItem(consumerDone, ch, gin.H{"error": err.Error()})
 				}
 			}
 		}
 		if parserErr != nil {
-			ch <- gin.H{"error": parserErr.Error()}
+			sendResponseItem(consumerDone, ch, gin.H{"error": parserErr.Error()})
 		}
 	}()
 
@@ -3453,6 +3547,32 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	var chatPrefixBuilder strings.Builder
+	reqHasher := fnv.New64a()
+	_ = json.NewEncoder(reqHasher).Encode(struct {
+		Model       string          `json:"model"`
+		Messages    []api.Message   `json:"messages"`
+		Tools       []api.Tool      `json:"tools,omitempty"`
+		Format      json.RawMessage `json:"format,omitempty"`
+		Stream      *bool           `json:"stream,omitempty"`
+		Shift       *bool           `json:"shift,omitempty"`
+		Truncate    *bool           `json:"truncate,omitempty"`
+		Think       *api.ThinkValue `json:"think,omitempty"`
+		Logprobs    bool            `json:"logprobs,omitempty"`
+		TopLogprobs int             `json:"top_logprobs,omitempty"`
+		Options     map[string]any  `json:"options,omitempty"`
+	}{
+		Model:       req.Model,
+		Messages:    req.Messages,
+		Tools:       req.Tools,
+		Format:      req.Format,
+		Stream:      req.Stream,
+		Shift:       req.Shift,
+		Truncate:    req.Truncate,
+		Think:       req.Think,
+		Logprobs:    req.Logprobs,
+		TopLogprobs: req.TopLogprobs,
+		Options:     req.Options,
+	})
 	maxSampleBytes := prefixHashChunkBytes * maxPrefixChunks
 	totalChatBytes := 0
 	for _, msg := range req.Messages {
@@ -3480,12 +3600,16 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			totalChatBytes += len(toolBytes)
 		}
 	}
-	chatSchedCtx := WithRequestSchedulingMetaFull(
+	chatClientID, chatIsRetry := retryClientIdentity(c)
+	chatSchedCtx := WithRequestSchedulingMetaAndRetry(
 		c.Request.Context(),
 		ParseRequestPriority(c.GetHeader("X-Ollama-Priority")),
 		chatPrefixBuilder.String(),
 		totalChatBytes,
 		extractNumPredictHint(req.Options),
+		chatClientID,
+		reqHasher.Sum64(),
+		chatIsRetry,
 	)
 	r, m, opts, err := s.scheduleRunnerForModel(chatSchedCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
@@ -3551,9 +3675,18 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	if m.IsMLX() {
 		truncate = false
 	}
+	if errors.Is(c.Request.Context().Err(), context.Canceled) {
+		c.JSON(499, gin.H{"error": "request canceled"})
+		return
+	}
 	promptOpts := optionsForPrompt(opts, r)
 	prompt, media, err := chatPrompt(c.Request.Context(), m, r.Tokenize, promptOpts, msgs, processedTools, req.Think, truncate)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(c.Request.Context().Err(), context.Canceled) {
+			slog.Debug("chat prompt canceled by client", "error", err)
+			c.JSON(499, gin.H{"error": "request canceled"})
+			return
+		}
 		slog.Error("chat prompt error", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -3590,12 +3723,22 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		toolParser = tools.NewParser(m.Template.Template, req.Tools)
 	}
 
-	ch := make(chan any)
+	reqCtx := c.Request.Context()
+	consumerDone := make(chan struct{})
+	defer close(consumerDone)
+	ch := make(chan any, 1)
 	go func() {
 		defer close(ch)
 
-		ctx, cancel := context.WithCancel(c.Request.Context())
+		ctx, cancel := context.WithCancel(reqCtx)
 		defer cancel()
+		go func() {
+			select {
+			case <-consumerDone:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 
 		var parserErr error
 
@@ -3659,7 +3802,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 				if res.Message.Content != "" || res.Message.Thinking != "" || len(res.Message.ToolCalls) > 0 || r.Done || len(res.Logprobs) > 0 {
 					slog.Log(ctx, logutil.LevelTrace, "builtin parser output", "parser", parserName, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
-					ch <- res
+					sendResponseItem(consumerDone, ch, res)
 				} else {
 					slog.Log(ctx, logutil.LevelTrace, "builtin parser empty output", "parser", parserName)
 				}
@@ -3692,30 +3835,32 @@ func (s *Server) ChatHandler(c *gin.Context) {
 						logprobRes := res
 						logprobRes.Message.Content = ""
 						logprobRes.Message.ToolCalls = nil
-						ch <- logprobRes
+						sendResponseItem(consumerDone, ch, logprobRes)
 					}
 
 					if r.Done {
 						res.Message.Content = toolParser.Content()
-						ch <- res
+						sendResponseItem(consumerDone, ch, res)
 					}
 					return
 				}
 			}
 
-			ch <- res
+			sendResponseItem(consumerDone, ch, res)
 		})
 		if parserErr != nil {
-			ch <- gin.H{"error": parserErr.Error()}
+			sendResponseItem(consumerDone, ch, gin.H{"error": parserErr.Error()})
 			return
 		}
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
 			var serr api.StatusError
-			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
+			if errors.Is(err, context.Canceled) || errors.Is(reqCtx.Err(), context.Canceled) {
+				sendResponseItem(consumerDone, ch, gin.H{"error": "request canceled", "status": 499})
+			} else if errors.As(err, &serr) {
+				sendResponseItem(consumerDone, ch, gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode})
 			} else {
-				ch <- gin.H{"error": err.Error()}
+				sendResponseItem(consumerDone, ch, gin.H{"error": err.Error()})
 			}
 		}
 	}()
@@ -3742,6 +3887,11 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		TopLogprobs: req.TopLogprobs,
 	}, truncate)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(c.Request.Context().Err(), context.Canceled) {
+			slog.Debug("native chat prompt canceled by client", "error", err)
+			c.JSON(499, gin.H{"error": "request canceled"})
+			return
+		}
 		slog.Error("chat template prompt error", "error", err)
 		var serr api.StatusError
 		if errors.As(err, &serr) {
@@ -3775,11 +3925,24 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		return
 	}
 
-	ch := make(chan any)
+	reqCtx := c.Request.Context()
+	consumerDone := make(chan struct{})
+	defer close(consumerDone)
+	ch := make(chan any, 1)
 	go func() {
 		defer close(ch)
 
-		err := r.Chat(c.Request.Context(), nativeReq, func(r llm.ChatResponse) {
+		ctx, cancel := context.WithCancel(reqCtx)
+		defer cancel()
+		go func() {
+			select {
+			case <-consumerDone:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+
+		err := r.Chat(ctx, nativeReq, func(r llm.ChatResponse) {
 			res := api.ChatResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
@@ -3805,15 +3968,17 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 			}
 
-			ch <- res
+			sendResponseItem(consumerDone, ch, res)
 		})
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
 			var serr api.StatusError
-			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
+			if errors.Is(err, context.Canceled) || errors.Is(reqCtx.Err(), context.Canceled) {
+				sendResponseItem(consumerDone, ch, gin.H{"error": "request canceled", "status": 499})
+			} else if errors.As(err, &serr) {
+				sendResponseItem(consumerDone, ch, gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode})
 			} else {
-				ch <- gin.H{"error": err.Error()}
+				sendResponseItem(consumerDone, ch, gin.H{"error": err.Error()})
 			}
 		}
 	}()

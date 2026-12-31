@@ -164,6 +164,7 @@ type llamaServerRunner struct {
 	fittedNumCtx            int    // C++ --fit gpu-only right-sized KV pool tokens, guarded by memoryMu
 	fittedNumParallel       int    // C++ --fit gpu-only right-sized slot count, guarded by memoryMu
 	authoritativeVRAMSynced bool   // true once /internal/vram/status has populated memory/layer fields, guarded by memoryMu
+	vmmUnmappedDelta        uint64 // unmapped VMM KV/RS + parked weight bytes to add back in GetDeviceInfos, guarded by memoryMu
 	status             *StatusWriter
 	options            api.Options
 	modelPath          string
@@ -862,7 +863,29 @@ func (s *llamaServerRunner) FetchVRAMStatus(ctx context.Context) (VRAMStatus, bo
 	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
 		return VRAMStatus{}, false
 	}
+	s.recordVMMUnmappedDelta(st)
 	return st, true
+}
+
+func computeVMMUnmappedDelta(st VRAMStatus) uint64 {
+	var unmapped uint64
+	if st.KVVMM && st.KVVirtualBytes > st.KVMappedBytes {
+		unmapped += st.KVVirtualBytes - st.KVMappedBytes
+	}
+	if st.RSVirtualBytes > st.RSMappedBytes {
+		unmapped += st.RSVirtualBytes - st.RSMappedBytes
+	}
+	if st.WeightsVMM && st.WeightsParkedBytes > 0 {
+		unmapped += st.WeightsParkedBytes
+	}
+	return unmapped
+}
+
+func (s *llamaServerRunner) recordVMMUnmappedDelta(st VRAMStatus) {
+	delta := computeVMMUnmappedDelta(st)
+	s.memoryMu.Lock()
+	s.vmmUnmappedDelta = delta
+	s.memoryMu.Unlock()
 }
 
 // syncAuthoritativeVRAMStatus populates runner memory, device breakdown, layer counts,
@@ -957,18 +980,27 @@ func (s *llamaServerRunner) postInternalVRAM(ctx context.Context, path string, r
 func (s *llamaServerRunner) TrimVRAM(ctx context.Context, trimReq VRAMTrimRequest) (VRAMTrimResponse, error) {
 	var out VRAMTrimResponse
 	err := s.postInternalVRAM(ctx, "/internal/vram/trim", trimReq, &out, 5*time.Second)
+	if err == nil {
+		s.recordVMMUnmappedDelta(out.Status)
+	}
 	return out, err
 }
 
 func (s *llamaServerRunner) ParkWeights(ctx context.Context, targetBytes uint64) (VRAMParkResponse, error) {
 	var out VRAMParkResponse
 	err := s.postInternalVRAM(ctx, "/internal/vram/park", map[string]uint64{"bytes": targetBytes}, &out, 10*time.Second)
+	if err == nil {
+		s.recordVMMUnmappedDelta(out.Status)
+	}
 	return out, err
 }
 
 func (s *llamaServerRunner) UnparkWeights(ctx context.Context) (VRAMUnparkResponse, error) {
 	var out VRAMUnparkResponse
 	err := s.postInternalVRAM(ctx, "/internal/vram/unpark", map[string]any{}, &out, 2*time.Minute)
+	if err == nil {
+		s.recordVMMUnmappedDelta(out.Status)
+	}
 	return out, err
 }
 
@@ -1229,9 +1261,14 @@ func embeddingBatchSize(opts api.Options, numParallel int) int {
 }
 
 func appendLlamaServerLogArgs(params []string) []string {
-	// Keep startup memory/offload lines visible for scheduler accounting.
+	// Default to LOG_LEVEL_INFO (3) to keep startup/offload/timing lines without flooding
+	// journald with GGUF KV arrays and per-slot trace lines; enable TRACE (4) under OLLAMA_DEBUG.
+	verbosity := "3"
+	if envconfig.LogLevel() <= slog.LevelDebug {
+		verbosity = "4"
+	}
 	return append(params,
-		"--log-verbosity", "4",
+		"--log-verbosity", verbosity,
 		"--no-log-prefix",
 		"--no-log-timestamps",
 	)
@@ -2159,6 +2196,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.fittedNumCtx = 0
 	s.fittedNumParallel = 0
 	s.authoritativeVRAMSynced = false
+	s.vmmUnmappedDelta = 0
 	if s.output != nil {
 		clear(s.output.buffers)
 		s.output.pendingLine = nil
@@ -3785,6 +3823,19 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	for i, gpu := range s.gpus {
 		infos[i] = gpu
 		used := s.resolvedDeviceVRAMLocked(gpu, i)
+		var perGPUUnmapped uint64
+		if s.vmmUnmappedDelta > 0 {
+			if s.memGPU > 0 && used > 0 {
+				perGPUUnmapped = uint64((float64(s.vmmUnmappedDelta) * float64(used)) / float64(s.memGPU))
+			} else {
+				perGPUUnmapped = s.vmmUnmappedDelta / uint64(len(s.gpus))
+			}
+		}
+		if perGPUUnmapped >= used {
+			used = 0
+		} else {
+			used -= perGPUUnmapped
+		}
 
 		// Our accounting: total minus what we allocated
 		var accountedFree uint64

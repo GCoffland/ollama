@@ -427,10 +427,21 @@ type preFlightFitState struct {
 
 func (pf *preFlightFitState) recompute() {
 	pf.predicted = predictModelVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.numParallel)
+	batchPredVRAM := predictModelVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.placementSlots)
+	// On discrete CUDA/ROCm GPUs with Flash Attention enabled, VMM demand-maps only 2048 KV tokens
+	// and 1 recurrent cell at boot (and lazy mmproj is deferred). Avoid artificially throttling -b 2048
+	// down to 512 on the legacy 60% ratio whenever >= 2.25 GiB of physical headroom remains at startup.
+	if pf.flashAttention != ml.FlashAttentionDisabled && hasVMMCapableDiscreteGPU(pf.loadGpus) {
+		initVMM := llm.PredictServerVRAMForParallel(pf.req.model.ModelPath, pf.f, min(pf.predictedCtx, 2048), 1)
+		if pf.availableForBatch > initVMM+uint64(2304*format.MebiByte) {
+			sixtyPctCap := pf.availableForBatch * 60 / 100
+			batchPredVRAM = min(batchPredVRAM, sixtyPctCap)
+		}
+	}
 	pf.req.applyAutomaticGenerationBatch(
 		pf.completion,
 		pf.predictedCtx,
-		predictModelVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.placementSlots),
+		batchPredVRAM,
 		pf.availableForBatch,
 		pf.flashAttention,
 		pf.loadGpus,
@@ -439,6 +450,30 @@ func (pf *preFlightFitState) recompute() {
 	pf.launchOpts.NumBatch, pf.batchMemory = llm.LlamaServerBatch(pf.f, *pf.launchOpts, pf.completion)
 	pf.predicted = predictModelVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.numParallel)
 	pf.predictedForLoad = pf.predicted + pf.batchMemory
+}
+
+func hasVMMCapableDiscreteGPU(gpus []ml.DeviceInfo) bool {
+	if len(gpus) == 0 {
+		return false
+	}
+	hipVMMDisabled := strings.TrimSpace(os.Getenv("GGML_HIP_VMM")) == "0"
+	for _, g := range gpus {
+		if g.Integrated {
+			return false
+		}
+		if strings.EqualFold(g.Library, "CUDA") {
+			continue
+		}
+		if strings.EqualFold(g.Library, "ROCm") {
+			// Match ggml-cuda.cu runtime guard: RDNA4 (gfx12xx, ComputeMajor == 12) and GGML_HIP_VMM=0 disable HIP VMM.
+			if hipVMMDisabled || g.ComputeMajor == 12 || strings.HasPrefix(strings.ToLower(g.GFXTarget), "gfx12") {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (pf *preFlightFitState) exceedsSafeCap(capBytes uint64) bool {

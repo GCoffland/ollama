@@ -40,6 +40,9 @@ type requestSchedMeta struct {
 	priority        int
 	prefixHashes    []uint64
 	estimatedTokens int
+	clientID        string
+	requestDigest   uint64
+	isExplicitRetry bool
 }
 
 // ParseRequestPriority parses X-Ollama-Priority ("high", "normal", "low").
@@ -85,6 +88,14 @@ func WithRequestSchedulingMeta(ctx context.Context, priority int, promptText str
 // WithRequestSchedulingMetaFull attaches priority, prefix hashes over prefixSample, and an
 // un-truncated token budget estimate derived from totalPromptBytes and numPredictHint.
 func WithRequestSchedulingMetaFull(ctx context.Context, priority int, prefixSample string, totalPromptBytes int, numPredictHint int) context.Context {
+	return WithRequestSchedulingMetaAndRetryID(ctx, priority, prefixSample, totalPromptBytes, numPredictHint, "", 0)
+}
+
+func WithRequestSchedulingMetaAndRetryID(ctx context.Context, priority int, prefixSample string, totalPromptBytes int, numPredictHint int, clientID string, requestDigest uint64) context.Context {
+	return WithRequestSchedulingMetaAndRetry(ctx, priority, prefixSample, totalPromptBytes, numPredictHint, clientID, requestDigest, false)
+}
+
+func WithRequestSchedulingMetaAndRetry(ctx context.Context, priority int, prefixSample string, totalPromptBytes int, numPredictHint int, clientID string, requestDigest uint64, isExplicitRetry bool) context.Context {
 	if totalPromptBytes < len(prefixSample) {
 		totalPromptBytes = len(prefixSample)
 	}
@@ -100,6 +111,9 @@ func WithRequestSchedulingMetaFull(ctx context.Context, priority int, prefixSamp
 		priority:        priority,
 		prefixHashes:    ComputePromptPrefixHashes(prefixSample),
 		estimatedTokens: estTokens,
+		clientID:        clientID,
+		requestDigest:   requestDigest,
+		isExplicitRetry: isExplicitRetry,
 	}
 	return context.WithValue(ctx, requestSchedMetaKey{}, meta)
 }
@@ -402,6 +416,8 @@ func (s *Scheduler) QueuedRequestCount() int {
 	return len(s.waitQueue)
 }
 
+const staleRetrySupersedeMinAge = 5 * time.Second
+
 func (s *Scheduler) enqueueWaiter(req *LlmRequest) {
 	if req == nil || req.ctx.Err() != nil {
 		return
@@ -411,6 +427,42 @@ func (s *Scheduler) enqueueWaiter(req *LlmRequest) {
 	}
 	if req.enqueuedAt.IsZero() {
 		req.enqueuedAt = time.Now()
+	}
+
+	// Supersede stale duplicate retries from the same client sitting un-dispatched in waitQueue
+	// (requiring strictly newer enqueueSeq and >= 5s arrival delta so simultaneous bursts and
+	// re-parked requests never cancel legitimate waiters).
+	var superseded []*LlmRequest
+	if req.clientID != "" && req.requestDigest != 0 {
+		reqModelKey := schedulerModelKey(req.model)
+		s.waitMu.Lock()
+		oldLen := len(s.waitQueue)
+		kept := s.waitQueue[:0]
+		for _, existing := range s.waitQueue {
+			if existing != nil && existing.req != nil &&
+				existing.req != req &&
+				req.enqueueSeq > existing.req.enqueueSeq &&
+				existing.req.clientID == req.clientID &&
+				existing.req.requestDigest == req.requestDigest &&
+				schedulerModelKey(existing.req.model) == reqModelKey &&
+				(existing.req.ctx.Err() != nil || (req.isExplicitRetry && !req.enqueuedAt.IsZero() && !existing.req.enqueuedAt.IsZero() && req.enqueuedAt.Sub(existing.req.enqueuedAt) >= staleRetrySupersedeMinAge)) {
+				if existing.stopCancel != nil {
+					existing.stopCancel()
+				}
+				superseded = append(superseded, existing.req)
+				continue
+			}
+			kept = append(kept, existing)
+		}
+		clear(s.waitQueue[len(kept):oldLen])
+		s.waitQueue = kept
+		s.waitMu.Unlock()
+		for _, oldReq := range superseded {
+			select {
+			case oldReq.errCh <- context.Canceled:
+			default:
+			}
+		}
 	}
 
 	w := &queuedWaiter{req: req}
@@ -710,9 +762,9 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 			needTokens := max(req.estimatedTokens, 16)
 			slotOK = slotOK && freeKV >= needTokens
 		}
-		capOK := !r.loading && slotOK
 		prefixMatch := r.prefixMatchScoreLocked(req.prefixHashes)
 		parkedBytes := r.weightsParkedBytes
+		capOK := !r.loading && slotOK && parkedBytes == 0
 		hasHostL2 := r.kvL2CachedBytes > 0 || r.kvL2HitTokens > 0
 		kvBPT := r.effectiveKVBytesPerTokenLocked()
 		pcieRate := r.effectivePCIeBytesPerMSLocked()

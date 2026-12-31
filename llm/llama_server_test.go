@@ -4845,3 +4845,71 @@ func TestSyncAuthoritativeVRAMStatusMetaTPAndStderrProtection(t *testing.T) {
 		t.Fatalf("pure-CPU MemorySize() = (%d, %d), want (%d, 0)", gotCPUTotal, gotCPUVRAM, uint64(2<<30))
 	}
 }
+
+func TestGetDeviceInfosSubtractsVMMUnmappedAndParkedAndLogVerbosity(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(VRAMStatus{
+			VMMSupported:       true,
+			KVVMM:              true,
+			KVVirtualBytes:     2 << 30,
+			KVMappedBytes:      64 << 20,
+			RSVirtualBytes:     1 << 30,
+			RSMappedBytes:      256 << 20,
+			WeightsVMM:         true,
+			WeightsVirtualBytes: 26 << 30,
+			WeightsMappedBytes: (26 << 30) - (512 << 20),
+			WeightsParkedBytes: 512 << 20,
+			TotalLayers:        66,
+			GPULayers:          66,
+			Devices: map[string]VRAMDeviceBreakdown{
+				"ROCm0": {
+					ModelBytes:   26 << 30,
+					ContextBytes: 3 << 30,
+					ComputeBytes: 512 << 20,
+					TotalBytes:   (29 << 30) + (512 << 20),
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var port int
+	if _, err := fmt.Sscanf(ts.URL[strings.LastIndexByte(ts.URL, ':')+1:], "%d", &port); err != nil {
+		t.Fatal(err)
+	}
+	runner := &llamaServerRunner{
+		port:   port,
+		client: ts.Client(),
+		gpus: []ml.DeviceInfo{{
+			DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
+			Name:        "ROCm0",
+			TotalMemory: 32 << 30,
+			FreeMemory:  32 << 30,
+		}},
+		systemFreeAtLoad: map[string]uint64{"ROCm0": 32 << 30},
+	}
+	runner.syncAuthoritativeVRAMStatus(t.Context())
+	infos := runner.GetDeviceInfos(t.Context())
+	if len(infos) != 1 {
+		t.Fatalf("len(GetDeviceInfos) = %d, want 1", len(infos))
+	}
+	// Virtual TotalBytes = 29.5 GiB; unmapped delta = (2048-64) + (1024-256) + 512 = 3264 MiB (3.1875 GiB).
+	// Mapped physical used = 29.5 GiB - 3.1875 GiB = 26.3125 GiB -> FreeMemory = 5.6875 GiB!
+	wantUnmapped := uint64((2048 - 64 + 1024 - 256 + 512) << 20)
+	wantFree := uint64(32<<30) - (uint64((29<<30)+(512<<20)) - wantUnmapped)
+	if infos[0].FreeMemory != wantFree {
+		t.Fatalf("GetDeviceInfos FreeMemory = %d, want %d (must add back VMM unmapped + parked slabs)", infos[0].FreeMemory, wantFree)
+	}
+
+	// Verify --log-verbosity defaults to "3" (LOG_LEVEL_INFO) and uses "4" (TRACE) when OLLAMA_DEBUG=1.
+	t.Setenv("OLLAMA_DEBUG", "0")
+	argsDefault := appendLlamaServerLogArgs(nil)
+	if len(argsDefault) < 2 || argsDefault[0] != "--log-verbosity" || argsDefault[1] != "3" {
+		t.Fatalf("default appendLlamaServerLogArgs = %v, want --log-verbosity 3", argsDefault)
+	}
+	t.Setenv("OLLAMA_DEBUG", "1")
+	argsDebug := appendLlamaServerLogArgs(nil)
+	if len(argsDebug) < 2 || argsDebug[0] != "--log-verbosity" || argsDebug[1] != "4" {
+		t.Fatalf("debug appendLlamaServerLogArgs = %v, want --log-verbosity 4", argsDebug)
+	}
+}
