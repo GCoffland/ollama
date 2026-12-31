@@ -4729,3 +4729,119 @@ func TestLlamaServerLazyMMProjAndVRAMVirtualizerClient(t *testing.T) {
 		t.Fatalf("UnparkWeights = (%+v, %v)", unparkRes, err)
 	}
 }
+
+func TestSyncAuthoritativeVRAMStatusMetaTPAndStderrProtection(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/vram/status" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(VRAMStatus{
+			VMMSupported:         true,
+			NCtx:                 65536,
+			NSlots:               4,
+			TotalLayers:          65,
+			GPULayers:            65,
+			HostBytes:            512 << 20,
+			HostMappedModelBytes: 0,
+			Devices: map[string]VRAMDeviceBreakdown{
+				"Meta(ROCm0,ROCm1)": {
+					ModelBytes:   14 << 30,
+					ContextBytes: 2 << 30,
+					ComputeBytes: 512 << 20,
+					TotalBytes:   (16 << 30) + (512 << 20),
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var port int
+	if _, err := fmt.Sscanf(ts.URL[strings.LastIndexByte(ts.URL, ':')+1:], "%d", &port); err != nil {
+		t.Fatal(err)
+	}
+
+	var sink bytes.Buffer
+	runner := &llamaServerRunner{
+		port:   port,
+		client: ts.Client(),
+		gpus: []ml.DeviceInfo{
+			{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, Name: "ROCm0"},
+			{DeviceID: ml.DeviceID{ID: "1", Library: "ROCm"}, Name: "ROCm1"},
+		},
+		systemFreeAtLoad: make(map[string]uint64),
+		launch:           llamaServerLaunchConfig{config: LlamaServerConfig{GPUOnly: true}},
+	}
+	mpw := &memoryParsingWriter{inner: &sink, runner: runner}
+
+	runner.syncAuthoritativeVRAMStatus(t.Context())
+
+	wantPerGPU := uint64(((16 << 30) + (512 << 20)) / 2)
+	gotGPU0 := runner.VRAMByGPU(ml.DeviceID{ID: "0", Library: "ROCm"})
+	gotGPU1 := runner.VRAMByGPU(ml.DeviceID{ID: "1", Library: "ROCm"})
+	if gotGPU0 != wantPerGPU || gotGPU1 != wantPerGPU {
+		t.Fatalf("VRAMByGPU after Meta TP sync = (%d, %d), want (%d, %d)", gotGPU0, gotGPU1, wantPerGPU, wantPerGPU)
+	}
+
+	// Simulate late asynchronous stderr flush (e.g. delayed pipe buffer or lazy mmproj log line):
+	// must NOT clobber authoritative JSON device breakdown, fitted ctx/slots, or layer counts.
+	_, _ = mpw.Write([]byte("llama_kv_cache:      ROCm0 KV buffer size =    64.00 MiB\n"))
+	_, _ = mpw.Write([]byte("load_tensors: offloaded 10/65 layers to GPU\n"))
+
+	if got0After := runner.VRAMByGPU(ml.DeviceID{ID: "0", Library: "ROCm"}); got0After != wantPerGPU {
+		t.Fatalf("late stderr flush clobbered VRAMByGPU(ROCm0): got %d, want %d", got0After, wantPerGPU)
+	}
+	_, gotVRAM := runner.MemorySize()
+	if gotVRAM != (16<<30)+(512<<20) {
+		t.Fatalf("late stderr flush clobbered MemorySize vram: got %d, want %d", gotVRAM, (16<<30)+(512<<20))
+	}
+	if runner.ContextLength() != 65536 || runner.FittedParallel() != 4 {
+		t.Fatalf("fitted ctx/parallel = (%d, %d), want (65536, 4)", runner.ContextLength(), runner.FittedParallel())
+	}
+
+	// Verify resetLoadAccounting clears authoritativeVRAMSynced and totalLayers.
+	runner.resetLoadAccounting()
+	if runner.authoritativeVRAMSynced || runner.totalLayers != 0 {
+		t.Fatalf("resetLoadAccounting failed to clear authoritativeVRAMSynced=%v totalLayers=%d", runner.authoritativeVRAMSynced, runner.totalLayers)
+	}
+
+	// Verify partial MoE/tensor CPU overflow (GPULayers == TotalLayers, gpuLayerOverflow > 0, HostBytes > 0)
+	// is NOT clobbered to 0 by syncAuthoritativeVRAMStatus!
+	t.Setenv("OLLAMA_GPU_ONLY", "true")
+	runner.gpuLayerOverflow = 2
+	runner.syncAuthoritativeVRAMStatus(t.Context())
+	if runner.gpuLayerOverflow != 2 {
+		t.Fatalf("syncAuthoritativeVRAMStatus clobbered gpuLayerOverflow: got %d, want 2", runner.gpuLayerOverflow)
+	}
+	if err := runner.verifyGPUOnlyLoad(); err == nil {
+		t.Fatal("verifyGPUOnlyLoad() = nil on tensor-level CPU overflow, want OLLAMA_GPU_ONLY rejection")
+	}
+
+	// Pure-CPU load (OLLAMA_GPU_ONLY=false, GPULayers=0, Devices=empty, HostBytes > 0):
+	// must report MemorySize() = (HostBytes, 0) rather than falling back to 100% GPU VRAM!
+	cpuTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(VRAMStatus{
+			NCtx:                 4096,
+			NSlots:               1,
+			TotalLayers:          33,
+			GPULayers:            0,
+			HostBytes:            2 << 30,
+			HostMappedModelBytes: 1536 << 20,
+		})
+	}))
+	defer cpuTS.Close()
+	var cpuPort int
+	if _, err := fmt.Sscanf(cpuTS.URL[strings.LastIndexByte(cpuTS.URL, ':')+1:], "%d", &cpuPort); err != nil {
+		t.Fatal(err)
+	}
+	cpuRunner := &llamaServerRunner{
+		port:             cpuPort,
+		client:           cpuTS.Client(),
+		systemFreeAtLoad: make(map[string]uint64),
+	}
+	cpuRunner.syncAuthoritativeVRAMStatus(t.Context())
+	gotCPUTotal, gotCPUVRAM := cpuRunner.MemorySize()
+	if gotCPUTotal != 2<<30 || gotCPUVRAM != 0 {
+		t.Fatalf("pure-CPU MemorySize() = (%d, %d), want (%d, 0)", gotCPUTotal, gotCPUVRAM, uint64(2<<30))
+	}
+}

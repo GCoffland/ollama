@@ -777,6 +777,10 @@ CTLEOF
         HIP_EXTRA_DEPS=", ollama-rocm-comgr (= ${FULL_DEB_VER}), ollama-rocm-blas (= ${FULL_DEB_VER}), ollama-rocm-rccl (= ${FULL_DEB_VER})"
     fi
 
+    if command -v patchelf >/dev/null 2>&1 && [[ -f "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/libggml-hip.so" ]]; then
+        patchelf --force-rpath --set-rpath '$ORIGIN:$ORIGIN/..:$ORIGIN/rocm_sysdeps/lib:$ORIGIN/llvm/lib:$ORIGIN/llvm/lib/x86_64-unknown-linux-gnu' \
+            "${HIP_STAGE}/opt/ollama/lib/ollama/rocm_v7_2/libggml-hip.so"
+    fi
     strip_elf_tree "${HIP_STAGE}"
     HIP_GLIBC="$(detect_min_glibc "${HIP_STAGE}")"
     HIP_KB="$(du -sk "${HIP_STAGE}" | awk '{print $1}')"

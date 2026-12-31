@@ -125,28 +125,43 @@ type KVPagedStatsProvider interface {
 	FetchKVPagedStats(ctx context.Context) (KVPagedStats, bool)
 }
 
+type VRAMDeviceBreakdown struct {
+	ModelBytes   uint64 `json:"model_bytes"`
+	ContextBytes uint64 `json:"context_bytes"`
+	ComputeBytes uint64 `json:"compute_bytes"`
+	TotalBytes   uint64 `json:"total_bytes"`
+}
+
 // VRAMStatus reports live VMM physical vs. virtual memory residency and auxiliary
 // state for a loaded llama-server runner.
 type VRAMStatus struct {
-	VMMSupported         bool   `json:"vmm_supported"`
-	KVVMM                bool   `json:"kv_vmm_active"`
-	KVVirtualBytes       uint64 `json:"kv_virtual_bytes"`
-	KVMappedBytes        uint64 `json:"kv_mapped_bytes"`
-	KVPinnedBytes        uint64 `json:"kv_pinned_bytes"`
-	KVReclaimableBytes   uint64 `json:"kv_reclaimable_bytes"`
-	RSVirtualBytes       uint64 `json:"rs_virtual_bytes"`
-	RSMappedBytes        uint64 `json:"rs_mapped_bytes"`
-	RSReclaimableBytes   uint64 `json:"rs_reclaimable_bytes"`
-	MMProjConfigured     bool   `json:"mmproj_configured"`
-	MMProjLazy           bool   `json:"mmproj_lazy"`
-	MMProjResident       bool   `json:"mmproj_resident"`
-	MMProjEstimatedBytes uint64 `json:"mmproj_estimated_bytes"`
-	MMProjInflight       int    `json:"mmproj_inflight"`
-	WeightsVMM           bool   `json:"weights_vmm_active"`
-	WeightsVirtualBytes  uint64 `json:"weights_virtual_bytes"`
-	WeightsMappedBytes   uint64 `json:"weights_mapped_bytes"`
-	WeightsParkedBytes   uint64 `json:"weights_parked_bytes"`
-	ActiveSlots          int    `json:"active_slots"`
+	VMMSupported         bool                           `json:"vmm_supported"`
+	KVVMM                bool                           `json:"kv_vmm_active"`
+	KVVirtualBytes       uint64                         `json:"kv_virtual_bytes"`
+	KVMappedBytes        uint64                         `json:"kv_mapped_bytes"`
+	KVPinnedBytes        uint64                         `json:"kv_pinned_bytes"`
+	KVReclaimableBytes   uint64                         `json:"kv_reclaimable_bytes"`
+	RSVirtualBytes       uint64                         `json:"rs_virtual_bytes"`
+	RSMappedBytes        uint64                         `json:"rs_mapped_bytes"`
+	RSReclaimableBytes   uint64                         `json:"rs_reclaimable_bytes"`
+	MMProjConfigured     bool                           `json:"mmproj_configured"`
+	MMProjLazy           bool                           `json:"mmproj_lazy"`
+	MMProjResident       bool                           `json:"mmproj_resident"`
+	MMProjEstimatedBytes uint64                         `json:"mmproj_estimated_bytes"`
+	MMProjInflight       int                            `json:"mmproj_inflight"`
+	WeightsVMM           bool                           `json:"weights_vmm_active"`
+	WeightsVirtualBytes  uint64                         `json:"weights_virtual_bytes"`
+	WeightsMappedBytes   uint64                         `json:"weights_mapped_bytes"`
+	WeightsParkedBytes   uint64                         `json:"weights_parked_bytes"`
+	ActiveSlots          int                            `json:"active_slots"`
+	NCtx                 int                            `json:"n_ctx,omitempty"`
+	NSlots               int                            `json:"n_slots,omitempty"`
+	TotalLayers          int                            `json:"total_layers,omitempty"`
+	GPULayers            int                            `json:"gpu_layers,omitempty"`
+	HostBytes            uint64                         `json:"host_bytes,omitempty"`
+	HostModelBytes       uint64                         `json:"host_model_bytes,omitempty"`
+	HostMappedModelBytes uint64                         `json:"host_mapped_model_bytes,omitempty"`
+	Devices              map[string]VRAMDeviceBreakdown `json:"devices,omitempty"`
 }
 
 type VRAMTrimRequest struct {

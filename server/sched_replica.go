@@ -714,6 +714,8 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 		prefixMatch := r.prefixMatchScoreLocked(req.prefixHashes)
 		parkedBytes := r.weightsParkedBytes
 		hasHostL2 := r.kvL2CachedBytes > 0 || r.kvL2HitTokens > 0
+		kvBPT := r.effectiveKVBytesPerTokenLocked()
+		pcieRate := r.effectivePCIeBytesPerMSLocked()
 		r.refMu.Unlock()
 
 		if requireIdle && !idle {
@@ -724,10 +726,10 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 		}
 
 		// Estimate time-to-first-token cost (ms): weight unpark H2D DMA + missing-prefix L2/recompute + queue load.
-		unparkMS := float64(parkedBytes) / float64(assumedPCIeBytesPerMS)
+		unparkMS := float64(parkedBytes) / pcieRate
 		matchedTokens := min(totalReqTokens, prefixMatch*(prefixHashChunkBytes/3))
 		missingTokens := max(totalReqTokens-matchedTokens, 0)
-		prefixCostMS := estimatePrefixRestoreOrRecomputeMS(missingTokens, hasHostL2)
+		prefixCostMS := estimatePrefixRestoreOrRecomputeMSWithRates(missingTokens, hasHostL2, kvBPT, pcieRate)
 		costMS := unparkMS + prefixCostMS + float64(inFlight)*25.0
 
 		better := false
@@ -806,9 +808,8 @@ func predictModelVRAM(m *Model, f *gguf.Model, predictedCtx int, numParallel int
 }
 
 // autoFitRuntimeReserve returns the GPU VRAM cushion reserved for dynamic forward-pass scratch
-// pools (ggml_cuda_pool_leg / rocBLAS / cuBLAS workspaces beyond gpu.MinimumMemory()), multimodal
-// vision encoder compute buffers (mtmd_context), and built-in MTP draft compute buffers whenever
-// auto-sizing optional recurrent parallel slots or auto-packing paged KV tokens.
+// pools, multimodal vision encoder compute headroom (preserved so lazy mmproj can load on demand
+// without OOMing full contexts), and built-in MTP draft compute buffers.
 func autoFitRuntimeReserve(m *Model, f *gguf.Model, batchMemory uint64) uint64 {
 	reserve := uint64(baseAutoFitRuntimeScratch)
 	if (m != nil && len(m.ProjectorPaths) > 0) || (f != nil && len(f.Tensors().Items("v.")) > 0) {

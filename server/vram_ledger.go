@@ -11,7 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 )
@@ -22,8 +24,8 @@ const (
 	minResidencyHoldFloor         = 200 * time.Millisecond
 	l2RestoreCrossoverTokens      = 128
 	assumedPrefillTokensPerMS     = 0.65 // ~650 tok/s prefill baseline
-	assumedKVBytesPerToken        = 43008
-	assumedPCIeBytesPerMS         = 4 * 1024 * 1024 // ~4 GiB/s conservative external PCIe link
+	defaultKVBytesPerToken        = 32768
+	defaultPCIeBytesPerMS         = 4 * 1024 * 1024 // ~4 GiB/s conservative initial estimate until measured live
 	assumedL2SetupOverheadMS      = 15.0
 )
 
@@ -58,13 +60,48 @@ func estimatePrefixRecomputeMS(nTokens int) float64 {
 // avoids DMA setup overhead; above 128 tokens, pulling committed blocks from Host-RAM L2
 // over PCIe is ~10x-100x faster than full transformer/recurrent prefill recomputation.
 func estimatePrefixRestoreOrRecomputeMS(nTokens int, hasHostL2 bool) float64 {
+	return estimatePrefixRestoreOrRecomputeMSWithRates(nTokens, hasHostL2, defaultKVBytesPerToken, defaultPCIeBytesPerMS)
+}
+
+func estimatePrefixRestoreOrRecomputeMSWithRates(nTokens int, hasHostL2 bool, kvBytesPerTok uint64, pcieBytesPerMS float64) float64 {
 	recomp := estimatePrefixRecomputeMS(nTokens)
 	if !hasHostL2 || nTokens < l2RestoreCrossoverTokens {
 		return recomp
 	}
-	dmaBytes := float64(nTokens * assumedKVBytesPerToken)
-	dmaMS := assumedL2SetupOverheadMS + (dmaBytes / float64(assumedPCIeBytesPerMS))
+	if kvBytesPerTok == 0 {
+		kvBytesPerTok = defaultKVBytesPerToken
+	}
+	if pcieBytesPerMS <= 0 {
+		pcieBytesPerMS = defaultPCIeBytesPerMS
+	}
+	dmaBytes := float64(uint64(nTokens) * kvBytesPerTok)
+	dmaMS := assumedL2SetupOverheadMS + (dmaBytes / pcieBytesPerMS)
 	return min(recomp, dmaMS)
+}
+
+func (runner *runnerRef) effectiveKVBytesPerTokenLocked() uint64 {
+	if runner.vramLiveTelemetry && runner.vramStatus.KVVirtualBytes > 0 {
+		totalToks := runner.kvTotalTokens
+		if totalToks <= 0 && runner.vramStatus.NCtx > 0 {
+			totalToks = runner.vramStatus.NCtx
+		}
+		if totalToks <= 0 {
+			totalToks = runner.totalKVTokensLocked()
+		}
+		if totalToks > 0 {
+			if bpt := runner.vramStatus.KVVirtualBytes / uint64(totalToks); bpt > 0 {
+				return bpt
+			}
+		}
+	}
+	return defaultKVBytesPerToken
+}
+
+func (runner *runnerRef) effectivePCIeBytesPerMSLocked() float64 {
+	if runner.measuredPCIeBytesPerMS > 0 {
+		return runner.measuredPCIeBytesPerMS
+	}
+	return defaultPCIeBytesPerMS
 }
 
 func (runner *runnerRef) refreshVRAMTelemetry(ctx context.Context) {
@@ -352,7 +389,113 @@ func (s *Scheduler) wakeParkedRunnerIfNeeded(ctx context.Context, runner *runner
 	}
 	runner.refMu.Lock()
 	runner.applyVRAMStatusLocked(unparkRes.Status)
+	if unparkRes.RestoredBytes > 0 && unparkRes.ElapsedMS > 0.05 {
+		sampleRate := float64(unparkRes.RestoredBytes) / unparkRes.ElapsedMS
+		if runner.measuredPCIeBytesPerMS <= 0 {
+			runner.measuredPCIeBytesPerMS = sampleRate
+		} else {
+			runner.measuredPCIeBytesPerMS = 0.5*runner.measuredPCIeBytesPerMS + 0.5*sampleRate
+		}
+	}
 	runner.refMu.Unlock()
 	s.recordWakeLatency(runner, wakeDur)
 	return nil
+}
+
+// preFlightFitState encapsulates coarse Go pre-flight placement and slot/KV bounding
+// before spawning llama-server (where C++ --fit gpu-only + VMM demand paging take over).
+type preFlightFitState struct {
+	sched                   *Scheduler
+	req                     *LlmRequest
+	f                       *gguf.Model
+	loadGpus                []ml.DeviceInfo
+	launchOpts              *api.Options
+	availableForBatch       uint64
+	flashAttention          ml.FlashAttentionType
+	completion              bool
+	autoParallel            bool
+	canShrinkRecurrentSlots bool
+	canShrinkCtx            bool
+	placementSlots          int
+	kvParallelScale         int
+	numParallel             int
+	predictedCtx            int
+	batchMemory             uint64
+	predicted               uint64
+	predictedForLoad        uint64
+}
+
+func (pf *preFlightFitState) recompute() {
+	pf.predicted = predictModelVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.numParallel)
+	pf.req.applyAutomaticGenerationBatch(
+		pf.completion,
+		pf.predictedCtx,
+		predictModelVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.placementSlots),
+		pf.availableForBatch,
+		pf.flashAttention,
+		pf.loadGpus,
+	)
+	pf.launchOpts.NumBatch = pf.req.opts.NumBatch
+	pf.launchOpts.NumBatch, pf.batchMemory = llm.LlamaServerBatch(pf.f, *pf.launchOpts, pf.completion)
+	pf.predicted = predictModelVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.numParallel)
+	pf.predictedForLoad = pf.predicted + pf.batchMemory
+}
+
+func (pf *preFlightFitState) exceedsSafeCap(capBytes uint64) bool {
+	reserve := autoFitRuntimeReserve(pf.req.model, pf.f, pf.batchMemory)
+	return pf.predictedForLoad > capBytes || capBytes <= reserve || pf.predictedForLoad > capBytes-reserve
+}
+
+func (pf *preFlightFitState) fitToCap(placementGpus []ml.DeviceInfo, capBytes uint64) {
+	if capBytes == 0 {
+		return
+	}
+	if pf.autoParallel {
+		if capped := capAutoParallelSlotsForVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.batchMemory, pf.numParallel, capBytes); capped != pf.numParallel {
+			pf.numParallel = capped
+			pf.recompute()
+		}
+	}
+	noExplicitKVBudget := pf.completion && pf.sched.KVVRAMBudget() == ""
+	if noExplicitKVBudget && pf.exceedsSafeCap(capBytes) {
+		minSingleCtx := llm.AlignPagedKVTokens(effectiveModelContext(pf.req.opts.NumCtx, pf.f))
+		if pf.predictedCtx > minSingleCtx {
+			targetPool := max(maxFittingPagedKVTokens(pf.req.model, pf.f, pf.numParallel, pf.batchMemory, capBytes), minSingleCtx)
+			if targetPool < pf.predictedCtx {
+				pf.predictedCtx = targetPool
+				pf.recompute()
+			}
+		}
+	}
+	if !pf.autoParallel && pf.canShrinkRecurrentSlots && pf.predictedForLoad > capBytes {
+		for pf.numParallel > 1 && pf.predictedForLoad > capBytes {
+			pf.numParallel--
+			pf.recompute()
+		}
+	}
+	if pf.canShrinkCtx && noExplicitKVBudget && pf.exceedsSafeCap(capBytes) {
+		if pf.canShrinkRecurrentSlots && pf.numParallel > 1 {
+			pf.numParallel = 1
+			pf.recompute()
+		}
+		if pf.exceedsSafeCap(capBytes) {
+			targetAutoCtx := max(maxFittingPagedKVTokens(pf.req.model, pf.f, pf.numParallel, pf.batchMemory, capBytes), 4096)
+			if targetAutoCtx < pf.req.opts.NumCtx {
+				pf.req.opts.NumCtx = targetAutoCtx
+				pf.launchOpts.NumCtx = targetAutoCtx
+				pf.predictedCtx = min(pf.sched.resolvePagedKVPoolTokens(pf.req.opts.NumCtx, pf.f, placementGpus, pf.kvParallelScale, pf.completion), targetAutoCtx)
+				pf.recompute()
+			}
+		}
+	}
+	for pf.canShrinkCtx && pf.exceedsSafeCap(capBytes) {
+		nextCtx, ok := nextLowerAutoNumCtx(effectiveModelContext(pf.req.opts.NumCtx, pf.f))
+		if !ok || nextCtx >= pf.req.opts.NumCtx {
+			break
+		}
+		pf.req.opts.NumCtx = nextCtx
+		pf.launchOpts.NumCtx = nextCtx
+		pf.predictedCtx = pf.sched.resolvePagedKVPoolTokens(pf.req.opts.NumCtx, pf.f, placementGpus, pf.kvParallelScale, pf.completion)
+		pf.recompute()
+	}
 }

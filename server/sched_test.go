@@ -3224,16 +3224,17 @@ func TestSchedGPUOnly8BitHybridVisionMTPAnd4BitNo256KBloat(t *testing.T) {
 		}
 	}
 
-	mi100 := []ml.DeviceInfo{{
+	gpu32GiB := []ml.DeviceInfo{{
 		DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
 		Name:        "ROCm0",
-		TotalMemory: 34_342_961_152, // 32 GiB MI100 (~31.54 GiB usable)
+		TotalMemory: 34_342_961_152, // 32 GiB discrete GPU (~31.54 GiB usable)
 		FreeMemory:  34_301_018_112, // ~31.50 GiB free usable
 	}}
 	sysInfo := ml.SystemInfo{TotalMemory: 128 * format.GibiByte, FreeMemory: 120 * format.GibiByte}
 
 	t.Run("8-bit 27B hybrid + vision mmproj + MTP loads with OLLAMA_NUM_PARALLEL=4 and OLLAMA_CONTEXT_LENGTH=65536", func(t *testing.T) {
 		t.Setenv("OLLAMA_GPU_ONLY", "true")
+		t.Setenv("OLLAMA_LAZY_MMPROJ", "false")
 		t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
 		t.Setenv("OLLAMA_NUM_PARALLEL", "4")
 		t.Setenv("OLLAMA_CONTEXT_LENGTH", "65536")
@@ -3241,7 +3242,7 @@ func TestSchedGPUOnly8BitHybridVisionMTPAnd4BitNo256KBloat(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		s := InitScheduler(ctx)
-		// ~29.2 GB GPU trunk weights + ~931 MB mmproj (~30.13 GB before KV/RS/compute, so 4 slots + 64K overflows 31.5 GiB MI100!)
+		// ~29.2 GB GPU trunk weights + ~931 MB eager mmproj (~30.13 GB before KV/RS/compute, so 4 slots + 64K overflows 31.5 GiB!)
 		m8 := createHybridVisionMTPModel(t, "qwen38-27b-q8", 29_200_000_000, 931_135_488)
 
 		var gotParallel int
@@ -3270,17 +3271,43 @@ func TestSchedGPUOnly8BitHybridVisionMTPAnd4BitNo256KBloat(t *testing.T) {
 			successCh:     make(chan *runnerRef, 1),
 			errCh:         make(chan error, 1),
 		}
-		require.False(t, s.load(req, sysInfo, mi100, true))
+		require.False(t, s.load(req, sysInfo, gpu32GiB, true))
 		select {
 		case err := <-req.errCh:
-			t.Fatalf("8-bit hybrid + vision + MTP model failed to load on 32 GiB MI100: %v", err)
+			t.Fatalf("8-bit hybrid + vision + MTP model failed to load on 32 GiB GPU: %v", err)
 		case <-req.successCh:
 		}
-		// Must step recurrent slots down from OLLAMA_NUM_PARALLEL=4 and allow C++ --fit gpu-only to right-size down to 4096 / 1 slot
+		// Under eager mmproj, must step recurrent slots down from OLLAMA_NUM_PARALLEL=4 and allow C++ --fit gpu-only to right-size.
 		require.Less(t, gotParallel, 4)
 		require.GreaterOrEqual(t, gotParallel, 1)
 		require.Equal(t, 4096, gotCfg.FitMinCtx)
 		require.Equal(t, 1, gotCfg.FitMinSlots)
+		require.GreaterOrEqual(t, gotPoolTokens, 32768)
+		require.LessOrEqual(t, gotPoolTokens, 65536)
+
+		// With default OLLAMA_LAZY_MMPROJ=true, pre-flight still preserves mmproj headroom (so on-demand
+		// vision loads never OOM mid-conversation while text-only runs keep ~1.18 GB physically unmapped).
+		t.Setenv("OLLAMA_LAZY_MMPROJ", "true")
+		sLazy := InitScheduler(ctx)
+		sLazy.newServerFn = s.newServerFn
+		reqLazy := &LlmRequest{
+			ctx:           ctx,
+			model:         m8,
+			opts:          opts,
+			numCtxAuto:    numCtxAuto,
+			numCtxFromEnv: numCtxFromEnv,
+			numBatchAuto:  true,
+			successCh:     make(chan *runnerRef, 1),
+			errCh:         make(chan error, 1),
+		}
+		require.False(t, sLazy.load(reqLazy, sysInfo, gpu32GiB, true))
+		select {
+		case err := <-reqLazy.errCh:
+			t.Fatalf("lazy-mmproj 8-bit load failed: %v", err)
+		case <-reqLazy.successCh:
+		}
+		require.Less(t, gotParallel, 4)
+		require.GreaterOrEqual(t, gotParallel, 1)
 		require.GreaterOrEqual(t, gotPoolTokens, 32768)
 		require.LessOrEqual(t, gotPoolTokens, 65536)
 	})
@@ -3315,7 +3342,7 @@ func TestSchedGPUOnly8BitHybridVisionMTPAnd4BitNo256KBloat(t *testing.T) {
 			successCh:     make(chan *runnerRef, 1),
 			errCh:         make(chan error, 1),
 		}
-		require.False(t, s.load(req, sysInfo, mi100, true))
+		require.False(t, s.load(req, sysInfo, gpu32GiB, true))
 		select {
 		case err := <-req.errCh:
 			t.Fatalf("4-bit load failed: %v", err)

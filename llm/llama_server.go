@@ -161,8 +161,9 @@ type llamaServerRunner struct {
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
-	fittedNumCtx       int    // C++ --fit gpu-only right-sized KV pool tokens, guarded by memoryMu
-	fittedNumParallel  int    // C++ --fit gpu-only right-sized slot count, guarded by memoryMu
+	fittedNumCtx            int    // C++ --fit gpu-only right-sized KV pool tokens, guarded by memoryMu
+	fittedNumParallel       int    // C++ --fit gpu-only right-sized slot count, guarded by memoryMu
+	authoritativeVRAMSynced bool   // true once /internal/vram/status has populated memory/layer fields, guarded by memoryMu
 	status             *StatusWriter
 	options            api.Options
 	modelPath          string
@@ -862,6 +863,67 @@ func (s *llamaServerRunner) FetchVRAMStatus(ctx context.Context) (VRAMStatus, bo
 		return VRAMStatus{}, false
 	}
 	return st, true
+}
+
+// syncAuthoritativeVRAMStatus populates runner memory, device breakdown, layer counts,
+// fitted context length, and parallel slots directly from llama-server's structured JSON
+// endpoint, replacing fragile stderr log-regex scraping as the primary post-load source.
+func (s *llamaServerRunner) syncAuthoritativeVRAMStatus(ctx context.Context) {
+	st, ok := s.FetchVRAMStatus(ctx)
+	if !ok {
+		return
+	}
+	s.memoryMu.Lock()
+	defer s.memoryMu.Unlock()
+
+	if st.NCtx > 0 {
+		s.fittedNumCtx = st.NCtx
+	}
+	if st.NSlots > 0 {
+		s.fittedNumParallel = st.NSlots
+	}
+	if st.TotalLayers > 0 {
+		s.totalLayers = uint64(st.TotalLayers)
+		s.gpuLayers = uint64(max(st.GPULayers, 0))
+	}
+	if len(st.Devices) > 0 || st.HostBytes > 0 {
+		if s.vramByDevice == nil {
+			s.vramByDevice = make(map[string]uint64, len(st.Devices))
+		} else {
+			clear(s.vramByDevice)
+		}
+		var gpuSum, gpuModelSum uint64
+		for devName, bd := range st.Devices {
+			gpuSum += bd.TotalBytes
+			gpuModelSum += bd.ModelBytes
+			if members, isMeta := parseMetaBackendDevices(devName); isMeta {
+				var gpuMembers []string
+				for _, m := range members {
+					if isGPUBuffer(m) {
+						gpuMembers = append(gpuMembers, deviceName(m))
+					}
+				}
+				if len(gpuMembers) > 0 {
+					share := bd.TotalBytes / uint64(len(gpuMembers))
+					rem := bd.TotalBytes % uint64(len(gpuMembers))
+					for i, dev := range gpuMembers {
+						add := share
+						if i == 0 {
+							add += rem
+						}
+						s.vramByDevice[dev] += add
+					}
+					continue
+				}
+			}
+			s.vramByDevice[deviceName(devName)] += bd.TotalBytes
+		}
+		s.memGPU = gpuSum
+		s.memTotal = gpuSum + st.HostBytes
+		s.memCPUMappedModel = st.HostMappedModelBytes
+		s.memModelFileBacked = gpuModelSum + st.HostMappedModelBytes
+		s.authoritativeVRAMSynced = true
+	}
 }
 
 func (s *llamaServerRunner) postInternalVRAM(ctx context.Context, path string, reqBody any, respOut any, timeout time.Duration) error {
@@ -1982,6 +2044,8 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 		slog.Debug("split GGUF alias cleanup deferred until runner shutdown", "error", err)
 	}
 
+	s.syncAuthoritativeVRAMStatus(ctx)
+
 	if err := s.verifyGPUOnlyLoad(); err != nil {
 		_ = s.stopProcess()
 		return nil, err
@@ -2090,9 +2154,11 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
 	s.gpuLayers = 0
+	s.totalLayers = 0
 	s.gpuLayerOverflow = 0
 	s.fittedNumCtx = 0
 	s.fittedNumParallel = 0
+	s.authoritativeVRAMSynced = false
 	if s.output != nil {
 		clear(s.output.buffers)
 		s.output.pendingLine = nil
@@ -2164,12 +2230,9 @@ func (s *llamaServerRunner) lastLoadActivity() time.Time {
 // getServerStatus checks llama-server's /health endpoint.
 // llama-server returns {"status":"ok"}, {"status":"loading model"}, or {"status":"error"}.
 func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, error) {
-	if s.cmd.ProcessState != nil {
+	if s.HasExited() {
 		msg := s.lastErrMsg()
-		if s.cmd.ProcessState.ExitCode() == -1 {
-			slog.Warn("llama-server process no longer running", "sys", s.cmd.ProcessState.Sys(), "string", s.cmd.ProcessState)
-		}
-		return ServerStatusError, fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(s.cmd.ProcessState.ExitCode()), msg)
+		return ServerStatusError, fmt.Errorf("llama-server process no longer running: %s", msg)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", s.port), nil)
@@ -2310,9 +2373,9 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 			return fmt.Errorf("timed out waiting for llama-server to start - %s", msg)
 		}
 
-		if s.cmd.ProcessState != nil {
+		if s.HasExited() {
 			msg := s.lastErrMsg()
-			return fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(s.cmd.ProcessState.ExitCode()), msg)
+			return fmt.Errorf("llama-server process no longer running: %s", msg)
 		}
 
 		pollCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
@@ -3986,6 +4049,9 @@ func (w *memoryParsingWriter) parseLogLineLocked(line []byte) {
 		if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
 			w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
 		}
+	}
+	if w.runner.authoritativeVRAMSynced {
+		return
 	}
 	for _, match := range offloadedLayersRegex.FindAllSubmatch(line, -1) {
 		loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)

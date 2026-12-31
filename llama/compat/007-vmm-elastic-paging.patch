@@ -265,7 +265,7 @@ index 560dc94d6..23e785b23 100644
 +    return false;
 +}
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index f568f61bb..0b0f863bd 100644
+index 0ff8156de..87214686b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -911,8 +911,29 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
@@ -298,7 +298,7 @@ index f568f61bb..0b0f863bd 100644
      // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
      if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
          next_graph_eviction_time = time_now + 10'000'000;
-@@ -1060,17 +1081,338 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1060,17 +1081,398 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
  
  // cuda buffer
  
@@ -581,7 +581,34 @@ index f568f61bb..0b0f863bd 100644
 +        if (restored == 0) {
 +            return 0;
 +        }
++        // Ensure initial zero-fills on cudaStreamPerThread complete before pipelined H2D DMA writes.
++        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 +
++        constexpr size_t PINNED_STAGE_BYTES = 16 * 1024 * 1024;
++        void *       pinned_ring[2] = { nullptr, nullptr };
++        cudaEvent_t  ring_done[2]   = { nullptr, nullptr };
++        bool         ring_armed[2]  = { false, false };
++        cudaStream_t dma_stream     = nullptr;
++        bool         use_pinned_dma = false;
++
++        if (restored >= 4 * 1024 * 1024) {
++            if (cudaMallocHost(&pinned_ring[0], PINNED_STAGE_BYTES) == cudaSuccess &&
++                cudaMallocHost(&pinned_ring[1], PINNED_STAGE_BYTES) == cudaSuccess &&
++                cudaEventCreateWithFlags(&ring_done[0], cudaEventDisableTiming) == cudaSuccess &&
++                cudaEventCreateWithFlags(&ring_done[1], cudaEventDisableTiming) == cudaSuccess &&
++                cudaStreamCreateWithFlags(&dma_stream, cudaStreamNonBlocking) == cudaSuccess) {
++                use_pinned_dma = true;
++            } else {
++                (void)cudaGetLastError();
++                if (dma_stream)     { (void)cudaStreamDestroy(dma_stream); dma_stream = nullptr; }
++                if (ring_done[0])   { (void)cudaEventDestroy(ring_done[0]); ring_done[0] = nullptr; }
++                if (ring_done[1])   { (void)cudaEventDestroy(ring_done[1]); ring_done[1] = nullptr; }
++                if (pinned_ring[0]) { (void)cudaFreeHost(pinned_ring[0]); pinned_ring[0] = nullptr; }
++                if (pinned_ring[1]) { (void)cudaFreeHost(pinned_ring[1]); pinned_ring[1] = nullptr; }
++            }
++        }
++
++        size_t ring_slot = 0;
 +        const size_t restore_min_off = first_unmapped * granularity;
 +        const size_t restore_max_off = last_unmapped * granularity;
 +        for (const auto & sp : host_spans) {
@@ -591,24 +618,57 @@ index f568f61bb..0b0f863bd 100644
 +                continue;
 +            }
 +            const size_t c0 = sp_start / granularity;
-+            const size_t c1 = (sp_end + granularity - 1) / granularity;
-+            for (size_t c = c0; c < c1 && c < newly_remapped.size(); ++c) {
++            const size_t c1 = std::min((sp_end + granularity - 1) / granularity, newly_remapped.size());
++            size_t c = c0;
++            while (c < c1) {
 +                if (!newly_remapped[c]) {
++                    ++c;
 +                    continue;
 +                }
++                size_t c_end = c + 1;
++                while (c_end < c1 && newly_remapped[c_end]) {
++                    ++c_end;
++                }
 +                const size_t seg_start = std::max(sp_start, c * granularity);
-+                const size_t seg_end   = std::min(sp_end, (c + 1) * granularity);
++                const size_t seg_end   = std::min(sp_end, c_end * granularity);
 +                const size_t seg_len   = seg_end - seg_start;
++                c = c_end;
 +                void * dst = (char *)dev_ptr + seg_start;
 +                if (sp.is_memset) {
-+                    CUDA_CHECK(cudaMemsetAsync(dst, sp.fill_val, seg_len, cudaStreamPerThread));
++                    CUDA_CHECK(cudaMemsetAsync(dst, sp.fill_val, seg_len, use_pinned_dma ? dma_stream : cudaStreamPerThread));
 +                } else {
-+                    const uint8_t * src_base = sp.is_sidecar ? (sidecar.data() + sp.sidecar_off) : sp.ptr;
-+                    CUDA_CHECK(cudaMemcpyAsync(dst, src_base + (seg_start - sp_start), seg_len, cudaMemcpyHostToDevice, cudaStreamPerThread));
++                    const uint8_t * src_ptr = (sp.is_sidecar ? (sidecar.data() + sp.sidecar_off) : sp.ptr) + (seg_start - sp_start);
++                    if (use_pinned_dma) {
++                        size_t copied = 0;
++                        while (copied < seg_len) {
++                            const size_t step = std::min(PINNED_STAGE_BYTES, seg_len - copied);
++                            const size_t sidx = ring_slot & 1;
++                            ring_slot++;
++                            if (ring_armed[sidx]) {
++                                CUDA_CHECK(cudaEventSynchronize(ring_done[sidx]));
++                            }
++                            std::memcpy(pinned_ring[sidx], src_ptr + copied, step);
++                            CUDA_CHECK(cudaMemcpyAsync((char *)dst + copied, pinned_ring[sidx], step, cudaMemcpyHostToDevice, dma_stream));
++                            CUDA_CHECK(cudaEventRecord(ring_done[sidx], dma_stream));
++                            ring_armed[sidx] = true;
++                            copied += step;
++                        }
++                    } else {
++                        CUDA_CHECK(cudaMemcpyAsync(dst, src_ptr, seg_len, cudaMemcpyHostToDevice, cudaStreamPerThread));
++                    }
 +                }
 +            }
 +        }
-+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++        if (use_pinned_dma) {
++            CUDA_CHECK(cudaStreamSynchronize(dma_stream));
++            CUDA_CHECK(cudaStreamDestroy(dma_stream));
++            CUDA_CHECK(cudaEventDestroy(ring_done[0]));
++            CUDA_CHECK(cudaEventDestroy(ring_done[1]));
++            CUDA_CHECK(cudaFreeHost(pinned_ring[0]));
++            CUDA_CHECK(cudaFreeHost(pinned_ring[1]));
++        } else {
++            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++        }
 +        ggml_cuda_vmm_bump_graph_epoch(device);
 +        return restored;
 +    }
@@ -637,7 +697,7 @@ index f568f61bb..0b0f863bd 100644
          CUDA_CHECK(cudaFree(dev_ptr));
      }
  };
-@@ -1103,6 +1445,13 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+@@ -1103,6 +1505,13 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
          const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
  
          if (padded_size > original_size) {
@@ -651,7 +711,7 @@ index f568f61bb..0b0f863bd 100644
              ggml_cuda_set_device(ctx->device);
              CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
              CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
-@@ -1113,6 +1462,11 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+@@ -1113,6 +1522,11 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
  
  static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -663,7 +723,7 @@ index f568f61bb..0b0f863bd 100644
  
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
-@@ -1121,6 +1475,11 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+@@ -1121,6 +1535,11 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
  
  static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -675,7 +735,7 @@ index f568f61bb..0b0f863bd 100644
  
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
-@@ -1129,6 +1488,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+@@ -1129,6 +1548,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
  
  static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -686,7 +746,7 @@ index f568f61bb..0b0f863bd 100644
  
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
-@@ -1138,6 +1501,13 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+@@ -1138,6 +1561,13 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
  static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
          size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -700,7 +760,7 @@ index f568f61bb..0b0f863bd 100644
  
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -1148,6 +1518,13 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+@@ -1148,6 +1578,13 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
  static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
          size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -714,7 +774,7 @@ index f568f61bb..0b0f863bd 100644
  
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -1157,6 +1534,18 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
+@@ -1157,6 +1594,18 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
  
  static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -733,7 +793,7 @@ index f568f61bb..0b0f863bd 100644
  
      ggml_cuda_set_device(ctx->device);
  
-@@ -1281,6 +1670,26 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+@@ -1281,6 +1730,26 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
  static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
  
@@ -760,7 +820,7 @@ index f568f61bb..0b0f863bd 100644
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
-@@ -1315,7 +1724,16 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
+@@ -1315,7 +1784,16 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
      return ctx->name.c_str();
  }
  
@@ -777,7 +837,7 @@ index f568f61bb..0b0f863bd 100644
      return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
  }
  
-@@ -1400,6 +1818,191 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -1400,6 +1878,191 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
      return &ggml_backend_cuda_buffer_types[device];
  }
  
@@ -969,7 +1029,7 @@ index f568f61bb..0b0f863bd 100644
  // Communication context for multi-GPU AllReduce during tensor parallelism.
  //
  // Created once per meta backend instance.  Resources for the selected mode
-@@ -5843,6 +6446,11 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -5846,6 +6509,11 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
                      /* .reg     = */ &reg,
                      /* .context = */ dev_ctx
                  };
@@ -1040,10 +1100,10 @@ index 666a67a5a..b943f70ad 100644
      return ctx->get_cparams().ctx_other;
  }
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index d9cd4f936..1b66cdb7e 100644
+index d9cd4f936..927fee4ab 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -179,3 +179,33 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
+@@ -179,3 +179,35 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
  
  // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
  LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
@@ -1053,11 +1113,13 @@ index d9cd4f936..1b66cdb7e 100644
 +//
 +
 +struct llama_vram_model_stats {
-+    bool   vmm_supported = false;
-+    bool   weights_vmm   = false;
-+    size_t virtual_bytes = 0;
-+    size_t mapped_bytes  = 0;
-+    size_t parked_bytes  = 0;
++    bool    vmm_supported = false;
++    bool    weights_vmm   = false;
++    size_t  virtual_bytes = 0;
++    size_t  mapped_bytes  = 0;
++    size_t  parked_bytes  = 0;
++    int32_t total_layers  = 0;
++    int32_t gpu_layers    = 0;
 +};
 +
 +struct llama_vram_context_stats {
@@ -1366,7 +1428,7 @@ index b6ec4c361..144dd63ff 100644
      // llama_memory_hybrid specific API
      //
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 0af05571c..74a9a4697 100644
+index 0af05571c..5a205e4ce 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -93,6 +93,12 @@ llama_memory_recurrent::llama_memory_recurrent(
@@ -1393,10 +1455,51 @@ index 0af05571c..74a9a4697 100644
      if (is_empty()) {
          if (n_rs_seq > 0) {
              n_rs_seq  = 0;
-@@ -1435,10 +1445,105 @@ bool llama_memory_recurrent_context::apply() {
+@@ -197,6 +207,7 @@ void llama_memory_recurrent::clear(bool data) {
+     }
+ 
+     std::fill(rs_idx.begin(), rs_idx.end(), 0);
++    vmm_active_cells_atomic.store(1u, std::memory_order_release);
+ }
+ 
+ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -299,6 +310,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
+         head = new_head;
+     }
+ 
++    refresh_vmm_active_cells();
+     return true;
+ }
+ 
+@@ -336,6 +348,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
+             cell_src.seq_id.insert(seq_id_dst);
+             tail_dst.tail = tail_src.tail;
+         }
++        refresh_vmm_active_cells();
+     }
+ }
+ 
+@@ -369,6 +382,7 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
+     if (new_head != size && new_head < head) {
+         head = new_head;
+     }
++    refresh_vmm_active_cells();
+ }
+ 
+ void llama_memory_recurrent::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+@@ -953,6 +967,7 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
+     if (n_rs_seq != 0) {
+         set_rs_idx(seq_id, 0);
+     }
++    refresh_vmm_active_cells();
+ }
+ 
+ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
+@@ -1435,10 +1450,112 @@ bool llama_memory_recurrent_context::apply() {
      }
  
      mem->find_slot(ubatches[i_next]);
++    mem->refresh_vmm_active_cells();
 +    if (mem->vmm_rs_paged) {
 +        mem->ensure_rs_cells_mapped(std::max<uint32_t>(1u, mem->head + mem->n));
 +    }
@@ -1404,6 +1507,16 @@ index 0af05571c..74a9a4697 100644
      return true;
  }
  
++void llama_memory_recurrent::refresh_vmm_active_cells() {
++    uint32_t hi = 1u;
++    for (uint32_t c = 0; c < cells.size(); ++c) {
++        if (!cells[c].is_empty()) {
++            hi = std::max(hi, c + 1);
++        }
++    }
++    vmm_active_cells_atomic.store(hi, std::memory_order_release);
++}
++
 +void llama_memory_recurrent::ensure_rs_cells_mapped(uint32_t n_cells_needed) {
 +    if (!vmm_rs_paged || size == 0) {
 +        return;
@@ -1443,12 +1556,7 @@ index 0af05571c..74a9a4697 100644
 +        if (ggml_backend_buffer_is_vmm(buf.get())) {
 +            const size_t mapped = std::min(virt, ggml_backend_vmm_get_mapped_size(buf.get()));
 +            st.rs_mapped_bytes += mapped;
-+            uint32_t active_cells = 1u;
-+            for (uint32_t c = 0; c < cells.size(); ++c) {
-+                if (!cells[c].is_empty()) {
-+                    active_cells = std::max(active_cells, c + 1);
-+                }
-+            }
++            const uint32_t active_cells = std::min<uint32_t>(std::max<uint32_t>(1u, size), vmm_active_cells_atomic.load(std::memory_order_acquire));
 +            const size_t active_est = size > 0 ? (virt * active_cells) / size : virt;
 +            if (mapped > active_est) {
 +                st.rs_reclaimable_bytes += (mapped - active_est);
@@ -1494,24 +1602,35 @@ index 0af05571c..74a9a4697 100644
 +        if (i < spgb_l.size()) trim_tensor(spgb_l[i], 1u);
 +    }
 +    vmm_mapped_cells = high_cell;
++    vmm_active_cells_atomic.store(high_cell, std::memory_order_release);
 +}
 +
  llama_memory_status llama_memory_recurrent_context::get_status() const {
      return status;
  }
 diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
-index f444b9b8e..14b0cd6e4 100644
+index f444b9b8e..cc5c72de5 100644
 --- a/src/llama-memory-recurrent.h
 +++ b/src/llama-memory-recurrent.h
-@@ -68,6 +68,12 @@ public:
+@@ -4,6 +4,7 @@
+ #include "llama-graph.h"
+ #include "llama-memory.h"
+ 
++#include <atomic>
+ #include <map>
+ #include <set>
+ #include <vector>
+@@ -68,6 +69,14 @@ public:
      void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
      void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
  
 +    void vmm_get_stats(vmm_mem_stats & st) const override;
 +    void vmm_trim(bool trim_kv, bool trim_rs, size_t & freed_kv, size_t & freed_rs) override;
 +    void ensure_rs_cells_mapped(uint32_t n_cells_needed);
++    void refresh_vmm_active_cells();
 +    bool vmm_rs_paged = false;
 +    uint32_t vmm_mapped_cells = 0;
++    std::atomic<uint32_t> vmm_active_cells_atomic{1u};
 +
      uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
      uint32_t size = 0; // total number of cells, shared across all sequences
@@ -1563,7 +1682,7 @@ index c04de8278..1d3c01f7e 100644
          } else {
              const auto & file = files.at(weight->idx);
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 603311597..cdf6dc977 100644
+index 603311597..957cb3565 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1484,7 +1484,16 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
@@ -1635,13 +1754,24 @@ index 603311597..cdf6dc977 100644
          for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
              pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
              pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
-@@ -4417,3 +4445,77 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4417,3 +4445,88 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }
 +
 +llama_vram_model_stats llama_model::vram_get_stats() const {
 +    llama_vram_model_stats st;
++    const int32_t n_layer = (int32_t) hparams.n_layer_all;
++    st.total_layers = n_layer + 1;
++    for (int32_t il = 0; il < n_layer; ++il) {
++        ggml_backend_dev_t d = dev_layer(il);
++        if (d && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            st.gpu_layers++;
++        }
++    }
++    if (ggml_backend_dev_t d_out = dev_output(); d_out && ggml_backend_dev_type(d_out) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++        st.gpu_layers++;
++    }
 +    for (int i = 0; i < llama_model_n_devices(this); ++i) {
 +        ggml_backend_dev_t d = llama_model_get_device(this, i);
 +        if (ggml_backend_dev_vmm_buffer_type(d, GGML_VMM_BUFFER_USAGE_WEIGHTS) != nullptr) {
@@ -1765,7 +1895,7 @@ index 09cae0ad8..1f97fe809 100644
  MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
      const char * mmproj_fname,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index f4d8113a4..978399b91 100644
+index f4d8113a4..955e484f7 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -26,6 +26,7 @@
@@ -1784,7 +1914,7 @@ index f4d8113a4..978399b91 100644
  #include <utility>
  #include <fstream>
  
-@@ -1062,6 +1064,13 @@ public:
+@@ -1062,6 +1064,20 @@ public:
      llama_model * model_tgt = nullptr;
  
      mtmd_context * mctx = nullptr;
@@ -1795,10 +1925,17 @@ index f4d8113a4..978399b91 100644
 +    std::string saved_mmproj_path;
 +    mtmd_context_params saved_mparams = {};
 +    size_t mmproj_estimated_bytes = 0;
++    std::atomic<int32_t> active_slots_atomic{0};
++    size_t cached_host_bytes = 0;
++    size_t cached_host_model_bytes = 0;
++    size_t cached_host_mapped_model_bytes = 0;
++    int32_t cached_n_ctx = 0;
++    int32_t cached_n_slots = 0;
++    std::map<std::string, llama_memory_breakdown_data> cached_dev_breakdown;
      mtmd_helper_cap mtmd_cap = {};
      // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
      mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
-@@ -1306,11 +1315,21 @@ private:
+@@ -1306,11 +1322,21 @@ private:
          // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
          mtmd_memory_usage mmproj_usage = {{}, -1, false};
          int64_t mmproj_usage_t_us = 0;
@@ -1820,7 +1957,7 @@ index f4d8113a4..978399b91 100644
  
          // optionally fit mmproj memory usage
          // on resume params_base already holds the margin from the first load
-@@ -1325,6 +1344,11 @@ private:
+@@ -1325,6 +1351,11 @@ private:
                  SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
                  GGML_ASSERT(!params_base.fit_params_target.empty());
                  for (auto & [dev, size] : mmproj_mem) {
@@ -1832,7 +1969,7 @@ index f4d8113a4..978399b91 100644
                      if (params_base.fit_params_gpu_only) {
                          SRV_DBG("[mtmd] adding %.2f MiB to fit_params_device_extra for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
                          params_base.fit_params_device_extra[dev] += size;
-@@ -1452,12 +1476,20 @@ private:
+@@ -1452,12 +1483,20 @@ private:
                  }
              }
  
@@ -1858,7 +1995,7 @@ index f4d8113a4..978399b91 100644
  
              init_opt.video_params.fps_target = params_base.video_fps;
              init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
-@@ -1475,7 +1507,16 @@ private:
+@@ -1475,7 +1514,16 @@ private:
              }
          }
  
@@ -1876,7 +2013,7 @@ index f4d8113a4..978399b91 100644
          // the helper only knows about the built-in video decoder
          mtmd_cap.video = mtmd_cap.video || (mtmd_cap.vision && init_opt.video_params.decoder != nullptr);
  
-@@ -1595,7 +1636,7 @@ private:
+@@ -1595,7 +1643,7 @@ private:
              slot.n_ctx   = n_ctx_slot();
  
              slot.mctx                   = mctx;
@@ -1885,10 +2022,70 @@ index f4d8113a4..978399b91 100644
  
              if (has_cap_tts()) {
                  slot.tts.ctx.init(ctx_tgt, mctx);
-@@ -2081,6 +2122,79 @@ public:
+@@ -1708,6 +1756,8 @@ private:
+         // propagate new defaults back to caller
+         params = params_base;
+ 
++        snapshot_static_memory_breakdown();
++
+         if (!is_resume) {
+             return init();
+         }
+@@ -2081,6 +2131,159 @@ public:
          };
      }
  
++    // Called on the server main thread at the end of load_model() so HTTP worker threads
++    // serving GET /internal/vram/status never traverse ggml_gallocr concurrently with decode.
++    void snapshot_static_memory_breakdown() {
++        size_t host_b = 0;
++        size_t host_model_b = 0;
++        size_t host_mapped_model_b = 0;
++        std::map<std::string, llama_memory_breakdown_data> dev_mb;
++        auto accumulate_breakdown = [&](const llama_context * lctx, bool include_model) {
++            if (lctx == nullptr) {
++                return;
++            }
++            for (const auto & [buft, mb] : llama_get_memory_breakdown(lctx)) {
++                const size_t m_b = include_model ? mb.model : 0;
++                if (ggml_backend_buft_is_host(buft)) {
++                    host_b += m_b + mb.context + mb.compute;
++                    host_model_b += m_b;
++                    const char * bname = ggml_backend_buft_name(buft);
++                    if (m_b > 0 && bname != nullptr) {
++                        const size_t blen = strlen(bname);
++                        if (blen >= 7 && strcmp(bname + blen - 7, "_Mapped") == 0) {
++                            host_mapped_model_b += m_b;
++                        }
++                    }
++                    continue;
++                }
++                ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                    auto & dst = dev_mb[ggml_backend_dev_name(dev)];
++                    dst.model   += m_b;
++                    dst.context += mb.context;
++                    dst.compute += mb.compute;
++                } else {
++                    host_b += m_b + mb.context + mb.compute;
++                    host_model_b += m_b;
++                }
++            }
++        };
++        accumulate_breakdown(ctx_tgt, true);
++        if (ctx_dft != nullptr) {
++            accumulate_breakdown(ctx_dft, model_dft != nullptr && model_dft != model_tgt);
++        }
++        active_slots_atomic.store(0, std::memory_order_release);
++        std::unique_lock<std::shared_mutex> wlock(mctx_mutex);
++        cached_host_bytes              = host_b;
++        cached_host_model_bytes        = host_model_b;
++        cached_host_mapped_model_bytes = host_mapped_model_b;
++        cached_n_ctx                   = ctx_tgt != nullptr ? (int32_t) llama_n_ctx(ctx_tgt) : 0;
++        cached_n_slots                 = (int32_t) slots.size();
++        cached_dev_breakdown           = std::move(dev_mb);
++    }
++
 +    json build_vram_status_json() const {
 +        llama_vram_model_stats mst = llama_model_vram_get_stats(model_tgt);
 +        llama_vram_context_stats cst = llama_context_vram_get_stats(ctx_tgt);
@@ -1903,37 +2100,66 @@ index f4d8113a4..978399b91 100644
 +            cst.rs_mapped_bytes      += dst.rs_mapped_bytes;
 +            cst.rs_reclaimable_bytes += dst.rs_reclaimable_bytes;
 +        }
-+        int active_cnt = 0;
-+        for (const auto & slot : slots) {
-+            if (slot.is_processing()) {
-+                active_cnt++;
-+            }
-+        }
++        const int active_cnt = (int) active_slots_atomic.load(std::memory_order_acquire);
 +        bool mmproj_res = false;
++        size_t host_bytes = 0;
++        size_t host_model_bytes = 0;
++        size_t host_mapped_model_bytes = 0;
++        int32_t snap_n_ctx = 0;
++        int32_t snap_n_slots = 0;
++        std::map<std::string, llama_memory_breakdown_data> dev_mb;
 +        {
 +            std::shared_lock<std::shared_mutex> rlock(mctx_mutex);
-+            mmproj_res = (mctx != nullptr);
++            mmproj_res              = (mctx != nullptr);
++            host_bytes              = cached_host_bytes;
++            host_model_bytes        = cached_host_model_bytes;
++            host_mapped_model_bytes = cached_host_mapped_model_bytes;
++            snap_n_ctx              = cached_n_ctx;
++            snap_n_slots            = cached_n_slots;
++            dev_mb                  = cached_dev_breakdown;
 +        }
++        if (mmproj_res && mmproj_estimated_bytes > 0 && !dev_mb.empty()) {
++            dev_mb.begin()->second.model += mmproj_estimated_bytes;
++        }
++
++        json devices_json = json::object();
++        for (const auto & [dname, mb] : dev_mb) {
++            devices_json[dname] = json {
++                {"model_bytes",   mb.model},
++                {"context_bytes", mb.context},
++                {"compute_bytes", mb.compute},
++                {"total_bytes",   mb.total()},
++            };
++        }
++
 +        return json {
-+            {"vmm_supported",          mst.vmm_supported || cst.kv_vmm},
-+            {"kv_vmm_active",          cst.kv_vmm},
-+            {"kv_virtual_bytes",       cst.kv_virtual_bytes},
-+            {"kv_mapped_bytes",        cst.kv_mapped_bytes},
-+            {"kv_pinned_bytes",        cst.kv_pinned_bytes},
-+            {"kv_reclaimable_bytes",   cst.kv_reclaimable_bytes},
-+            {"rs_virtual_bytes",       cst.rs_virtual_bytes},
-+            {"rs_mapped_bytes",        cst.rs_mapped_bytes},
-+            {"rs_reclaimable_bytes",   cst.rs_reclaimable_bytes},
-+            {"mmproj_configured",      has_mmproj_configured},
-+            {"mmproj_lazy",            mmproj_lazy_active},
-+            {"mmproj_resident",        mmproj_res},
-+            {"mmproj_estimated_bytes", mmproj_estimated_bytes},
-+            {"mmproj_inflight",        mtmd_tasks_inflight.load(std::memory_order_relaxed)},
-+            {"weights_vmm_active",     mst.weights_vmm},
-+            {"weights_virtual_bytes",  mst.virtual_bytes},
-+            {"weights_mapped_bytes",   mst.mapped_bytes},
-+            {"weights_parked_bytes",   mst.parked_bytes},
-+            {"active_slots",           active_cnt},
++            {"vmm_supported",           mst.vmm_supported || cst.kv_vmm},
++            {"kv_vmm_active",           cst.kv_vmm},
++            {"kv_virtual_bytes",        cst.kv_virtual_bytes},
++            {"kv_mapped_bytes",         cst.kv_mapped_bytes},
++            {"kv_pinned_bytes",         cst.kv_pinned_bytes},
++            {"kv_reclaimable_bytes",    cst.kv_reclaimable_bytes},
++            {"rs_virtual_bytes",        cst.rs_virtual_bytes},
++            {"rs_mapped_bytes",         cst.rs_mapped_bytes},
++            {"rs_reclaimable_bytes",    cst.rs_reclaimable_bytes},
++            {"mmproj_configured",       has_mmproj_configured},
++            {"mmproj_lazy",             mmproj_lazy_active},
++            {"mmproj_resident",         mmproj_res},
++            {"mmproj_estimated_bytes",  mmproj_estimated_bytes},
++            {"mmproj_inflight",         mtmd_tasks_inflight.load(std::memory_order_relaxed)},
++            {"weights_vmm_active",      mst.weights_vmm},
++            {"weights_virtual_bytes",   mst.virtual_bytes},
++            {"weights_mapped_bytes",    mst.mapped_bytes},
++            {"weights_parked_bytes",    mst.parked_bytes},
++            {"active_slots",            active_cnt},
++            {"n_ctx",                   snap_n_ctx},
++            {"n_slots",                 snap_n_slots},
++            {"total_layers",            mst.total_layers},
++            {"gpu_layers",              mst.gpu_layers},
++            {"host_bytes",              host_bytes},
++            {"host_model_bytes",        host_model_bytes},
++            {"host_mapped_model_bytes", host_mapped_model_bytes},
++            {"devices",                 devices_json},
 +        };
 +    }
 +
@@ -1965,7 +2191,7 @@ index f4d8113a4..978399b91 100644
  private:
  
      void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX, bool flush_l2 = true, bool save_ckpt = true) {
-@@ -2247,7 +2361,7 @@ private:
+@@ -2247,7 +2450,7 @@ private:
          }
  
          slot.prompt.clear();
@@ -1974,7 +2200,7 @@ index f4d8113a4..978399b91 100644
          slot.prompt.lora = slot.lora;
          for (uint32_t i = 0; i < matched_tgt; ++i) {
              slot.prompt.tokens.push_back(raw_toks[i]);
-@@ -3864,6 +3978,87 @@ private:
+@@ -3864,6 +4067,88 @@ private:
                      res->id = task.id;
                      queue_results.send(std::move(res));
                  } break;
@@ -1986,6 +2212,7 @@ index f4d8113a4..978399b91 100644
 +                            active_cnt++;
 +                        }
 +                    }
++                    active_slots_atomic.store(active_cnt, std::memory_order_release);
 +                    auto res = std::make_unique<server_task_result_router>();
 +                    res->id = task.id;
 +                    if (task.vram_ctrl.op == 1) { // trim
@@ -2062,7 +2289,28 @@ index f4d8113a4..978399b91 100644
          }
  
          return true;
-@@ -5769,7 +5964,7 @@ server_context_meta server_context::get_meta() const {
+@@ -4021,13 +4306,17 @@ private:
+         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
+         {
+             bool all_idle = true;
++            int32_t n_active_slots = 0;
+ 
+             for (auto & slot : slots) {
+-                if (slot.is_processing() && !slot.audio_wait) {
+-                    all_idle = false;
+-                    break;
++                if (slot.is_processing()) {
++                    n_active_slots++;
++                    if (!slot.audio_wait) {
++                        all_idle = false;
++                    }
+                 }
+             }
++            active_slots_atomic.store(n_active_slots, std::memory_order_release);
+ 
+             if (all_idle) {
+                 SRV_TRC("%s", "all slots are idle\n");
+@@ -5769,7 +6058,7 @@ server_context_meta server_context::get_meta() const {
          /* model_tags              */ impl->model_tags,
          /* model_path              */ impl->params_base.model.path,
          /* model_output_modalities */ server_model_output_modalities(impl->model_tgt, impl->has_cap_chat(), impl->has_cap_tts()),
@@ -2071,7 +2319,7 @@ index f4d8113a4..978399b91 100644
          /* has_inp_image           */ impl->chat_params.allow_image,
          /* has_inp_audio           */ impl->chat_params.allow_audio,
          /* has_inp_video           */ impl->chat_params.allow_video,
-@@ -5888,16 +6083,62 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5888,16 +6177,62 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
  
          // process prompt
          std::vector<server_tokens> inputs;
@@ -2138,7 +2386,7 @@ index f4d8113a4..978399b91 100644
          }
  
          // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
-@@ -7227,6 +7468,62 @@ void server_routes::init_routes() {
+@@ -7227,6 +7562,62 @@ void server_routes::init_routes() {
          res->ok(result->to_json());
          return res;
      };

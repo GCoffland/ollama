@@ -476,10 +476,25 @@ func TestLiveSchedulerAndLlamaServerEndToEndOnGPU(t *testing.T) {
 	require.Greater(t, snapA.vramParkedBytes, uint64(0), "expected live C++ VMM weight slabs parked on Model A")
 	require.Less(t, snapA.sizeVRAM, int64(snapA.vramVirtualBytes), "PsHandler SizeVRAM must reflect reduced physical mapped VRAM")
 
-	// 5. Dispatch another completion to parked Model A -> Scheduler wakes & unparks Model A automatically,
-	// preserving pidA1 and producing bit-identical greedy output!
+	// 5. Dispatch another completion to parked Model A -> Scheduler wakes & unparks Model A automatically
+	// (using the 2x16 MiB pinned DMA ring, measuring live PCIe H2D rate, preserving pidA1, and producing bit-identical greedy output)!
 	pidA3, outA3 := runCompletion(modelA, 8192, "t2 t3 t4 t5 t6")
 	require.Equal(t, pidA1, pidA3, "Tier 3 partial weight park+wake must keep original llama-server PID alive")
 	require.Equal(t, outA1, outA3, "greedy output after live GPU VMM weight park+wake must be bit-identical")
+
+	// Verify authoritative JSON telemetry (TotalLayers=5, GPULayers=5, Devices!=empty) and live measured PCIe rate!
+	s.loadedMu.Lock()
+	repA := s.loaded[schedulerModelKey(modelA)][0]
+	s.loadedMu.Unlock()
+	repA.refMu.Lock()
+	gotLayers := repA.vramStatus.TotalLayers
+	gotGPULayers := repA.vramStatus.GPULayers
+	gotDevCount := len(repA.vramStatus.Devices)
+	gotPCIe := repA.measuredPCIeBytesPerMS
+	repA.refMu.Unlock()
+	require.Equal(t, 5, gotLayers)
+	require.Equal(t, 5, gotGPULayers)
+	require.Greater(t, gotDevCount, 0)
+	require.Greater(t, gotPCIe, 0.0, "expected live measured PCIe H2D throughput from UnparkWeights")
 }
 

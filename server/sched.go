@@ -969,82 +969,32 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
 			predictedForLoad := predicted + batchMemory
 
-			recomputeLoadPrediction := func() {
-				predicted = predictModelVRAM(req.model, f, predictedCtx, numParallel)
-				req.applyAutomaticGenerationBatch(completion, predictedCtx, predictModelVRAM(req.model, f, predictedCtx, placementSlots), availableForBatch, flashAttention, loadGpus)
-				launchOpts.NumBatch = req.opts.NumBatch
-				launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
-				predicted = predictModelVRAM(req.model, f, predictedCtx, numParallel)
-				predictedForLoad = predicted + batchMemory
+			pf := preFlightFitState{
+				sched:                   s,
+				req:                     req,
+				f:                       f,
+				loadGpus:                loadGpus,
+				launchOpts:              &launchOpts,
+				availableForBatch:       availableForBatch,
+				flashAttention:          flashAttention,
+				completion:              completion,
+				autoParallel:            autoParallel,
+				canShrinkRecurrentSlots: canShrinkRecurrentSlots,
+				canShrinkCtx:            canShrinkCtx,
+				placementSlots:          placementSlots,
+				kvParallelScale:         kvParallelScale,
+				numParallel:             numParallel,
+				predictedCtx:            predictedCtx,
+				batchMemory:             batchMemory,
+				predicted:               predicted,
+				predictedForLoad:        predictedForLoad,
 			}
-
-			fitToVRAMCap := func(placementGpus []ml.DeviceInfo, capBytes uint64) {
-				if capBytes == 0 {
-					return
-				}
-				if autoParallel {
-					if capped := capAutoParallelSlotsForVRAM(req.model, f, predictedCtx, batchMemory, numParallel, capBytes); capped != numParallel {
-						numParallel = capped
-						recomputeLoadPrediction()
-					}
-				}
-				exceedsSafeCap := func() bool {
-					reserve := autoFitRuntimeReserve(req.model, f, batchMemory)
-					return predictedForLoad > capBytes || capBytes <= reserve || predictedForLoad > capBytes-reserve
-				}
-				// For unified block-paged KV pools without an explicit user byte budget,
-				// right-size multi-slot pool surplus down toward a single request's context
-				// while preserving runtime forward-pass/vision/MTP scratch headroom —
-				// concurrent slots dynamically share paged KV + L2.
-				if completion && s.KVVRAMBudget() == "" && exceedsSafeCap() {
-					minSingleCtx := llm.AlignPagedKVTokens(effectiveModelContext(req.opts.NumCtx, f))
-					if predictedCtx > minSingleCtx {
-						fitted := maxFittingPagedKVTokens(req.model, f, numParallel, batchMemory, capBytes)
-						targetPool := max(fitted, minSingleCtx)
-						if targetPool < predictedCtx {
-							predictedCtx = targetPool
-							recomputeLoadPrediction()
-						}
-					}
-				}
-				// If explicit OLLAMA_NUM_PARALLEL recurrent state buffers push a tight model over physical capBytes
-				// even after clamping the shared KV pool to minSingleCtx, step recurrent slots down so Go preflight
-				// admits the model instead of failing 507/503 (C++ --fit gpu-only --fit-min-slots 1 then refines to the exact byte).
-				if !autoParallel && canShrinkRecurrentSlots && predictedForLoad > capBytes {
-					for numParallel > 1 && predictedForLoad > capBytes {
-						numParallel--
-						recomputeLoadPrediction()
-					}
-				}
-				// When num_ctx is automatic (or inherited from global OLLAMA_CONTEXT_LENGTH under OLLAMA_GPU_ONLY),
-				// fit monotonically to the exact 16-token page capacity of remaining VRAM (preserving runtime
-				// scratch headroom down to the 4096 floor) so tight 8-bit models load cleanly without CPU spill.
-				if canShrinkCtx && exceedsSafeCap() && completion && s.KVVRAMBudget() == "" {
-					if canShrinkRecurrentSlots && numParallel > 1 {
-						numParallel = 1
-						recomputeLoadPrediction()
-					}
-					if exceedsSafeCap() {
-						fitted := maxFittingPagedKVTokens(req.model, f, numParallel, batchMemory, capBytes)
-						targetAutoCtx := max(fitted, 4096)
-						if targetAutoCtx < req.opts.NumCtx {
-							req.opts.NumCtx = targetAutoCtx
-							launchOpts.NumCtx = targetAutoCtx
-							predictedCtx = min(s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion), targetAutoCtx)
-							recomputeLoadPrediction()
-						}
-					}
-				}
-				for canShrinkCtx && exceedsSafeCap() {
-					nextCtx, ok := nextLowerAutoNumCtx(effectiveModelContext(req.opts.NumCtx, f))
-					if !ok || nextCtx >= req.opts.NumCtx {
-						break
-					}
-					req.opts.NumCtx = nextCtx
-					launchOpts.NumCtx = nextCtx
-					predictedCtx = s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion)
-					recomputeLoadPrediction()
-				}
+			syncFromPF := func() {
+				numParallel = pf.numParallel
+				predictedCtx = pf.predictedCtx
+				batchMemory = pf.batchMemory
+				predicted = pf.predicted
+				predictedForLoad = pf.predictedForLoad
 			}
 
 			if gpuOnly {
@@ -1062,7 +1012,12 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						availableForBatch, _, _ = availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 						flashAttention = llm.LlamaServerFlashAttention(loadGpus)
 						predictedCtx = s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion)
-						recomputeLoadPrediction()
+						pf.loadGpus = loadGpus
+						pf.availableForBatch = availableForBatch
+						pf.flashAttention = flashAttention
+						pf.predictedCtx = predictedCtx
+						pf.recompute()
+						syncFromPF()
 					}
 				}
 				if placeCount == 0 {
@@ -1070,7 +1025,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					s.loadedMu.Unlock()
 					return false
 				}
-				fitToVRAMCap(placementGpus, placeTotal)
+				pf.fitToCap(placementGpus, placeTotal)
+				syncFromPF()
 				if predictedForLoad > placeTotal {
 					req.errCh <- newGPUOnlyVRAMError(http.StatusInsufficientStorage, "model and minimum KV/compute buffers exceed total GPU VRAM capacity", predictedForLoad, placeFree, placeTotal)
 					s.loadedMu.Unlock()
@@ -1084,7 +1040,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						s.loadedMu.Unlock()
 						return true
 					}
-					fitToVRAMCap(placementGpus, placeFree)
+					pf.fitToCap(placementGpus, placeFree)
+					syncFromPF()
 					if predictedForLoad > placeFree {
 						req.errCh <- newGPUOnlyVRAMError(http.StatusServiceUnavailable, "insufficient currently available GPU VRAM without CPU offloading", predictedForLoad, placeFree, placeTotal)
 						s.loadedMu.Unlock()
@@ -1099,14 +1056,16 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						s.loadedMu.Unlock()
 						return true
 					}
-					fitToVRAMCap(placementGpus, placeFree)
+					pf.fitToCap(placementGpus, placeFree)
+					syncFromPF()
 				}
 			} else if autoParallel {
 				placementGpus := gpusForPlacement(loadGpus, launchOpts)
 				if placeFree, _, placeCount := usableGPUVRAM(systemInfo, placementGpus); placeCount > 0 && placeFree > 0 {
 					if capped := capAutoParallelSlotsForVRAM(req.model, f, predictedCtx, batchMemory, numParallel, placeFree); capped != numParallel {
-						numParallel = capped
-						recomputeLoadPrediction()
+						pf.numParallel = capped
+						pf.recompute()
+						syncFromPF()
 					}
 				}
 			}
@@ -2055,9 +2014,10 @@ type runnerRef struct {
 	vramStatus           llm.VRAMStatus
 	vramUnmappedDelta    uint64
 	vramReclaimableBytes uint64
-	weightsParkedBytes   uint64
-	lastWakeDuration     time.Duration
-	residencyHoldUntil   time.Time
+	weightsParkedBytes     uint64
+	measuredPCIeBytesPerMS float64
+	lastWakeDuration       time.Duration
+	residencyHoldUntil     time.Time
 
 	sessionDuration time.Duration
 	expireTimer     *time.Timer
