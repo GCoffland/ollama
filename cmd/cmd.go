@@ -1265,19 +1265,7 @@ func ListRunningHandler(cmd *cobra.Command, args []string) error {
 
 	for _, m := range models.Models {
 		if len(args) == 0 || strings.HasPrefix(m.Name, args[0]) {
-			var procStr string
-			switch {
-			case m.SizeVRAM == 0:
-				procStr = "100% CPU"
-			case m.SizeVRAM == m.Size:
-				procStr = "100% GPU"
-			case m.SizeVRAM > m.Size || m.Size == 0:
-				procStr = "Unknown"
-			default:
-				sizeCPU := m.Size - m.SizeVRAM
-				cpuPercent := math.Round(float64(sizeCPU) / float64(m.Size) * 100)
-				procStr = fmt.Sprintf("%d%%/%d%% CPU/GPU", int(cpuPercent), int(100-cpuPercent))
-			}
+			procStr := formatProcessorSummary(m)
 
 			var until string
 			delta := time.Since(m.ExpiresAt)
@@ -1306,6 +1294,24 @@ func ListRunningHandler(cmd *cobra.Command, args []string) error {
 	table.Render()
 
 	return nil
+}
+
+func formatProcessorSummary(m api.ProcessModelResponse) string {
+	switch {
+	case m.SizeVRAM == 0:
+		return "100% CPU"
+	case m.SizeVRAM == m.Size:
+		if m.VRAMParkedBytes > 0 {
+			return fmt.Sprintf("100%% GPU (%s parked)", format.HumanBytes(int64(m.VRAMParkedBytes)))
+		}
+		return "100% GPU"
+	case m.SizeVRAM > m.Size || m.Size == 0:
+		return "Unknown"
+	default:
+		sizeCPU := m.Size - m.SizeVRAM
+		cpuPercent := math.Round(float64(sizeCPU) / float64(m.Size) * 100)
+		return fmt.Sprintf("%d%%/%d%% CPU/GPU", int(cpuPercent), int(100-cpuPercent))
+	}
 }
 
 func DeleteHandler(cmd *cobra.Command, args []string) error {

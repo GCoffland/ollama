@@ -3619,3 +3619,22 @@ func TestFormerAgentEntryPointsAreRejected(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatProcessorSummaryParkedAndPhysicalGPU(t *testing.T) {
+	mFull := api.ProcessModelResponse{
+		Size:     29 * 1024 * 1024 * 1024,
+		SizeVRAM: 29 * 1024 * 1024 * 1024,
+	}
+	if got := formatProcessorSummary(mFull); got != "100% GPU" {
+		t.Fatalf("formatProcessorSummary(full) = %q, want %q", got, "100% GPU")
+	}
+
+	mParked := api.ProcessModelResponse{
+		Size:            1140 * 1024 * 1024,
+		SizeVRAM:        1140 * 1024 * 1024,
+		VRAMParkedBytes: 512 * 1024 * 1024,
+	}
+	if got := formatProcessorSummary(mParked); !strings.HasPrefix(got, "100% GPU (") || !strings.Contains(got, "parked)") {
+		t.Fatalf("formatProcessorSummary(parked) = %q, want 100%% GPU (... parked)", got)
+	}
+}

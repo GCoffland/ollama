@@ -75,6 +75,9 @@ func discoverNativeDevices(ctx context.Context, llamaServer string, libDirs []st
 	if err != nil {
 		return nil, "", err
 	}
+	if strings.HasSuffix(exe, ".test") || strings.HasSuffix(exe, ".test.exe") {
+		return nil, "", nil
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, nativeProbeTimeout)
 	defer cancel()

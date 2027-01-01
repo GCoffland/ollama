@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -773,5 +775,246 @@ func TestLlamaServerCPPExactGPUOnlyFitAndReject(t *testing.T) {
 	}
 	if !strings.Contains(string(noVMMOut), "VMM: no") {
 		t.Fatalf("expected GGML_HIP_VMM=0 to force runtime fallback to VMM: no, got:\n%s", string(noVMMOut))
+	}
+}
+
+func writeDeterministicSizedLlamaGGUF(t *testing.T, nLayer, nEmbd, nHead, nFF, nCtxTrain int) string {
+	t.Helper()
+	const nVocab = 64
+	f32Tensor := func(seed uint32, name string, dims ...uint64) *gguftest.Tensor {
+		elems := uint64(1)
+		shape := make([]uint64, len(dims))
+		for i, d := range dims {
+			shape[i] = d
+			elems *= d
+		}
+		buf := make([]byte, elems*4)
+		state := seed + 1
+		for i := uint64(0); i < elems; i++ {
+			state = state*1664525 + 1013904223
+			// Small deterministic non-zero float in [-0.02, 0.02] so forward passes depend on real weight bytes.
+			val := (float32(int32(state>>16)-32768) / 32768.0) * 0.02
+			if len(dims) == 1 {
+				val = 1.0
+			}
+			u := math.Float32bits(val)
+			buf[i*4+0] = byte(u)
+			buf[i*4+1] = byte(u >> 8)
+			buf[i*4+2] = byte(u >> 16)
+			buf[i*4+3] = byte(u >> 24)
+		}
+		return &gguftest.Tensor{
+			Name:     name,
+			Type:     gguf.TensorTypeF32,
+			Shape:    shape,
+			WriterTo: bytes.NewReader(buf),
+		}
+	}
+	toks := make([]string, nVocab)
+	scores := make([]float32, nVocab)
+	tokTypes := make([]int32, nVocab)
+	for i := range nVocab {
+		toks[i] = "t" + strconv.Itoa(i)
+		tokTypes[i] = 1
+	}
+	tensors := []*gguftest.Tensor{
+		f32Tensor(1, "token_embd.weight", uint64(nEmbd), nVocab),
+		f32Tensor(2, "output_norm.weight", uint64(nEmbd)),
+		f32Tensor(3, "output.weight", uint64(nEmbd), nVocab),
+	}
+	for l := range nLayer {
+		base := uint32((l + 1) * 100)
+		pfx := fmt.Sprintf("blk.%d.", l)
+		tensors = append(tensors,
+			f32Tensor(base+1, pfx+"attn_norm.weight", uint64(nEmbd)),
+			f32Tensor(base+2, pfx+"attn_q.weight", uint64(nEmbd), uint64(nEmbd)),
+			f32Tensor(base+3, pfx+"attn_k.weight", uint64(nEmbd), uint64(nEmbd)),
+			f32Tensor(base+4, pfx+"attn_v.weight", uint64(nEmbd), uint64(nEmbd)),
+			f32Tensor(base+5, pfx+"attn_output.weight", uint64(nEmbd), uint64(nEmbd)),
+			f32Tensor(base+6, pfx+"ffn_norm.weight", uint64(nEmbd)),
+			f32Tensor(base+7, pfx+"ffn_gate.weight", uint64(nEmbd), uint64(nFF)),
+			f32Tensor(base+8, pfx+"ffn_up.weight", uint64(nEmbd), uint64(nFF)),
+			f32Tensor(base+9, pfx+"ffn_down.weight", uint64(nFF), uint64(nEmbd)),
+		)
+	}
+	path, _ := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":                   "llama",
+		"llama.context_length":                   uint32(nCtxTrain),
+		"llama.embedding_length":                 uint32(nEmbd),
+		"llama.feed_forward_length":              uint32(nFF),
+		"llama.block_count":                      uint32(nLayer),
+		"llama.attention.head_count":             uint32(nHead),
+		"llama.attention.head_count_kv":          uint32(nHead),
+		"llama.attention.layer_norm_rms_epsilon": float32(1e-5),
+		"llama.rope.freq_base":                   float32(10000.0),
+		"tokenizer.ggml.model":                   "llama",
+		"tokenizer.ggml.tokens":                  toks,
+		"tokenizer.ggml.scores":                  scores,
+		"tokenizer.ggml.token_type":              tokTypes,
+		"tokenizer.ggml.bos_token_id":            uint32(0),
+		"tokenizer.ggml.eos_token_id":            uint32(1),
+	}, tensors)
+	return path
+}
+
+func TestLlamaServerVMMVirtualizationEndToEndOnGPU(t *testing.T) {
+	serverBin := filepath.Join("..", "build", "lib", "ollama", "llama-server")
+	rocmDir := filepath.Join("..", "build", "lib", "ollama", "rocm_v7_2")
+	hipBackend := filepath.Join(rocmDir, "libggml-hip.so")
+	if _, err := os.Stat(serverBin); err != nil {
+		t.Skip("compiled build/lib/ollama/llama-server not present")
+	}
+	if _, err := os.Stat(hipBackend); err != nil {
+		t.Skip("compiled build/lib/ollama/rocm_v7_2/libggml-hip.so not present")
+	}
+
+	baseDir := filepath.Dir(serverBin)
+	ldPath := strings.Join([]string{baseDir, rocmDir, "/opt/rocm/lib", "/opt/rocm/lib/rocm_sysdeps/lib"}, ":")
+	env := append(os.Environ(),
+		"LD_LIBRARY_PATH="+ldPath,
+		"GGML_BACKEND_PATH="+hipBackend,
+	)
+
+	// ~28 MiB of deterministic non-zero weights (4 layers, nEmbd=512, nFF=1536 -> >12 x 2 MiB VMM pages)
+	// and -c 32768 (128 MiB virtual f16 KV -> 8 tensors x 16 MiB each, while initial demand-mapped KV is 8 x 2 MiB = 16 MiB!).
+	ggufPath := writeDeterministicSizedLlamaGGUF(t, 4, 512, 8, 1536, 65536)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	var logBuf lockedTestBuffer
+	ctxSrv, cancelSrv := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelSrv()
+	cmd := exec.CommandContext(ctxSrv, serverBin,
+		"--model", ggufPath,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--no-webui",
+		"--offline",
+		"-c", "32768",
+		"-np", "2",
+		"--kv-unified",
+		"-fa", "on",
+		"-ngl", "all",
+		"--mmproj-lazy",
+	)
+	cmd.Env = env
+	cmd.Stdout = &logBuf
+	cmd.Stderr = &logBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitCh := make(chan error, 1)
+	go func() {
+		defer close(waitCh)
+		waitCh <- cmd.Wait()
+	}()
+	defer func() {
+		_ = cmd.Process.Kill()
+		<-waitCh
+	}()
+
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+	ready := false
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case wErr := <-waitCh:
+			t.Fatalf("llama-server exited early (%v):\n%s", wErr, logBuf.String())
+		default:
+		}
+		resp, hErr := http.Get(healthURL)
+		if hErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("llama-server failed to become ready:\n%s", logBuf.String())
+	}
+
+	runner := &llamaServerRunner{port: port}
+	st0, ok := runner.FetchVRAMStatus(t.Context())
+	if !ok {
+		t.Fatalf("FetchVRAMStatus failed on live server:\n%s", logBuf.String())
+	}
+	if !st0.VMMSupported || !st0.KVVMM || !st0.WeightsVMM {
+		t.Fatalf("expected VMM active for KV and weights, got %+v\nlogs:\n%s", st0, logBuf.String())
+	}
+	if st0.KVMappedBytes >= st0.KVVirtualBytes {
+		t.Fatalf("expected demand-paged KV mapped (%d) < virtual (%d), got %+v", st0.KVMappedBytes, st0.KVVirtualBytes, st0)
+	}
+
+	runGreedyCompletion := func(promptTokens []int) string {
+		bodyMap := map[string]any{
+			"prompt":      promptTokens,
+			"n_predict":   6,
+			"temperature": 0,
+			"seed":        42,
+		}
+		b, _ := json.Marshal(bodyMap)
+		resp, cErr := http.Post(fmt.Sprintf("http://127.0.0.1:%d/completion", port), "application/json", bytes.NewReader(b))
+		if cErr != nil {
+			t.Fatalf("completion failed: %v\nlogs:\n%s", cErr, logBuf.String())
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("completion HTTP %d: %s\nlogs:\n%s", resp.StatusCode, string(raw), logBuf.String())
+		}
+		var parsed struct {
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("decode completion: %v (%s)", err, string(raw))
+		}
+		return parsed.Content
+	}
+
+	// 1. Baseline greedy output + dynamic KV slab growth on a 3000-token prompt (> 1 x 2 MiB slab per tensor!).
+	longPrompt := make([]int, 3000)
+	for i := range longPrompt {
+		longPrompt[i] = (i % 60) + 2
+	}
+	baselineOut := runGreedyCompletion(longPrompt)
+	stAfterLong, ok := runner.FetchVRAMStatus(t.Context())
+	if !ok || stAfterLong.KVMappedBytes <= st0.KVMappedBytes {
+		t.Fatalf("expected 3000-token prompt to demand-map additional VMM KV slabs: before=%d after=%d", st0.KVMappedBytes, stAfterLong.KVMappedBytes)
+	}
+
+	// 2. Trim idle KV slabs back down via POST /internal/vram/trim.
+	trimRes, err := runner.TrimVRAM(t.Context(), VRAMTrimRequest{KV: true, MMProj: true, RS: true})
+	if err != nil {
+		t.Fatalf("TrimVRAM failed: %v", err)
+	}
+	if trimRes.FreedKVBytes == 0 || trimRes.Status.KVMappedBytes >= stAfterLong.KVMappedBytes {
+		t.Fatalf("expected TrimVRAM to unmap freed VMM KV slabs: before=%d trimRes=%+v", stAfterLong.KVMappedBytes, trimRes)
+	}
+
+	// 3. Park >= 8 MiB of read-only GPU model weight tail slabs (0 B PCIe write!), verify status,
+	// then run the exact same greedy completion to verify automatic Host-RAM mmap/sidecar unpark produces bit-identical output!
+	parkRes, err := runner.ParkWeights(t.Context(), 8<<20)
+	if err != nil {
+		t.Fatalf("ParkWeights failed: %v", err)
+	}
+	if parkRes.FreedBytes < 8<<20 || parkRes.Status.WeightsParkedBytes < 8<<20 {
+		t.Fatalf("expected ParkWeights to unmap >= 8 MiB of weight pages, got %+v", parkRes)
+	}
+
+	afterUnparkOut := runGreedyCompletion(longPrompt)
+	if afterUnparkOut != baselineOut {
+		t.Fatalf("greedy output after VMM weight park+auto-unpark = %q, want bit-identical %q", afterUnparkOut, baselineOut)
+	}
+	stFinal, ok := runner.FetchVRAMStatus(t.Context())
+	if !ok || stFinal.WeightsParkedBytes != 0 {
+		t.Fatalf("expected weights fully unparked after completion, got %+v", stFinal)
 	}
 }

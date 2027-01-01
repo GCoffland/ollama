@@ -1110,6 +1110,9 @@ type ProcessModelResponse struct {
 	L2HitTokens       uint64  `json:"l2_hit_tokens,omitempty"`
 	L2CachedBytes     uint64  `json:"l2_cached_bytes,omitempty"`
 	SplitMode         string  `json:"split_mode,omitempty"`
+	VRAMVirtualBytes     uint64 `json:"vram_virtual_bytes,omitempty"`
+	VRAMParkedBytes      uint64 `json:"vram_parked_bytes,omitempty"`
+	VRAMReclaimableBytes uint64 `json:"vram_reclaimable_bytes,omitempty"`
 }
 
 type TokenResponse struct {

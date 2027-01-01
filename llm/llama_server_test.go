@@ -2400,7 +2400,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 24 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy"},
 		},
 		{
 			name:         "small discrete gpu keeps projector offload when projector fits",
@@ -2409,7 +2409,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "ROCm"}, FreeMemory: 7900 << 20, TotalMemory: 8 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy"},
 		},
 		{
 			name:         "tight discrete gpu disables projector offload",
@@ -2418,7 +2418,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 1500 << 20, TotalMemory: 8 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf", "--no-mmproj-offload"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy", "--no-mmproj-offload"},
 		},
 		{
 			name:         "integrated rocm gpu keeps projector offload when projector fits",
@@ -2427,7 +2427,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "ROCm"}, Integrated: true, FreeMemory: 32 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy"},
 		},
 		{
 			name:         "integrated cuda gpu keeps projector offload",
@@ -2436,7 +2436,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, Integrated: true, FreeMemory: 32 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy"},
 		},
 		{
 			name:         "integrated metal gpu keeps projector offload",
@@ -2445,7 +2445,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "Metal"}, Integrated: true, FreeMemory: 32 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy"},
 		},
 		{
 			name:         "cpu only request disables projector offload",
@@ -2454,7 +2454,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 24 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf", "--no-mmproj-offload"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy", "--no-mmproj-offload"},
 		},
 		{
 			name:         "partial text offload disables projector offload",
@@ -2463,7 +2463,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 24 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf", "--no-mmproj-offload"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy", "--no-mmproj-offload"},
 		},
 		{
 			name:         "explicit full text offload keeps projector offload",
@@ -2472,7 +2472,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 24 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy"},
 		},
 		{
 			name:         "startup oom retry disables projector offload",
@@ -2482,7 +2482,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
 			retry:        true,
-			want:         []string{"base", "--mmproj", "model.gguf", "--no-mmproj-offload"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy", "--no-mmproj-offload"},
 		},
 		{
 			name:         "gemma3n keeps projector offload under partial text offload",
@@ -2492,7 +2492,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 24 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf"},
+			want:         []string{"base", "--mmproj", "model.gguf", "--mmproj-lazy"},
 		},
 	}
 
@@ -4559,4 +4559,357 @@ func TestLlamaServerGPUOnlyEnforcement(t *testing.T) {
 			t.Fatalf("verifyGPUOnlyLoad 100%% GPU unexpected err: %v", err)
 		}
 	})
+}
+
+func TestLlamaServerPerRequestNumCtxEnforcedOnSharedRunner(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tokenize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tokens": []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	portStr := ts.URL[strings.LastIndexByte(ts.URL, ':')+1:]
+	var port int
+	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil {
+		t.Fatal(err)
+	}
+
+	runnerOpts := api.DefaultOptions()
+	runnerOpts.NumCtx = 65536
+	runner := &llamaServerRunner{
+		port:         port,
+		client:       ts.Client(),
+		options:      runnerOpts,
+		fittedNumCtx: 65536,
+		launch:       llamaServerLaunchConfig{config: LlamaServerConfig{ContextShift: true}},
+	}
+
+	// Request 1 asks for a tight 8-token per-request num_ctx with shift=false on the 64K shared runner:
+	// the 10-token prompt must be rejected against the request's 8-token budget (NOT silently allowed up to 64K).
+	reqOptsSmall := api.DefaultOptions()
+	reqOptsSmall.NumCtx = 8
+	_, err := runner.completionPromptForRequest(t.Context(), CompletionRequest{
+		Prompt:   "ten tokens here",
+		Options:  &reqOptsSmall,
+		Truncate: true,
+		Shift:    false,
+	})
+	var serr api.StatusError
+	if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("completionPromptForRequest with num_ctx=8 err = %v, want 400 prompt too long", err)
+	}
+
+	// Request 2 asks for 32-token per-request num_ctx with shift=false and NumPredict=-1:
+	// NumPredict must be bounded to 32 - 10 = 22 tokens (not 65536 - 10).
+	reqOpts32 := api.DefaultOptions()
+	reqOpts32.NumCtx = 32
+	reqOpts32.NumPredict = -1
+	_, err = runner.completionPromptForRequest(t.Context(), CompletionRequest{
+		Prompt:   "ten tokens here",
+		Options:  &reqOpts32,
+		Truncate: true,
+		Shift:    false,
+	})
+	if err != nil {
+		t.Fatalf("completionPromptForRequest with num_ctx=32 unexpected err: %v", err)
+	}
+	if reqOpts32.NumPredict != 22 {
+		t.Fatalf("NumPredict = %d, want 22 (32 - 10)", reqOpts32.NumPredict)
+	}
+
+	// Chat repeat_last_n = -1 on a per-request num_ctx=4096 must resolve to 4096, not 65536.
+	chatOpts := api.DefaultOptions()
+	chatOpts.NumCtx = 4096
+	chatOpts.RepeatLastN = -1
+	body, err := runner.llamaServerChatRequest(ChatRequest{
+		Messages: []api.Message{{Role: "user", Content: "hi"}},
+		Options:  &chatOpts,
+	}, true)
+	if err != nil {
+		t.Fatalf("llamaServerChatRequest err: %v", err)
+	}
+	if got := body["repeat_last_n"]; got != 4096 {
+		t.Fatalf("chat repeat_last_n = %v, want 4096", got)
+	}
+}
+
+func TestLlamaServerLazyMMProjAndVRAMVirtualizerClient(t *testing.T) {
+	launch := llamaServerLaunchConfig{
+		modelPath:  "vision.gguf",
+		projectors: []string{"mmproj.gguf"},
+		config:     LlamaServerConfig{GPUOnly: true},
+	}
+
+	t.Setenv("OLLAMA_LAZY_MMPROJ", "")
+	argsDefault := appendMMProjArgs(nil, launch)
+	if !slices.Contains(argsDefault, "--mmproj-lazy") {
+		t.Fatalf("appendMMProjArgs with default OLLAMA_LAZY_MMPROJ = %v, want --mmproj-lazy", argsDefault)
+	}
+
+	t.Setenv("OLLAMA_LAZY_MMPROJ", "false")
+	argsEager := appendMMProjArgs(nil, launch)
+	if slices.Contains(argsEager, "--mmproj-lazy") {
+		t.Fatalf("appendMMProjArgs with OLLAMA_LAZY_MMPROJ=false = %v, did not expect --mmproj-lazy", argsEager)
+	}
+
+	var gotTrimReq VRAMTrimRequest
+	var gotParkBytes uint64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/vram/status":
+			_ = json.NewEncoder(w).Encode(VRAMStatus{
+				VMMSupported:         true,
+				KVVMM:                true,
+				KVVirtualBytes:       2 << 30,
+				KVMappedBytes:        64 << 20,
+				KVReclaimableBytes:   32 << 20,
+				MMProjConfigured:     true,
+				MMProjLazy:           true,
+				MMProjResident:       false,
+				MMProjEstimatedBytes: 1 << 30,
+				WeightsVMM:           true,
+				WeightsVirtualBytes:  26 << 30,
+				WeightsMappedBytes:   26 << 30,
+			})
+		case "/internal/vram/trim":
+			_ = json.NewDecoder(r.Body).Decode(&gotTrimReq)
+			_ = json.NewEncoder(w).Encode(VRAMTrimResponse{
+				FreedBytes:       (32 << 20) + (1 << 30),
+				FreedKVBytes:     32 << 20,
+				FreedMMProjBytes: 1 << 30,
+			})
+		case "/internal/vram/park":
+			var req struct {
+				Bytes uint64 `json:"bytes"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotParkBytes = req.Bytes
+			_ = json.NewEncoder(w).Encode(VRAMParkResponse{
+				FreedBytes:         req.Bytes,
+				WeightsParkedBytes: req.Bytes,
+			})
+		case "/internal/vram/unpark":
+			_ = json.NewEncoder(w).Encode(VRAMUnparkResponse{
+				RestoredBytes: gotParkBytes,
+				ElapsedMS:     145.5,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	var port int
+	if _, err := fmt.Sscanf(ts.URL[strings.LastIndexByte(ts.URL, ':')+1:], "%d", &port); err != nil {
+		t.Fatal(err)
+	}
+	runner := &llamaServerRunner{port: port, client: ts.Client()}
+	var virt VRAMVirtualizer = runner
+
+	st, ok := virt.FetchVRAMStatus(t.Context())
+	if !ok || !st.VMMSupported || !st.MMProjLazy || st.KVMappedBytes != 64<<20 {
+		t.Fatalf("FetchVRAMStatus = (%+v, %v), want valid VMM status", st, ok)
+	}
+
+	trimRes, err := virt.TrimVRAM(t.Context(), VRAMTrimRequest{KV: true, MMProj: true, RS: true})
+	if err != nil || !gotTrimReq.KV || !gotTrimReq.MMProj || !gotTrimReq.RS || trimRes.FreedMMProjBytes != 1<<30 {
+		t.Fatalf("TrimVRAM = (%+v, %v), req=%+v", trimRes, err, gotTrimReq)
+	}
+
+	parkRes, err := virt.ParkWeights(t.Context(), 1536<<20)
+	if err != nil || gotParkBytes != 1536<<20 || parkRes.WeightsParkedBytes != 1536<<20 {
+		t.Fatalf("ParkWeights = (%+v, %v)", parkRes, err)
+	}
+
+	unparkRes, err := virt.UnparkWeights(t.Context())
+	if err != nil || unparkRes.RestoredBytes != 1536<<20 {
+		t.Fatalf("UnparkWeights = (%+v, %v)", unparkRes, err)
+	}
+}
+
+func TestSyncAuthoritativeVRAMStatusMetaTPAndStderrProtection(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/vram/status" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(VRAMStatus{
+			VMMSupported:         true,
+			NCtx:                 65536,
+			NSlots:               4,
+			TotalLayers:          65,
+			GPULayers:            65,
+			HostBytes:            512 << 20,
+			HostMappedModelBytes: 0,
+			Devices: map[string]VRAMDeviceBreakdown{
+				"Meta(ROCm0,ROCm1)": {
+					ModelBytes:   14 << 30,
+					ContextBytes: 2 << 30,
+					ComputeBytes: 512 << 20,
+					TotalBytes:   (16 << 30) + (512 << 20),
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var port int
+	if _, err := fmt.Sscanf(ts.URL[strings.LastIndexByte(ts.URL, ':')+1:], "%d", &port); err != nil {
+		t.Fatal(err)
+	}
+
+	var sink bytes.Buffer
+	runner := &llamaServerRunner{
+		port:   port,
+		client: ts.Client(),
+		gpus: []ml.DeviceInfo{
+			{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, Name: "ROCm0"},
+			{DeviceID: ml.DeviceID{ID: "1", Library: "ROCm"}, Name: "ROCm1"},
+		},
+		systemFreeAtLoad: make(map[string]uint64),
+		launch:           llamaServerLaunchConfig{config: LlamaServerConfig{GPUOnly: true}},
+	}
+	mpw := &memoryParsingWriter{inner: &sink, runner: runner}
+
+	runner.syncAuthoritativeVRAMStatus(t.Context())
+
+	wantPerGPU := uint64(((16 << 30) + (512 << 20)) / 2)
+	gotGPU0 := runner.VRAMByGPU(ml.DeviceID{ID: "0", Library: "ROCm"})
+	gotGPU1 := runner.VRAMByGPU(ml.DeviceID{ID: "1", Library: "ROCm"})
+	if gotGPU0 != wantPerGPU || gotGPU1 != wantPerGPU {
+		t.Fatalf("VRAMByGPU after Meta TP sync = (%d, %d), want (%d, %d)", gotGPU0, gotGPU1, wantPerGPU, wantPerGPU)
+	}
+
+	// Simulate late asynchronous stderr flush (e.g. delayed pipe buffer or lazy mmproj log line):
+	// must NOT clobber authoritative JSON device breakdown, fitted ctx/slots, or layer counts.
+	_, _ = mpw.Write([]byte("llama_kv_cache:      ROCm0 KV buffer size =    64.00 MiB\n"))
+	_, _ = mpw.Write([]byte("load_tensors: offloaded 10/65 layers to GPU\n"))
+
+	if got0After := runner.VRAMByGPU(ml.DeviceID{ID: "0", Library: "ROCm"}); got0After != wantPerGPU {
+		t.Fatalf("late stderr flush clobbered VRAMByGPU(ROCm0): got %d, want %d", got0After, wantPerGPU)
+	}
+	_, gotVRAM := runner.MemorySize()
+	if gotVRAM != (16<<30)+(512<<20) {
+		t.Fatalf("late stderr flush clobbered MemorySize vram: got %d, want %d", gotVRAM, (16<<30)+(512<<20))
+	}
+	if runner.ContextLength() != 65536 || runner.FittedParallel() != 4 {
+		t.Fatalf("fitted ctx/parallel = (%d, %d), want (65536, 4)", runner.ContextLength(), runner.FittedParallel())
+	}
+
+	// Verify resetLoadAccounting clears authoritativeVRAMSynced and totalLayers.
+	runner.resetLoadAccounting()
+	if runner.authoritativeVRAMSynced || runner.totalLayers != 0 {
+		t.Fatalf("resetLoadAccounting failed to clear authoritativeVRAMSynced=%v totalLayers=%d", runner.authoritativeVRAMSynced, runner.totalLayers)
+	}
+
+	// Verify partial MoE/tensor CPU overflow (GPULayers == TotalLayers, gpuLayerOverflow > 0, HostBytes > 0)
+	// is NOT clobbered to 0 by syncAuthoritativeVRAMStatus!
+	t.Setenv("OLLAMA_GPU_ONLY", "true")
+	runner.gpuLayerOverflow = 2
+	runner.syncAuthoritativeVRAMStatus(t.Context())
+	if runner.gpuLayerOverflow != 2 {
+		t.Fatalf("syncAuthoritativeVRAMStatus clobbered gpuLayerOverflow: got %d, want 2", runner.gpuLayerOverflow)
+	}
+	if err := runner.verifyGPUOnlyLoad(); err == nil {
+		t.Fatal("verifyGPUOnlyLoad() = nil on tensor-level CPU overflow, want OLLAMA_GPU_ONLY rejection")
+	}
+
+	// Pure-CPU load (OLLAMA_GPU_ONLY=false, GPULayers=0, Devices=empty, HostBytes > 0):
+	// must report MemorySize() = (HostBytes, 0) rather than falling back to 100% GPU VRAM!
+	cpuTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(VRAMStatus{
+			NCtx:                 4096,
+			NSlots:               1,
+			TotalLayers:          33,
+			GPULayers:            0,
+			HostBytes:            2 << 30,
+			HostMappedModelBytes: 1536 << 20,
+		})
+	}))
+	defer cpuTS.Close()
+	var cpuPort int
+	if _, err := fmt.Sscanf(cpuTS.URL[strings.LastIndexByte(cpuTS.URL, ':')+1:], "%d", &cpuPort); err != nil {
+		t.Fatal(err)
+	}
+	cpuRunner := &llamaServerRunner{
+		port:             cpuPort,
+		client:           cpuTS.Client(),
+		systemFreeAtLoad: make(map[string]uint64),
+	}
+	cpuRunner.syncAuthoritativeVRAMStatus(t.Context())
+	gotCPUTotal, gotCPUVRAM := cpuRunner.MemorySize()
+	if gotCPUTotal != 2<<30 || gotCPUVRAM != 0 {
+		t.Fatalf("pure-CPU MemorySize() = (%d, %d), want (%d, 0)", gotCPUTotal, gotCPUVRAM, uint64(2<<30))
+	}
+}
+
+func TestGetDeviceInfosSubtractsVMMUnmappedAndParkedAndLogVerbosity(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(VRAMStatus{
+			VMMSupported:       true,
+			KVVMM:              true,
+			KVVirtualBytes:     2 << 30,
+			KVMappedBytes:      64 << 20,
+			RSVirtualBytes:     1 << 30,
+			RSMappedBytes:      256 << 20,
+			WeightsVMM:         true,
+			WeightsVirtualBytes: 26 << 30,
+			WeightsMappedBytes: (26 << 30) - (512 << 20),
+			WeightsParkedBytes: 512 << 20,
+			TotalLayers:        66,
+			GPULayers:          66,
+			Devices: map[string]VRAMDeviceBreakdown{
+				"ROCm0": {
+					ModelBytes:   26 << 30,
+					ContextBytes: 3 << 30,
+					ComputeBytes: 512 << 20,
+					TotalBytes:   (29 << 30) + (512 << 20),
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var port int
+	if _, err := fmt.Sscanf(ts.URL[strings.LastIndexByte(ts.URL, ':')+1:], "%d", &port); err != nil {
+		t.Fatal(err)
+	}
+	runner := &llamaServerRunner{
+		port:   port,
+		client: ts.Client(),
+		gpus: []ml.DeviceInfo{{
+			DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
+			Name:        "ROCm0",
+			TotalMemory: 32 << 30,
+			FreeMemory:  32 << 30,
+		}},
+		systemFreeAtLoad: map[string]uint64{"ROCm0": 32 << 30},
+	}
+	runner.syncAuthoritativeVRAMStatus(t.Context())
+	infos := runner.GetDeviceInfos(t.Context())
+	if len(infos) != 1 {
+		t.Fatalf("len(GetDeviceInfos) = %d, want 1", len(infos))
+	}
+	// Virtual TotalBytes = 29.5 GiB; unmapped delta = (2048-64) + (1024-256) + 512 = 3264 MiB (3.1875 GiB).
+	// Mapped physical used = 29.5 GiB - 3.1875 GiB = 26.3125 GiB -> FreeMemory = 5.6875 GiB!
+	wantUnmapped := uint64((2048 - 64 + 1024 - 256 + 512) << 20)
+	wantFree := uint64(32<<30) - (uint64((29<<30)+(512<<20)) - wantUnmapped)
+	if infos[0].FreeMemory != wantFree {
+		t.Fatalf("GetDeviceInfos FreeMemory = %d, want %d (must add back VMM unmapped + parked slabs)", infos[0].FreeMemory, wantFree)
+	}
+
+	// Verify --log-verbosity defaults to "3" (LOG_LEVEL_INFO) and uses "4" (TRACE) when OLLAMA_DEBUG=1.
+	t.Setenv("OLLAMA_DEBUG", "0")
+	argsDefault := appendLlamaServerLogArgs(nil)
+	if len(argsDefault) < 2 || argsDefault[0] != "--log-verbosity" || argsDefault[1] != "3" {
+		t.Fatalf("default appendLlamaServerLogArgs = %v, want --log-verbosity 3", argsDefault)
+	}
+	t.Setenv("OLLAMA_DEBUG", "1")
+	argsDebug := appendLlamaServerLogArgs(nil)
+	if len(argsDebug) < 2 || argsDebug[0] != "--log-verbosity" || argsDebug[1] != "4" {
+		t.Fatalf("debug appendLlamaServerLogArgs = %v, want --log-verbosity 4", argsDebug)
+	}
 }

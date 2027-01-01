@@ -18,11 +18,12 @@ endif()
 # Ensure all shared libraries and executables can find their dependencies
 # in the same directory at runtime (via $ORIGIN on Linux, @loader_path on macOS).
 if(APPLE)
-    set(CMAKE_INSTALL_RPATH "@loader_path")
-    set(CMAKE_BUILD_RPATH "@loader_path")
+    set(CMAKE_INSTALL_RPATH "@loader_path;@loader_path/..")
+    set(CMAKE_BUILD_RPATH "@loader_path;@loader_path/..")
 elseif(NOT WIN32)
-    set(CMAKE_INSTALL_RPATH "$ORIGIN")
-    set(CMAKE_BUILD_RPATH "$ORIGIN")
+    set(CMAKE_INSTALL_RPATH "$ORIGIN;$ORIGIN/..;$ORIGIN/rocm_sysdeps/lib;$ORIGIN/llvm/lib;$ORIGIN/llvm/lib/x86_64-unknown-linux-gnu")
+    set(CMAKE_BUILD_RPATH "$ORIGIN;$ORIGIN/..;$ORIGIN/rocm_sysdeps/lib;$ORIGIN/llvm/lib;$ORIGIN/llvm/lib/x86_64-unknown-linux-gnu")
+    set(CMAKE_INSTALL_RPATH_USE_LINK_PATH FALSE)
 endif()
 
 if(GGML_VULKAN AND DEFINED ENV{VULKAN_SDK})

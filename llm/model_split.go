@@ -134,6 +134,8 @@ func removeSplitModelDirs(dirs []string) ([]string, error) {
 }
 
 func (s *llamaServerRunner) removeSplitDirs() error {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 	var err error
 	s.splitDirs, err = removeSplitModelDirs(s.splitDirs)
 	return err

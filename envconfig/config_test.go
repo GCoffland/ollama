@@ -440,7 +440,7 @@ func TestNoCloud(t *testing.T) {
 
 func TestGpuOnlyConfig(t *testing.T) {
 	cases := map[string]bool{
-		"":      false,
+		"":      true,
 		"false": false,
 		"0":     false,
 		"true":  true,
@@ -458,7 +458,33 @@ func TestGpuOnlyConfig(t *testing.T) {
 				t.Fatalf("AsMap() missing OLLAMA_GPU_ONLY")
 			}
 			if entry.Value != want {
-				t.Fatalf("AsMap()[OLLAMA_GPU_ONLY].Value = %v, want %v", entry.Value, want)
+				t.Fatalf("AsMap()[OLLAMA_GPU_ONLY].Value (%q) = %v, want %v", raw, entry.Value, want)
+			}
+		})
+	}
+}
+
+func TestLazyMMProjConfig(t *testing.T) {
+	cases := map[string]bool{
+		"":      true,
+		"false": false,
+		"0":     false,
+		"true":  true,
+		"1":     true,
+	}
+	for raw, want := range cases {
+		t.Run("raw="+raw, func(t *testing.T) {
+			t.Setenv("OLLAMA_LAZY_MMPROJ", raw)
+			if got := LazyMMProj(); got != want {
+				t.Fatalf("LazyMMProj() with %q = %v, want %v", raw, got, want)
+			}
+			m := AsMap()
+			entry, ok := m["OLLAMA_LAZY_MMPROJ"]
+			if !ok {
+				t.Fatalf("AsMap() missing OLLAMA_LAZY_MMPROJ")
+			}
+			if entry.Value != want {
+				t.Fatalf("AsMap()[OLLAMA_LAZY_MMPROJ].Value (%q) = %v, want %v", raw, entry.Value, want)
 			}
 		})
 	}

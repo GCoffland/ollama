@@ -62,12 +62,18 @@ type LlmRequest struct {
 	shift *bool
 
 	assignedRunner   *runnerRef
-	spawningReplica  bool
-	prefixHashes     []uint64
+	spawningReplica     bool
+	vmmReclaimAttempted bool
+	vmmRequiredDeficit  uint64
+	clientID            string
+	requestDigest       uint64
+	isExplicitRetry     bool
+	prefixHashes        []uint64
 	estimatedTokens  int
 	reservedKVTokens int
 	priority         int
 	enqueueSeq       uint64
+	enqueuedAt       time.Time
 }
 
 type Scheduler struct {
@@ -77,11 +83,13 @@ type Scheduler struct {
 	unloadedCh    chan any
 	cachePruneCh  chan struct{}
 	wakeSchedCh   chan struct{}
+	lifecycleCtx  context.Context //nolint:containedctx
 
 	waitMu              sync.Mutex
 	waitQueue           []*queuedWaiter
 	enqueueSeq          atomic.Uint64
 	completedLoopActive atomic.Bool
+	lastKnownGPUCount   atomic.Int32
 
 	// loadedMu protects loaded, nextReplicaSeq, and activeLoading
 	loadedMu       sync.Mutex
@@ -93,6 +101,7 @@ type Scheduler struct {
 	kvBudgetOverride         *string
 	splitModeOverride        *string
 	hostKVCacheBytesOverride *uint64
+	agingDeadlineOverride    *time.Duration
 	hostKVCacheDir           string
 	ownsHostKVCacheDir       bool
 
@@ -220,6 +229,7 @@ func InitScheduler(ctx context.Context) *Scheduler {
 		unloadedCh:         make(chan any, maxQueue),
 		cachePruneCh:       make(chan struct{}, 1),
 		wakeSchedCh:        make(chan struct{}, 1),
+		lifecycleCtx:       ctx,
 		loaded:             make(map[string][]*runnerRef),
 		hostKVCacheDir:     hostDir,
 		ownsHostKVCacheDir: ownsDir,
@@ -353,7 +363,11 @@ func (s *Scheduler) getRunnerWithCtxSource(c context.Context, m *Model, opts api
 		priority:        meta.priority,
 		prefixHashes:    meta.prefixHashes,
 		estimatedTokens: meta.estimatedTokens,
+		clientID:        meta.clientID,
+		requestDigest:   meta.requestDigest,
+		isExplicitRetry: meta.isExplicitRetry,
 		enqueueSeq:      s.enqueueSeq.Add(1),
+		enqueuedAt:      time.Now(),
 	}
 
 	if s.tryAcquireIdleReplica(c, req) {
@@ -371,6 +385,9 @@ func (s *Scheduler) getRunnerWithCtxSource(c context.Context, m *Model, opts api
 // Returns immediately, spawns go routines for the scheduler which will shutdown when ctx is done
 func (s *Scheduler) Run(ctx context.Context) {
 	slog.Debug("starting llm scheduler")
+	if ctx != nil {
+		s.lifecycleCtx = ctx
+	}
 	s.completedLoopActive.Store(true)
 	go mlxrunner.RunCacheCleanup(ctx, s.cachePruneCh)
 	go func() {
@@ -455,6 +472,11 @@ func (s *Scheduler) dispatchHighestPriorityRunnable(ctx context.Context, maxRunn
 			if !s.removeWaiter(pending) {
 				continue
 			}
+			if err := s.wakeParkedRunnerIfNeeded(ctx, idleBest); err != nil {
+				s.enqueueWaiter(pending)
+				blockedModels[pendingKey] = true
+				continue
+			}
 			if pending.tryUseIdleRunner(idleBest, s.finishedReqCh) {
 				pending.schedAttempts++
 				logutil.Trace("dispatched queued request to idle replica", "model", pendingKey, "replica", idleBest.replicaID)
@@ -468,28 +490,35 @@ func (s *Scheduler) dispatchHighestPriorityRunnable(ctx context.Context, maxRunn
 		// If compatible replicas exist (all busy), check Step 3 (scale-out) and Step 4 (parallel batch) before popping;
 		// if neither is possible (Step 5: all replicas' KV/slots full), leave request parked in priority queue!
 		if len(compatibleReplicas) > 0 {
-			var rawGPUs []ml.DeviceInfo
-			if pending.opts.NumGPU != 0 {
-				rawGPUs = s.getGpuFn(ctx, runnersSnapshot)
-			}
-			gpus := slices.Clone(rawGPUs)
-			systemInfo := s.getSystemInfoFn()
-			if *maxRunners <= 0 {
-				gpuCountForLimit := len(rawGPUs)
-				if pending.opts.NumGPU == 0 {
-					gpuCountForLimit = len(s.getGpuFn(ctx, runnersSnapshot))
-				}
-				*maxRunners = uint(defaultModelsPerGPU * max(gpuCountForLimit, 1))
-			}
-			s.updateFreeSpace(gpus)
-
 			canScale := false
-			if len(compatibleReplicas) < s.effectiveMaxReplicas(len(gpus)) {
-				fitNow, fitAfterEvict := s.canSpawnSingleGPUReplica(pending, systemInfo, gpus, rawGPUs, occupiedGPUs)
-				if fitNow && (*maxRunners == 0 || loadedCount < int(*maxRunners)) {
-					canScale = true
-				} else if (fitNow || fitAfterEvict) && s.findIdleRunnerExcludingModel(pendingKey) != nil {
-					canScale = true
+			knownGPUs := int(s.lastKnownGPUCount.Load())
+			if knownGPUs <= 0 || len(compatibleReplicas) < s.effectiveMaxReplicas(knownGPUs) {
+				s.refreshAllVRAMTelemetry(ctx)
+				var rawGPUs []ml.DeviceInfo
+				if pending.opts.NumGPU != 0 {
+					rawGPUs = s.getGpuFn(ctx, runnersSnapshot)
+					if len(rawGPUs) > 0 {
+						s.lastKnownGPUCount.Store(int32(len(rawGPUs)))
+					}
+				}
+				gpus := slices.Clone(rawGPUs)
+				systemInfo := s.getSystemInfoFn()
+				if *maxRunners <= 0 {
+					gpuCountForLimit := len(rawGPUs)
+					if pending.opts.NumGPU == 0 {
+						gpuCountForLimit = len(s.getGpuFn(ctx, runnersSnapshot))
+					}
+					*maxRunners = uint(defaultModelsPerGPU * max(gpuCountForLimit, 1))
+				}
+				s.updateFreeSpace(gpus)
+
+				if len(compatibleReplicas) < s.effectiveMaxReplicas(len(gpus)) {
+					fitNow, fitAfterEvict := s.canSpawnSingleGPUReplica(pending, systemInfo, gpus, rawGPUs, occupiedGPUs)
+					if fitNow && (*maxRunners == 0 || loadedCount < int(*maxRunners)) {
+						canScale = true
+					} else if (fitNow || fitAfterEvict) && s.findIdleRunnerExcludingModel(pendingKey) != nil {
+						canScale = true
+					}
 				}
 			}
 
@@ -573,6 +602,10 @@ func (s *Scheduler) executePendingLoadOrDispatch(ctx context.Context, pending *L
 		}
 
 		if idleBest := selectBestReplica(compatibleReplicas, pending, true); idleBest != nil {
+			if err := s.wakeParkedRunnerIfNeeded(ctx, idleBest); err != nil {
+				s.enqueueWaiter(pending)
+				return true
+			}
 			if pending.tryUseIdleRunner(idleBest, s.finishedReqCh) {
 				logutil.Trace("dispatched to idle replica", "model", pendingKey, "replica", idleBest.replicaID)
 				return true
@@ -586,9 +619,26 @@ func (s *Scheduler) executePendingLoadOrDispatch(ctx context.Context, pending *L
 				runnerToExpire = incompatibleAny
 			}
 		} else {
+			// Fast-path: when compatible replicas already reach the effective replica ceiling for known GPUs,
+			// batch directly onto an available slot without redundant GPU/VMM telemetry polls.
+			knownGPUs := int(s.lastKnownGPUCount.Load())
+			if knownGPUs > 0 && len(compatibleReplicas) > 0 && len(compatibleReplicas) >= s.effectiveMaxReplicas(knownGPUs) {
+				if batchBest := selectBestReplica(compatibleReplicas, pending, false); batchBest != nil {
+					logutil.Trace("fast-path batching onto busy replica", "model", pendingKey, "replica", batchBest.replicaID)
+					pending.useLoadedRunner(batchBest, s.finishedReqCh)
+					return true
+				}
+				s.enqueueWaiter(pending)
+				return true
+			}
+
+			s.refreshAllVRAMTelemetry(ctx)
 			var rawGPUs []ml.DeviceInfo
 			if pending.opts.NumGPU != 0 {
 				rawGPUs = s.getGpuFn(ctx, runnersSnapshot)
+				if len(rawGPUs) > 0 {
+					s.lastKnownGPUCount.Store(int32(len(rawGPUs)))
+				}
 			}
 			gpus := slices.Clone(rawGPUs)
 			systemInfo := s.getSystemInfoFn()
@@ -647,6 +697,21 @@ func (s *Scheduler) executePendingLoadOrDispatch(ctx context.Context, pending *L
 				if !needEvict {
 					slog.Debug("new model/replica fits with existing models, loading")
 					return true
+				}
+				// Tier 1 -> Tier 2 -> Tier 3 reclamation across loaded VMM runners before Tier 4 process eviction!
+				if !pending.vmmReclaimAttempted {
+					pending.vmmReclaimAttempted = true
+					freeSum, _, _ := usableGPUVRAM(systemInfo, gpus)
+					estNeed := uint64(modelFileSize(pending.model.ModelPath)) + uint64(512*format.MebiByte)
+					wantBytes := max(uint64(512*format.MebiByte), pending.vmmRequiredDeficit)
+					if estNeed > freeSum {
+						wantBytes = max(wantBytes, estNeed-freeSum)
+					}
+					if freed := s.reclaimVRAMForLoad(ctx, pendingKey, wantBytes); freed > 0 {
+						slog.Info("reclaimed VRAM via VMM page table without unloading runners",
+							"for_model", pendingKey, "freed", format.HumanBytes2(freed))
+						continue
+					}
 				}
 				if pending.oomRetryAttempted {
 					if !s.evictAllAndWait(ctx, pendingKey) {
@@ -716,31 +781,7 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 			runner.refreshKVTelemetry(ctx)
 			runner.refMu.Lock()
 			if runner.refCount <= 0 && runner.inFlightPending == 0 {
-				if runner.sessionDuration <= 0 {
-					slog.Debug("runner with zero duration has gone idle, expiring to unload", "runner", runner)
-					if runner.expireTimer != nil {
-						runner.expireTimer.Stop()
-						runner.expireTimer = nil
-					}
-					s.expiredCh <- runner
-				} else if runner.expireTimer == nil {
-					slog.Debug("runner with non-zero duration has gone idle, adding timer", "runner", runner, "duration", runner.sessionDuration)
-					runner.expireTimer = time.AfterFunc(runner.sessionDuration, func() {
-						slog.Debug("timer expired, expiring to unload", "runner", runner)
-						runner.refMu.Lock()
-						defer runner.refMu.Unlock()
-						if runner.expireTimer != nil {
-							runner.expireTimer.Stop()
-							runner.expireTimer = nil
-						}
-						s.expiredCh <- runner
-					})
-					runner.expiresAt = time.Now().Add(runner.sessionDuration)
-				} else {
-					slog.Debug("runner with non-zero duration has gone idle, resetting timer", "runner", runner, "duration", runner.sessionDuration)
-					runner.expireTimer.Reset(runner.sessionDuration)
-					runner.expiresAt = time.Now().Add(runner.sessionDuration)
-				}
+				s.armIdleRunnerExpirationLocked(runner, 0)
 			}
 			slog.Debug("after processing request finished event", "runner", runner, "refCount", runner.refCount)
 			runner.refMu.Unlock()
@@ -942,83 +983,35 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
 			predictedForLoad := predicted + batchMemory
 
-			recomputeLoadPrediction := func() {
-				predicted = predictModelVRAM(req.model, f, predictedCtx, numParallel)
-				req.applyAutomaticGenerationBatch(completion, predictedCtx, predictModelVRAM(req.model, f, predictedCtx, placementSlots), availableForBatch, flashAttention, loadGpus)
-				launchOpts.NumBatch = req.opts.NumBatch
-				launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
-				predicted = predictModelVRAM(req.model, f, predictedCtx, numParallel)
-				predictedForLoad = predicted + batchMemory
+			pf := preFlightFitState{
+				sched:                   s,
+				req:                     req,
+				f:                       f,
+				loadGpus:                loadGpus,
+				launchOpts:              &launchOpts,
+				availableForBatch:       availableForBatch,
+				flashAttention:          flashAttention,
+				completion:              completion,
+				autoParallel:            autoParallel,
+				canShrinkRecurrentSlots: canShrinkRecurrentSlots,
+				canShrinkCtx:            canShrinkCtx,
+				placementSlots:          placementSlots,
+				kvParallelScale:         kvParallelScale,
+				numParallel:             numParallel,
+				predictedCtx:            predictedCtx,
+				batchMemory:             batchMemory,
+				predicted:               predicted,
+				predictedForLoad:        predictedForLoad,
 			}
-
-			fitToVRAMCap := func(placementGpus []ml.DeviceInfo, capBytes uint64) {
-				if capBytes == 0 {
-					return
-				}
-				if autoParallel {
-					if capped := capAutoParallelSlotsForVRAM(req.model, f, predictedCtx, batchMemory, numParallel, capBytes); capped != numParallel {
-						numParallel = capped
-						recomputeLoadPrediction()
-					}
-				}
-				exceedsSafeCap := func() bool {
-					reserve := autoFitRuntimeReserve(req.model, f, batchMemory)
-					return predictedForLoad > capBytes || capBytes <= reserve || predictedForLoad > capBytes-reserve
-				}
-				// For unified block-paged KV pools without an explicit user byte budget,
-				// right-size multi-slot pool surplus down toward a single request's context
-				// while preserving runtime forward-pass/vision/MTP scratch headroom —
-				// concurrent slots dynamically share paged KV + L2.
-				if completion && s.KVVRAMBudget() == "" && exceedsSafeCap() {
-					minSingleCtx := llm.AlignPagedKVTokens(effectiveModelContext(req.opts.NumCtx, f))
-					if predictedCtx > minSingleCtx {
-						fitted := maxFittingPagedKVTokens(req.model, f, numParallel, batchMemory, capBytes)
-						targetPool := max(fitted, minSingleCtx)
-						if targetPool < predictedCtx {
-							predictedCtx = targetPool
-							recomputeLoadPrediction()
-						}
-					}
-				}
-				// If explicit OLLAMA_NUM_PARALLEL recurrent state buffers push a tight model over physical capBytes
-				// even after clamping the shared KV pool to minSingleCtx, step recurrent slots down so Go preflight
-				// admits the model instead of failing 507/503 (C++ --fit gpu-only --fit-min-slots 1 then refines to the exact byte).
-				if !autoParallel && canShrinkRecurrentSlots && predictedForLoad > capBytes {
-					for numParallel > 1 && predictedForLoad > capBytes {
-						numParallel--
-						recomputeLoadPrediction()
-					}
-				}
-				// When num_ctx is automatic (or inherited from global OLLAMA_CONTEXT_LENGTH under OLLAMA_GPU_ONLY),
-				// fit monotonically to the exact 16-token page capacity of remaining VRAM (preserving runtime
-				// scratch headroom down to the 4096 floor) so tight 8-bit models load cleanly without CPU spill.
-				if canShrinkCtx && exceedsSafeCap() && completion && s.KVVRAMBudget() == "" {
-					if canShrinkRecurrentSlots && numParallel > 1 {
-						numParallel = 1
-						recomputeLoadPrediction()
-					}
-					if exceedsSafeCap() {
-						fitted := maxFittingPagedKVTokens(req.model, f, numParallel, batchMemory, capBytes)
-						targetAutoCtx := max(fitted, 4096)
-						if targetAutoCtx < req.opts.NumCtx {
-							req.opts.NumCtx = targetAutoCtx
-							launchOpts.NumCtx = targetAutoCtx
-							predictedCtx = min(s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion), targetAutoCtx)
-							recomputeLoadPrediction()
-						}
-					}
-				}
-				for canShrinkCtx && exceedsSafeCap() {
-					nextCtx, ok := nextLowerAutoNumCtx(effectiveModelContext(req.opts.NumCtx, f))
-					if !ok || nextCtx >= req.opts.NumCtx {
-						break
-					}
-					req.opts.NumCtx = nextCtx
-					launchOpts.NumCtx = nextCtx
-					predictedCtx = s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion)
-					recomputeLoadPrediction()
-				}
+			syncFromPF := func() {
+				numParallel = pf.numParallel
+				predictedCtx = pf.predictedCtx
+				batchMemory = pf.batchMemory
+				predicted = pf.predicted
+				predictedForLoad = pf.predictedForLoad
 			}
+			pf.recompute()
+			syncFromPF()
 
 			if gpuOnly {
 				placementGpus := gpusForPlacement(loadGpus, launchOpts)
@@ -1035,7 +1028,12 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						availableForBatch, _, _ = availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 						flashAttention = llm.LlamaServerFlashAttention(loadGpus)
 						predictedCtx = s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion)
-						recomputeLoadPrediction()
+						pf.loadGpus = loadGpus
+						pf.availableForBatch = availableForBatch
+						pf.flashAttention = flashAttention
+						pf.predictedCtx = predictedCtx
+						pf.recompute()
+						syncFromPF()
 					}
 				}
 				if placeCount == 0 {
@@ -1043,21 +1041,25 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					s.loadedMu.Unlock()
 					return false
 				}
-				fitToVRAMCap(placementGpus, placeTotal)
+				pf.fitToCap(placementGpus, placeTotal)
+				syncFromPF()
 				if predictedForLoad > placeTotal {
 					req.errCh <- newGPUOnlyVRAMError(http.StatusInsufficientStorage, "model and minimum KV/compute buffers exceed total GPU VRAM capacity", predictedForLoad, placeFree, placeTotal)
 					s.loadedMu.Unlock()
 					return false
 				}
 				if predictedForLoad > placeFree {
-					if requireFull && len(s.loaded) > 0 && s.hasIdleLoadedRunnerLocked() {
-						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM, evicting idle runner before loading",
-							"required", format.HumanBytes2(predictedForLoad),
+					if requireFull && len(s.loaded) > 0 && (s.hasIdleLoadedRunnerLocked() || (!req.vmmReclaimAttempted && s.hasReclaimableVRAMLocked())) {
+						freeReserve := autoFitRuntimeReserve(req.model, f, batchMemory)
+						req.vmmRequiredDeficit = (predictedForLoad + freeReserve - placeFree) + uint64(64*format.MebiByte)
+						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM, reclaiming/evicting before loading",
+							"required", format.HumanBytes2(predictedForLoad+freeReserve),
 							"available", format.HumanBytes2(placeFree))
 						s.loadedMu.Unlock()
 						return true
 					}
-					fitToVRAMCap(placementGpus, placeFree)
+					pf.fitToCap(placementGpus, placeFree)
+					syncFromPF()
 					if predictedForLoad > placeFree {
 						req.errCh <- newGPUOnlyVRAMError(http.StatusServiceUnavailable, "insufficient currently available GPU VRAM without CPU offloading", predictedForLoad, placeFree, placeTotal)
 						s.loadedMu.Unlock()
@@ -1065,30 +1067,32 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					}
 				} else if placeFree > 0 {
 					freeReserve := autoFitRuntimeReserve(req.model, f, batchMemory)
-					if (placeFree <= freeReserve || predictedForLoad > placeFree-freeReserve) && requireFull && len(s.loaded) > 0 && s.hasIdleLoadedRunnerLocked() {
-						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM for runtime scratch reserve, evicting idle runner before loading",
+					if (placeFree <= freeReserve || predictedForLoad > placeFree-freeReserve) && requireFull && len(s.loaded) > 0 && (s.hasIdleLoadedRunnerLocked() || (!req.vmmReclaimAttempted && s.hasReclaimableVRAMLocked())) {
+						req.vmmRequiredDeficit = ((predictedForLoad + freeReserve) - placeFree) + uint64(64*format.MebiByte)
+						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM for runtime scratch reserve, reclaiming/evicting before loading",
 							"required", format.HumanBytes2(predictedForLoad+freeReserve),
 							"available", format.HumanBytes2(placeFree))
 						s.loadedMu.Unlock()
 						return true
 					}
-					fitToVRAMCap(placementGpus, placeFree)
+					pf.fitToCap(placementGpus, placeFree)
+					syncFromPF()
 				}
 			} else if autoParallel {
 				placementGpus := gpusForPlacement(loadGpus, launchOpts)
 				if placeFree, _, placeCount := usableGPUVRAM(systemInfo, placementGpus); placeCount > 0 && placeFree > 0 {
 					if capped := capAutoParallelSlotsForVRAM(req.model, f, predictedCtx, batchMemory, numParallel, placeFree); capped != numParallel {
-						numParallel = capped
-						recomputeLoadPrediction()
+						pf.numParallel = capped
+						pf.recompute()
+						syncFromPF()
 					}
 				}
 			}
 			finalPredictedCtx = predictedCtx
 
-			// Pre-flight check: estimate whether the model fits in remaining memory.
-			// llama-server auto-detects layers based on available VRAM, so if
-			// we predict it won't fit, evict before spawning.
-			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
+			// Pre-flight check for non-gpuOnly heuristic mode (gpuOnly already validated exact
+			// byte-level placeTotal, placeFree, and autoFitRuntimeReserve above).
+			if !gpuOnly && requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
 				freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 				// Use 80% of free memory as threshold to leave headroom.
 				if predictedForLoad > freeMemory*80/100 {
@@ -1206,15 +1210,20 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			"overhead", format.HumanBytes2(envconfig.GpuOverhead()))
 	}
 
-	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
+	loadCtx, cancelLoad := s.sharedModelLoadContext(req)
+	gpuIDs, err := llama.Load(loadCtx, systemInfo, loadGpus, requireFull)
 	if err != nil {
+		cancelLoad()
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
 				s.activeLoading.Close()
 				s.activeLoading = nil
-				req.errCh <- err
+				select {
+				case req.errCh <- err:
+				default:
+				}
 				return false
 			}
 			return true
@@ -1250,7 +1259,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			return true
 		}
 
-		req.errCh <- err
+		select {
+		case req.errCh <- err:
+		default:
+		}
 		return false
 	}
 	logTemplateSelection(req.model)
@@ -1365,12 +1377,16 @@ iGPUScan:
 
 	req.assignedRunner = runner
 	go func() {
+		defer cancelLoad()
 		defer runner.refMu.Unlock()
-		if err = llama.WaitUntilRunning(req.ctx); err != nil {
+		if err = llama.WaitUntilRunning(loadCtx); err != nil {
 			runner.inFlightPending = 0
 			runner.loading = false
 			slog.Error("error loading llama server", "error", err)
-			req.errCh <- err
+			select {
+			case req.errCh <- err:
+			default:
+			}
 			slog.Debug("triggering expiration for failed load", "runner", runner)
 			s.expiredCh <- runner
 			return
@@ -1380,13 +1396,30 @@ iGPUScan:
 			runner.pid = llama.Pid()
 		}
 		runner.inFlightPending = 0
-		runner.refCount++
 		runner.loading = false
 		if provider, ok := llama.(llm.KVPagedStatsProvider); ok {
-			if st, valid := provider.FetchKVPagedStats(req.ctx); valid {
+			if st, valid := provider.FetchKVPagedStats(loadCtx); valid {
 				runner.applyKVPagedStatsLocked(st)
 			}
 		}
+		if req.ctx.Err() != nil {
+			select {
+			case req.errCh <- req.ctx.Err():
+			default:
+			}
+			grace := time.Duration(0)
+			loadedNumCtx := 0
+			if runner.Options != nil {
+				loadedNumCtx = runner.Options.NumCtx
+			}
+			if s.hasCompatibleLiveWaiterForLoad(runner.modelKey, loadedNumCtx, req) {
+				grace = 5 * time.Second
+			}
+			s.armIdleRunnerExpirationLocked(runner, grace)
+			s.notifySchedulerWake()
+			return
+		}
+		runner.refCount++
 		runner.reserveKVForRequestLocked(req)
 		go func() {
 			<-req.ctx.Done()
@@ -1957,6 +1990,7 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 					if res := r.reservedVRAM[gpu.DeviceID]; res > used {
 						used = res
 					}
+					used = r.effectiveMappedVRAMForGPULocked(gpu.DeviceID, used)
 					predMap[gpu.DeviceID] += used
 				}
 			} else {
@@ -2022,6 +2056,16 @@ type runnerRef struct {
 	kvL2CachedBytes     uint64
 	kvLiveTelemetry     bool
 
+	// VMM 5-tier page table & anti-thrash residency quantum tracking
+	vramLiveTelemetry    bool
+	vramStatus           llm.VRAMStatus
+	vramUnmappedDelta    uint64
+	vramReclaimableBytes uint64
+	weightsParkedBytes     uint64
+	measuredPCIeBytesPerMS float64
+	lastWakeDuration       time.Duration
+	residencyHoldUntil     time.Time
+
 	sessionDuration time.Duration
 	expireTimer     *time.Timer
 	expiresAt       time.Time
@@ -2081,7 +2125,8 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	optsExisting := runner.Options.Runner
 	optsNew := req.opts.Runner
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
-	if runner.numCtxAuto && req.numCtxAuto {
+	runnerCap := max(optsExisting.NumCtx, runner.kvTotalTokens)
+	if (runner.numCtxAuto && req.numCtxAuto) || (optsNew.NumCtx > 0 && optsNew.NumCtx <= runnerCap) {
 		optsNew.NumCtx = optsExisting.NumCtx
 	}
 	if runner.numBatchAuto && req.numBatchAuto {
@@ -2481,6 +2526,9 @@ type loadedModel struct {
 	l2HitTokens       uint64
 	l2CachedBytes     uint64
 	splitMode         string
+	vramVirtualBytes     uint64
+	vramParkedBytes      uint64
+	vramReclaimableBytes uint64
 }
 
 // loadedModels returns a snapshot of the currently loaded models for status
@@ -2498,6 +2546,7 @@ func (s *Scheduler) loadedModels() []loadedModel {
 	models := make([]loadedModel, 0, len(runners))
 	for _, r := range runners {
 		r.refreshKVTelemetry(pollCtx)
+		r.refreshVRAMTelemetry(pollCtx)
 		r.refMu.Lock()
 		m := r.model.Load()
 		if m == nil {
@@ -2539,9 +2588,28 @@ func (s *Scheduler) loadedModels() []loadedModel {
 		if r.llama != nil {
 			lm.contextLength = r.llama.ContextLength()
 			total, vram := r.llama.MemorySize()
-			lm.size = int64(total)
-			lm.sizeVRAM = int64(vram)
+			mappedVRAM := r.effectiveMappedVRAMLocked(vram)
+			lm.sizeVRAM = int64(mappedVRAM)
+			lm.vramVirtualBytes = vram
+			if total == vram {
+				lm.size = int64(mappedVRAM)
+			} else if vram > mappedVRAM && total > (vram-mappedVRAM) {
+				lm.size = int64(total - (vram - mappedVRAM))
+			} else {
+				lm.size = int64(total)
+			}
+		} else {
+			mappedVRAM := r.effectiveMappedVRAMLocked(r.vramSize)
+			lm.sizeVRAM = int64(mappedVRAM)
+			lm.vramVirtualBytes = r.vramSize
+			if r.totalSize == r.vramSize {
+				lm.size = int64(mappedVRAM)
+			} else if r.vramSize > mappedVRAM && r.totalSize > (r.vramSize-mappedVRAM) {
+				lm.size = int64(r.totalSize - (r.vramSize - mappedVRAM))
+			}
 		}
+		lm.vramParkedBytes = r.weightsParkedBytes
+		lm.vramReclaimableBytes = r.vramReclaimableBytes
 		// The scheduler waits to set expiresAt, so a model that is still
 		// loading may have the zero value. Estimate expiration from the
 		// session duration instead.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"math"
 	"net"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
@@ -39,6 +41,9 @@ type requestSchedMeta struct {
 	priority        int
 	prefixHashes    []uint64
 	estimatedTokens int
+	clientID        string
+	requestDigest   uint64
+	isExplicitRetry bool
 }
 
 // ParseRequestPriority parses X-Ollama-Priority ("high", "normal", "low").
@@ -84,6 +89,14 @@ func WithRequestSchedulingMeta(ctx context.Context, priority int, promptText str
 // WithRequestSchedulingMetaFull attaches priority, prefix hashes over prefixSample, and an
 // un-truncated token budget estimate derived from totalPromptBytes and numPredictHint.
 func WithRequestSchedulingMetaFull(ctx context.Context, priority int, prefixSample string, totalPromptBytes int, numPredictHint int) context.Context {
+	return WithRequestSchedulingMetaAndRetryID(ctx, priority, prefixSample, totalPromptBytes, numPredictHint, "", 0)
+}
+
+func WithRequestSchedulingMetaAndRetryID(ctx context.Context, priority int, prefixSample string, totalPromptBytes int, numPredictHint int, clientID string, requestDigest uint64) context.Context {
+	return WithRequestSchedulingMetaAndRetry(ctx, priority, prefixSample, totalPromptBytes, numPredictHint, clientID, requestDigest, false)
+}
+
+func WithRequestSchedulingMetaAndRetry(ctx context.Context, priority int, prefixSample string, totalPromptBytes int, numPredictHint int, clientID string, requestDigest uint64, isExplicitRetry bool) context.Context {
 	if totalPromptBytes < len(prefixSample) {
 		totalPromptBytes = len(prefixSample)
 	}
@@ -99,6 +112,9 @@ func WithRequestSchedulingMetaFull(ctx context.Context, priority int, prefixSamp
 		priority:        priority,
 		prefixHashes:    ComputePromptPrefixHashes(prefixSample),
 		estimatedTokens: estTokens,
+		clientID:        clientID,
+		requestDigest:   requestDigest,
+		isExplicitRetry: isExplicitRetry,
 	}
 	return context.WithValue(ctx, requestSchedMetaKey{}, meta)
 }
@@ -121,6 +137,7 @@ type RuntimeAdminConfig struct {
 	KVVRAMBudget        *string  `json:"kv_vram_budget,omitempty"`
 	SplitMode           *string  `json:"split_mode,omitempty"`
 	HostKVCacheGB       *float64 `json:"host_kv_cache_gb,omitempty"`
+	AgingDeadlineMS     *int     `json:"aging_deadline_ms,omitempty"`
 }
 
 func initHostKVCacheStoreDir(requiredBytes ...uint64) (dir string, owned bool) {
@@ -281,12 +298,14 @@ func (s *Scheduler) CurrentAdminConfig() RuntimeAdminConfig {
 	splitMode := s.SplitMode()
 	hostBytes, _ := s.HostKVCacheBytes()
 	hostGB := float64(hostBytes) / float64(format.GibiByte)
+	agingMS := int(s.AgingDeadline() / time.Millisecond)
 	return RuntimeAdminConfig{
 		GPUOnly:             &gpuOnly,
 		MaxReplicasPerModel: &maxRep,
 		KVVRAMBudget:        &kvBudget,
 		SplitMode:           &splitMode,
 		HostKVCacheGB:       &hostGB,
+		AgingDeadlineMS:     &agingMS,
 	}
 }
 
@@ -311,6 +330,10 @@ func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminCon
 		b := uint64(gb * float64(format.GibiByte))
 		validatedHostBytes = &b
 	}
+	validatedAging, err := validateAgingDeadlineMS(update.AgingDeadlineMS)
+	if err != nil {
+		return RuntimeAdminConfig{}, err
+	}
 
 	s.cfgMu.Lock()
 	if update.GPUOnly != nil {
@@ -332,6 +355,10 @@ func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminCon
 	if validatedHostBytes != nil {
 		v := *validatedHostBytes
 		s.hostKVCacheBytesOverride = &v
+	}
+	if validatedAging != nil {
+		v := *validatedAging
+		s.agingDeadlineOverride = &v
 	}
 	s.cfgMu.Unlock()
 
@@ -390,12 +417,53 @@ func (s *Scheduler) QueuedRequestCount() int {
 	return len(s.waitQueue)
 }
 
+const staleRetrySupersedeMinAge = 5 * time.Second
+
 func (s *Scheduler) enqueueWaiter(req *LlmRequest) {
 	if req == nil || req.ctx.Err() != nil {
 		return
 	}
 	if req.enqueueSeq == 0 {
 		req.enqueueSeq = s.enqueueSeq.Add(1)
+	}
+	if req.enqueuedAt.IsZero() {
+		req.enqueuedAt = time.Now()
+	}
+
+	// Supersede stale duplicate retries from the same client sitting un-dispatched in waitQueue
+	// (requiring strictly newer enqueueSeq and >= 5s arrival delta so simultaneous bursts and
+	// re-parked requests never cancel legitimate waiters).
+	var superseded []*LlmRequest
+	if req.clientID != "" && req.requestDigest != 0 {
+		reqModelKey := schedulerModelKey(req.model)
+		s.waitMu.Lock()
+		oldLen := len(s.waitQueue)
+		kept := s.waitQueue[:0]
+		for _, existing := range s.waitQueue {
+			if existing != nil && existing.req != nil &&
+				existing.req != req &&
+				req.enqueueSeq > existing.req.enqueueSeq &&
+				existing.req.clientID == req.clientID &&
+				existing.req.requestDigest == req.requestDigest &&
+				schedulerModelKey(existing.req.model) == reqModelKey &&
+				(existing.req.ctx.Err() != nil || (req.isExplicitRetry && !req.enqueuedAt.IsZero() && !existing.req.enqueuedAt.IsZero() && req.enqueuedAt.Sub(existing.req.enqueuedAt) >= staleRetrySupersedeMinAge)) {
+				if existing.stopCancel != nil {
+					existing.stopCancel()
+				}
+				superseded = append(superseded, existing.req)
+				continue
+			}
+			kept = append(kept, existing)
+		}
+		clear(s.waitQueue[len(kept):oldLen])
+		s.waitQueue = kept
+		s.waitMu.Unlock()
+		for _, oldReq := range superseded {
+			select {
+			case oldReq.errCh <- context.Canceled:
+			default:
+			}
+		}
 	}
 
 	w := &queuedWaiter{req: req}
@@ -450,23 +518,206 @@ func (s *Scheduler) removeWaiter(target *LlmRequest) bool {
 }
 
 func (s *Scheduler) orderedWaitQueueSnapshot() []*LlmRequest {
+	// Snapshot hot resident (unparked) model set without holding waitMu across loadedMu/refMu.
+	s.loadedMu.Lock()
+	allRunners := s.allLoadedRunnersLocked()
+	s.loadedMu.Unlock()
+
+	hotResident := make(map[string]bool, len(allRunners))
+	for _, r := range allRunners {
+		r.refMu.Lock()
+		isHot := !r.unloaded && (!r.vramLiveTelemetry || r.weightsParkedBytes == 0)
+		mKey := r.modelKey
+		r.refMu.Unlock()
+		if isHot && mKey != "" {
+			hotResident[mKey] = true
+		}
+	}
+
+	agingDeadline := s.AgingDeadline()
+	now := time.Now()
+
 	s.waitMu.Lock()
-	defer s.waitMu.Unlock()
 	out := make([]*LlmRequest, len(s.waitQueue))
 	for i, w := range s.waitQueue {
 		out[i] = w.req
 	}
+	s.waitMu.Unlock()
+
+	if len(out) <= 1 {
+		return out
+	}
+
+	// Compute per-model oldest wait duration so that once a waiting model crosses agingDeadline,
+	// ALL queued requests for that promoted model batch-drain together before swapping again.
+	oldestEnqueued := make(map[string]time.Time, len(out))
+	promotedModel := make(map[string]bool, len(out))
+	for _, r := range out {
+		if r == nil {
+			continue
+		}
+		k := schedulerModelKey(r.model)
+		ts := r.enqueuedAt
+		if prev, ok := oldestEnqueued[k]; !ok || ts.Before(prev) {
+			oldestEnqueued[k] = ts
+		}
+		if agingDeadline > 0 && !ts.IsZero() && now.Sub(ts) >= agingDeadline {
+			promotedModel[k] = true
+		}
+	}
+
+	slices.SortStableFunc(out, func(a, b *LlmRequest) int {
+		ka := schedulerModelKey(a.model)
+		kb := schedulerModelKey(b.model)
+
+		// 1. Anti-starvation promotion: models that crossed agingDeadline jump ahead and batch together.
+		pa := promotedModel[ka]
+		pb := promotedModel[kb]
+		if pa != pb {
+			if pa {
+				return -1
+			}
+			return 1
+		}
+		if pa && pb && ka != kb {
+			return cmp.Compare(oldestEnqueued[ka].UnixNano(), oldestEnqueued[kb].UnixNano())
+		}
+
+		// 2. Work-conserving throughput affinity: drain models already hot & unparked in VRAM first.
+		ha := hotResident[ka]
+		hb := hotResident[kb]
+		if ha != hb {
+			if ha {
+				return -1
+			}
+			return 1
+		}
+
+		// 3. Optional tie-breaker priority, then strict FIFO enqueueSeq.
+		if a.priority != b.priority {
+			return cmp.Compare(b.priority, a.priority)
+		}
+		return cmp.Compare(a.enqueueSeq, b.enqueueSeq)
+	})
+
 	return out
 }
 
-func (s *Scheduler) drainPendingToWaitQueue() {
+func (s *Scheduler) drainPendingToWaitQueue() int {
+	drained := 0
 	for {
 		select {
 		case req := <-s.pendingReqCh:
 			s.enqueueWaiter(req)
+			drained++
 		default:
+			return drained
+		}
+	}
+}
+
+func (s *Scheduler) armIdleRunnerExpirationLocked(runner *runnerRef, minGrace time.Duration) {
+	dur := runner.sessionDuration
+	if dur < minGrace {
+		dur = minGrace
+	}
+	if dur <= 0 {
+		slog.Debug("runner with zero duration has gone idle, expiring to unload", "runner", runner)
+		if runner.expireTimer != nil {
+			runner.expireTimer.Stop()
+			runner.expireTimer = nil
+		}
+		s.expiredCh <- runner
+		return
+	}
+	if runner.expireTimer == nil {
+		slog.Debug("runner with non-zero duration has gone idle, adding timer", "runner", runner, "duration", dur)
+		runner.expireTimer = time.AfterFunc(dur, func() {
+			slog.Debug("timer expired, expiring to unload", "runner", runner)
+			runner.refMu.Lock()
+			defer runner.refMu.Unlock()
+			if runner.expireTimer != nil {
+				runner.expireTimer.Stop()
+				runner.expireTimer = nil
+			}
+			s.expiredCh <- runner
+		})
+	} else {
+		slog.Debug("runner with non-zero duration has gone idle, resetting timer", "runner", runner, "duration", dur)
+		runner.expireTimer.Reset(dur)
+	}
+	runner.expiresAt = time.Now().Add(dur)
+}
+
+func (s *Scheduler) hasCompatibleLiveWaiterForLoad(modelKey string, primaryNumCtx int, exclude *LlmRequest) bool {
+	if modelKey == "" {
+		return false
+	}
+	if s.drainPendingToWaitQueue() > 0 {
+		s.notifySchedulerWake()
+	}
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
+	for _, w := range s.waitQueue {
+		if w == nil || w.req == nil || w.req == exclude {
+			continue
+		}
+		if w.req.ctx == nil || w.req.ctx.Err() != nil {
+			continue
+		}
+		if schedulerModelKey(w.req.model) != modelKey {
+			continue
+		}
+		if !w.req.numCtxAuto && primaryNumCtx > 0 && w.req.opts.NumCtx > primaryNumCtx {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Scheduler) sharedModelLoadContext(primaryReq *LlmRequest) (context.Context, context.CancelFunc) {
+	baseCtx := s.lifecycleCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if primaryReq == nil || primaryReq.ctx == nil {
+		return context.WithCancel(baseCtx)
+	}
+	modelKey := schedulerModelKey(primaryReq.model)
+	primaryNumCtx := primaryReq.opts.NumCtx
+	primaryCtx := primaryReq.ctx
+	loadCtx, cancel := context.WithCancelCause(baseCtx)
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-loadCtx.Done():
+			return
+		case <-primaryCtx.Done():
+		}
+		if !s.hasCompatibleLiveWaiterForLoad(modelKey, primaryNumCtx, primaryReq) {
+			cancel(primaryCtx.Err())
 			return
 		}
+		slog.Info("initiating request canceled during model load; continuing load for queued live waiters", "model", modelKey)
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-loadCtx.Done():
+				return
+			case <-ticker.C:
+				if !s.hasCompatibleLiveWaiterForLoad(modelKey, primaryNumCtx, primaryReq) {
+					cancel(primaryCtx.Err())
+					return
+				}
+			}
+		}
+	}()
+	return loadCtx, func() {
+		cancel(nil)
+		<-watcherDone
 	}
 }
 
@@ -592,14 +843,20 @@ func (s *Scheduler) tryAcquireIdleReplica(ctx context.Context, req *LlmRequest) 
 	if best == nil {
 		return false
 	}
+	if err := s.wakeParkedRunnerIfNeeded(ctx, best); err != nil {
+		return false
+	}
 	return req.tryUseIdleRunner(best, s.finishedReqCh)
 }
 
 func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle bool) *runnerRef {
 	var best *runnerRef
+	bestCostMS := math.Inf(1)
 	bestPrefix := -1
 	bestFreeKV := -1
 	bestInFlight := int(^uint(0) >> 1)
+
+	totalReqTokens := max(req.estimatedTokens, len(req.prefixHashes)*(prefixHashChunkBytes/3))
 
 	for _, r := range candidates {
 		r.refMu.Lock()
@@ -613,8 +870,12 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 			needTokens := max(req.estimatedTokens, 16)
 			slotOK = slotOK && freeKV >= needTokens
 		}
-		capOK := !r.loading && slotOK
 		prefixMatch := r.prefixMatchScoreLocked(req.prefixHashes)
+		parkedBytes := r.weightsParkedBytes
+		capOK := !r.loading && slotOK && parkedBytes == 0
+		hasHostL2 := r.kvL2CachedBytes > 0 || r.kvL2HitTokens > 0
+		kvBPT := r.effectiveKVBytesPerTokenLocked()
+		pcieRate := r.effectivePCIeBytesPerMSLocked()
 		r.refMu.Unlock()
 
 		if requireIdle && !idle {
@@ -624,9 +885,18 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 			continue
 		}
 
+		// Estimate time-to-first-token cost (ms): weight unpark H2D DMA + missing-prefix L2/recompute + queue load.
+		unparkMS := float64(parkedBytes) / pcieRate
+		matchedTokens := min(totalReqTokens, prefixMatch*(prefixHashChunkBytes/3))
+		missingTokens := max(totalReqTokens-matchedTokens, 0)
+		prefixCostMS := estimatePrefixRestoreOrRecomputeMSWithRates(missingTokens, hasHostL2, kvBPT, pcieRate)
+		costMS := unparkMS + prefixCostMS + float64(inFlight)*25.0
+
 		better := false
 		if best == nil {
 			better = true
+		} else if math.Abs(costMS-bestCostMS) > 1e-6 {
+			better = costMS < bestCostMS
 		} else if prefixMatch != bestPrefix {
 			better = prefixMatch > bestPrefix
 		} else if freeKV != bestFreeKV {
@@ -636,6 +906,7 @@ func selectBestReplica(candidates []*runnerRef, req *LlmRequest, requireIdle boo
 		}
 		if better {
 			best = r
+			bestCostMS = costMS
 			bestPrefix = prefixMatch
 			bestFreeKV = freeKV
 			bestInFlight = inFlight
@@ -697,9 +968,8 @@ func predictModelVRAM(m *Model, f *gguf.Model, predictedCtx int, numParallel int
 }
 
 // autoFitRuntimeReserve returns the GPU VRAM cushion reserved for dynamic forward-pass scratch
-// pools (ggml_cuda_pool_leg / rocBLAS / cuBLAS workspaces beyond gpu.MinimumMemory()), multimodal
-// vision encoder compute buffers (mtmd_context), and built-in MTP draft compute buffers whenever
-// auto-sizing optional recurrent parallel slots or auto-packing paged KV tokens.
+// pools, multimodal vision encoder compute headroom (preserved so lazy mmproj can load on demand
+// without OOMing full contexts), and built-in MTP draft compute buffers.
 func autoFitRuntimeReserve(m *Model, f *gguf.Model, batchMemory uint64) uint64 {
 	reserve := uint64(baseAutoFitRuntimeScratch)
 	if (m != nil && len(m.ProjectorPaths) > 0) || (f != nil && len(f.Tensors().Items("v.")) > 0) {

@@ -692,7 +692,7 @@ index 8fdb1edd4..09ae64e20 100644
              const int ti = warp + j * warps;
              const int r = (ti / (V / N)) * 16;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 22a3069a0..1bdb27b39 100644
+index 22a3069a0..ab51c54c2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,4 +1,6 @@
@@ -710,7 +710,7 @@ index 22a3069a0..1bdb27b39 100644
  #include "ggml-cuda/mmvf.cuh"
  #include "ggml-cuda/mmvq.cuh"
  #include "ggml-cuda/norm.cuh"
-@@ -1920,6 +1923,470 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
+@@ -1920,6 +1923,478 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
      static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
  };
  
@@ -810,7 +810,10 @@ index 22a3069a0..1bdb27b39 100644
 +static bool ggml_cuda_gfx908_gemm_autotune_enabled() {
 +    static const bool enabled = [] {
 +        const char * env = getenv("GGML_HIP_GEMM_AUTOTUNE_GFX908");
-+        return env != nullptr && env[0] == '1' && env[1] == '\0';
++        if (env == nullptr || env[0] == '\0') {
++            return true;
++        }
++        return !(strcmp(env, "0") == 0 || strcmp(env, "false") == 0 || strcmp(env, "FALSE") == 0);
 +    }();
 +    return enabled;
 +}
@@ -865,9 +868,10 @@ index 22a3069a0..1bdb27b39 100644
 +        header_ok = (want == line);
 +    }
 +    if (!header_ok) {
-+        // Different rocBLAS or device: the indices are meaningless, start over.
++        // Different rocBLAS or device: the indices are meaningless; unlink so store() writes a fresh header.
 +        fclose(f);
-+        GGML_LOG_INFO("%s: gfx908 gemm cache %s is for a different rocBLAS/device, ignoring\n",
++        (void) std::remove(path.c_str());
++        GGML_LOG_INFO("%s: gfx908 gemm cache %s is for a different rocBLAS/device, resetting\n",
 +                      __func__, path.c_str());
 +        return;
 +    }
@@ -898,7 +902,11 @@ index 22a3069a0..1bdb27b39 100644
 +        }
 +    }
 +
-+    const bool fresh = fopen(path.c_str(), "r") == nullptr;
++    bool fresh = true;
++    if (FILE * probe = fopen(path.c_str(), "r")) {
++        fresh = false;
++        fclose(probe);
++    }
 +    FILE * f = fopen(path.c_str(), "a");
 +    if (f == nullptr) {
 +        return;
@@ -1181,7 +1189,7 @@ index 22a3069a0..1bdb27b39 100644
  template<ggml_type compute_type>
  static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      using traits = batched_mul_mat_traits<compute_type>;
-@@ -1956,6 +2423,26 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -1956,6 +2431,26 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      ggml_cuda_pool_alloc<cuda_t> src0_alloc(ctx.pool());
      ggml_cuda_pool_alloc<cuda_t> src1_alloc(ctx.pool());
  
@@ -1208,7 +1216,7 @@ index 22a3069a0..1bdb27b39 100644
      bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
      bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
  
-@@ -2063,14 +2550,25 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2063,14 +2558,25 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                             (const float *) src1_ptr, s11,
                      (const float *) beta,  (float       *)  dst_ptr, ldc));
      } else if (ne12 == 1 && ne13 == 1) {
@@ -1242,7 +1250,7 @@ index 22a3069a0..1bdb27b39 100644
      } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
          // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
          const int64_t sma = ne02 == 1 ? s03 : s02;
-@@ -2277,7 +2775,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -2277,7 +2783,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
          return false;
      }
