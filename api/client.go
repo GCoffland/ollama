@@ -432,6 +432,15 @@ func (c *Client) ListRunning(ctx context.Context) (*ProcessResponse, error) {
 	return &lr, nil
 }
 
+// ListQueue returns running/loading jobs, priority-ordered queued requests, and per-GPU VRAM summary.
+func (c *Client) ListQueue(ctx context.Context) (*QueueResponse, error) {
+	var qr QueueResponse
+	if err := c.do(ctx, http.MethodGet, "/api/queue", nil, &qr); err != nil {
+		return nil, err
+	}
+	return &qr, nil
+}
+
 // Copy copies a model - creating a model with another name from an existing
 // model. Status carries a warning when the copy drops manifest list children
 // that are not held locally.

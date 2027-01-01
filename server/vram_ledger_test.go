@@ -401,6 +401,9 @@ func TestLiveSchedulerAndLlamaServerEndToEndOnGPU(t *testing.T) {
 	if len(gpus) == 0 {
 		t.Skip("no live GPU discovered for end-to-end scheduler test")
 	}
+	if gpus[0].FreeMemory < 2560*format.MebiByte {
+		t.Skipf("skipping live GPU test while external workload leaves <2.5 GiB free (%s free)", format.HumanBytes2(gpus[0].FreeMemory))
+	}
 	defer s.unloadAllRunners()
 	s.Run(ctx)
 
@@ -888,6 +891,10 @@ func TestLiveVMMQ8KV256PadSlabBoundaryOnGPU(t *testing.T) {
 		cancel()
 		t.Skip("no live GPU discovered for VMM Q8_0 KV slab boundary test")
 	}
+	if gpus[0].FreeMemory < 2560*format.MebiByte {
+		cancel()
+		t.Skipf("skipping live GPU test while external workload leaves <2.5 GiB free (%s free)", format.HumanBytes2(gpus[0].FreeMemory))
+	}
 	defer s.unloadAllRunners()
 	defer cancel()
 	s.Run(ctx)
@@ -1344,6 +1351,10 @@ func TestLiveDynamicZeroConfigAndVMML2RestoreOnGPU(t *testing.T) {
 	if len(gpus) == 0 {
 		cancel()
 		t.Skip("no live GPU discovered for zero-config VMM test")
+	}
+	if gpus[0].FreeMemory < 2560*format.MebiByte {
+		cancel()
+		t.Skipf("skipping live GPU test while external workload leaves <2.5 GiB free (%s free)", format.HumanBytes2(gpus[0].FreeMemory))
 	}
 	defer s.unloadAllRunners()
 	defer cancel()

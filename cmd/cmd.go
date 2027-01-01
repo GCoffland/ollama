@@ -1293,7 +1293,220 @@ func ListRunningHandler(cmd *cobra.Command, args []string) error {
 	table.AppendBulk(data)
 	table.Render()
 
+	if showQueue, _ := cmd.Flags().GetBool("queue"); showQueue {
+		fmt.Println()
+		if err := renderQueueSnapshot(cmd.Context(), client, false); err != nil {
+			return err
+		}
+	}
+
 	return nil
+}
+
+func sanitizeTerminalField(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func formatQueueDurationMS(ms int64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", max(ms, 0))
+	}
+	d := time.Duration(ms) * time.Millisecond
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	mins := int(d / time.Minute)
+	secs := int((d % time.Minute) / time.Second)
+	return fmt.Sprintf("%dm%02ds", mins, secs)
+}
+
+func renderQueueSnapshot(ctx context.Context, client *api.Client, asJSON bool) error {
+	qr, err := client.ListQueue(ctx)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(qr)
+	}
+
+	newPlainTable := func(headers []string) *tablewriter.Table {
+		tw := tablewriter.NewWriter(os.Stdout)
+		tw.SetHeader(headers)
+		tw.SetHeaderAlignment(tablewriter.ALIGN_LEFT)
+		tw.SetAlignment(tablewriter.ALIGN_LEFT)
+		tw.SetHeaderLine(false)
+		tw.SetBorder(false)
+		tw.SetNoWhiteSpace(true)
+		tw.SetTablePadding("    ")
+		return tw
+	}
+
+	if len(qr.GPUs) > 0 {
+		gpuRows := make([][]string, 0, len(qr.GPUs))
+		l2Str := "-"
+		if qr.HostL2CapBytes > 0 {
+			l2Str = fmt.Sprintf("%s / %s", format.HumanBytes(int64(qr.HostL2Bytes)), format.HumanBytes(int64(qr.HostL2CapBytes)))
+		}
+		for i, g := range qr.GPUs {
+			label := g.Name
+			if label == "" {
+				label = g.Library + g.ID
+			}
+			rowL2 := "-"
+			if i == 0 {
+				rowL2 = l2Str
+			}
+			gpuRows = append(gpuRows, []string{
+				sanitizeTerminalField(label),
+				format.HumanBytes(int64(g.TotalBytes)),
+				format.HumanBytes(int64(g.MappedBytes)),
+				format.HumanBytes(int64(g.ParkedBytes)),
+				format.HumanBytes(int64(g.AvailableBytes)),
+				rowL2,
+			})
+		}
+		gt := newPlainTable([]string{"GPU", "TOTAL", "MAPPED", "PARKED", "FREE", "HOST L2"})
+		gt.AppendBulk(gpuRows)
+		gt.Render()
+		fmt.Println()
+	}
+
+	if len(qr.Running) == 0 && len(qr.Queued) == 0 {
+		fmt.Println("No active or queued jobs.")
+		return nil
+	}
+
+	if len(qr.Running) > 0 {
+		fmt.Printf("RUNNING JOBS (%d)\n", len(qr.Running))
+		runRows := make([][]string, 0, len(qr.Running))
+		for _, j := range qr.Running {
+			repStr := j.State
+			if j.ReplicaID > 0 {
+				if len(j.GPUs) > 0 {
+					repStr = fmt.Sprintf("#%d (%s)", j.ReplicaID, strings.Join(j.GPUs, ","))
+				} else {
+					repStr = fmt.Sprintf("#%d", j.ReplicaID)
+				}
+			} else if len(j.GPUs) > 0 {
+				repStr = fmt.Sprintf("%s (%s)", j.State, strings.Join(j.GPUs, ","))
+			}
+			clientStr := j.Client
+			if clientStr == "" {
+				clientStr = "-"
+			}
+			epStr := j.Endpoint
+			if epStr == "" {
+				epStr = "-"
+			}
+			promptStr := "-"
+			if j.PromptEstTokens > 0 {
+				promptStr = fmt.Sprintf("~%d", j.PromptEstTokens)
+			}
+			runRows = append(runRows, []string{
+				sanitizeTerminalField(j.ID),
+				sanitizeTerminalField(j.Model),
+				sanitizeTerminalField(repStr),
+				sanitizeTerminalField(clientStr),
+				sanitizeTerminalField(epStr),
+				sanitizeTerminalField(j.Priority),
+				promptStr,
+				formatQueueDurationMS(j.QueueWaitMS),
+				formatQueueDurationMS(j.RunningMS),
+			})
+		}
+		rt := newPlainTable([]string{"ID", "MODEL", "REPLICA", "CLIENT", "ENDPOINT", "PRI", "PROMPT", "WAIT", "RUNNING"})
+		rt.AppendBulk(runRows)
+		rt.Render()
+		if len(qr.Queued) > 0 {
+			fmt.Println()
+		}
+	}
+
+	if len(qr.Queued) > 0 {
+		fmt.Printf("QUEUED JOBS (%d)\n", len(qr.Queued))
+		qRows := make([][]string, 0, len(qr.Queued))
+		for _, j := range qr.Queued {
+			clientStr := j.Client
+			if clientStr == "" {
+				clientStr = "-"
+			}
+			epStr := j.Endpoint
+			if epStr == "" {
+				epStr = "-"
+			}
+			agedStr := "no"
+			if j.Aged {
+				agedStr = "yes"
+			}
+			reasonStr := j.Reason
+			if reasonStr == "" {
+				reasonStr = "-"
+			}
+			qRows = append(qRows, []string{
+				strconv.Itoa(j.Position),
+				sanitizeTerminalField(j.ID),
+				sanitizeTerminalField(j.Model),
+				sanitizeTerminalField(clientStr),
+				sanitizeTerminalField(epStr),
+				sanitizeTerminalField(j.Priority),
+				agedStr,
+				formatQueueDurationMS(j.QueueWaitMS),
+				sanitizeTerminalField(reasonStr),
+			})
+		}
+		qt := newPlainTable([]string{"POS", "ID", "MODEL", "CLIENT", "ENDPOINT", "PRI", "AGED", "WAITING", "REASON"})
+		qt.AppendBulk(qRows)
+		qt.Render()
+	}
+
+	return nil
+}
+
+func QueueHandler(cmd *cobra.Command, _ []string) error {
+	client, err := api.ClientFromEnvironment()
+	if err != nil {
+		return err
+	}
+	asJSON, _ := cmd.Flags().GetBool("json")
+	watch, _ := cmd.Flags().GetBool("watch")
+	interval, _ := cmd.Flags().GetDuration("interval")
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	if !watch {
+		return renderQueueSnapshot(cmd.Context(), client, asJSON)
+	}
+	watchCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+	defer stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if !asJSON {
+			fmt.Print("\033[H\033[2J")
+			fmt.Printf("Every %s: ollama queue    %s\n\n", interval, time.Now().Format("15:04:05"))
+		}
+		if err := renderQueueSnapshot(watchCtx, client, asJSON); err != nil {
+			if watchCtx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		select {
+		case <-watchCtx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
 }
 
 func formatProcessorSummary(m api.ProcessModelResponse) string {
@@ -2793,6 +3006,19 @@ func NewCLI() *cobra.Command {
 		PreRunE: checkServerHeartbeat,
 		RunE:    ListRunningHandler,
 	}
+	psCmd.Flags().BoolP("queue", "q", false, "Also display running and queued inference jobs")
+
+	queueCmd := &cobra.Command{
+		Use:     "queue",
+		Aliases: []string{"q"},
+		Short:   "List running and queued inference jobs",
+		Args:    cobra.NoArgs,
+		PreRunE: checkServerHeartbeat,
+		RunE:    QueueHandler,
+	}
+	queueCmd.Flags().Bool("json", false, "Format output as JSON")
+	queueCmd.Flags().BoolP("watch", "w", false, "Continuously refresh queue status")
+	queueCmd.Flags().Duration("interval", 2*time.Second, "Refresh interval for --watch")
 	copyCmd := &cobra.Command{
 		Use:     "cp SOURCE DESTINATION",
 		Short:   "Copy a model",
@@ -2844,6 +3070,7 @@ func NewCLI() *cobra.Command {
 		pushCmd,
 		listCmd,
 		psCmd,
+		queueCmd,
 		copyCmd,
 		deleteCmd,
 		serveCmd,
@@ -2894,6 +3121,7 @@ func NewCLI() *cobra.Command {
 		logoutCmd,
 		listCmd,
 		psCmd,
+		queueCmd,
 		copyCmd,
 		deleteCmd,
 		runnerCmd,

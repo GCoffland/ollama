@@ -3638,3 +3638,123 @@ func TestFormatProcessorSummaryParkedAndPhysicalGPU(t *testing.T) {
 		t.Fatalf("formatProcessorSummary(parked) = %q, want 100%% GPU (... parked)", got)
 	}
 }
+
+func TestQueueHandlerCLI(t *testing.T) {
+	var returnEmpty bool
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/":
+			w.WriteHeader(http.StatusOK)
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/api/queue":
+			if returnEmpty {
+				_ = json.NewEncoder(w).Encode(api.QueueResponse{
+					Running: []api.QueueJob{},
+					Queued:  []api.QueueJob{},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(api.QueueResponse{
+				GPUs: []api.QueueGPUStatus{{
+					ID:             "0",
+					Library:        "ROCm",
+					Name:           "ROCm0",
+					TotalBytes:     32 * 1024 * 1024 * 1024,
+					MappedBytes:    29 * 1024 * 1024 * 1024,
+					ParkedBytes:    512 * 1024 * 1024,
+					AvailableBytes: 2560 * 1024 * 1024,
+				}},
+				HostL2Bytes:    1024 * 1024 * 1024,
+				HostL2CapBytes: 32 * 1024 * 1024 * 1024,
+				Running: []api.QueueJob{{
+					ID:              "r-000012",
+					State:           "running",
+					Model:           "qwen3.8:27b-mtp-q8_0",
+					ReplicaID:       1,
+					GPUs:            []string{"ROCm:0"},
+					Client:          "192.0.2.84",
+					Endpoint:        "POST /v1/chat/completions",
+					Priority:        "normal",
+					PromptEstTokens: 4377,
+					QueueWaitMS:     15,
+					RunningMS:       42100,
+				}},
+				Queued: []api.QueueJob{{
+					ID:          "r-000016",
+					Position:    1,
+					State:       "queued",
+					Model:       "qwen3.8:27b-mtp-q8_0",
+					Client:      "192.0.2.101",
+					Endpoint:    "POST /v1/chat/completions",
+					Priority:    "high",
+					Aged:        false,
+					QueueWaitMS: 14200,
+					Reason:      "slots full (4/4)",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Setenv("OLLAMA_HOST", mockServer.URL)
+	t.Cleanup(mockServer.Close)
+
+	// 1. Table mode (`ollama queue`)
+	var err error
+	gotTable := captureStdout(t, func() {
+		root := NewCLI()
+		root.SetArgs([]string{"queue"})
+		err = root.Execute()
+	})
+	if err != nil {
+		t.Fatalf("ollama queue failed: %v", err)
+	}
+	for _, want := range []string{
+		"ROCm0",
+		"RUNNING JOBS (1)",
+		"r-000012",
+		"qwen3.8:27b-mtp-q8_0",
+		"192.0.2.84",
+		"POST /v1/chat/completions",
+		"QUEUED JOBS (1)",
+		"r-000016",
+		"192.0.2.101",
+		"high",
+		"slots full (4/4)",
+	} {
+		if !strings.Contains(gotTable, want) {
+			t.Fatalf("ollama queue table missing %q:\n%s", want, gotTable)
+		}
+	}
+
+	// 2. JSON mode (`ollama queue --json`)
+	gotJSON := captureStdout(t, func() {
+		root := NewCLI()
+		root.SetArgs([]string{"queue", "--json"})
+		err = root.Execute()
+	})
+	if err != nil {
+		t.Fatalf("ollama queue --json failed: %v", err)
+	}
+	var parsed api.QueueResponse
+	if uErr := json.Unmarshal([]byte(gotJSON), &parsed); uErr != nil {
+		t.Fatalf("ollama queue --json output invalid JSON (%v):\n%s", uErr, gotJSON)
+	}
+	if len(parsed.Running) != 1 || len(parsed.Queued) != 1 {
+		t.Fatalf("unexpected parsed queue counts: %+v", parsed)
+	}
+
+	// 3. Empty state (`ollama queue`)
+	returnEmpty = true
+	gotEmpty := captureStdout(t, func() {
+		root := NewCLI()
+		root.SetArgs([]string{"queue"})
+		err = root.Execute()
+	})
+	if err != nil {
+		t.Fatalf("ollama queue (empty) failed: %v", err)
+	}
+	if !strings.Contains(gotEmpty, "No active or queued jobs.") {
+		t.Fatalf("expected empty queue notice, got:\n%s", gotEmpty)
+	}
+}
