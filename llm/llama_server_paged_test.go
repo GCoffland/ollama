@@ -1037,3 +1037,209 @@ func TestLlamaServerVMMVirtualizationEndToEndOnGPU(t *testing.T) {
 		t.Fatalf("expected weights fully unparked after completion, got %+v", stFinal)
 	}
 }
+
+func TestLlamaServerPausedVRAMSwapToL2AndNoThrash(t *testing.T) {
+	serverBin := filepath.Join("..", "build", "lib", "ollama", "llama-server")
+	if _, err := os.Stat(serverBin); err != nil {
+		t.Skip("compiled build/lib/ollama/llama-server not present")
+	}
+
+	ggufPath := writeMinimalExecutableLlamaGGUF(t)
+	l2Dir := t.TempDir()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	// Configure a 4352-token paged KV pool across 2 slots with Host-RAM L2 enabled AND speculative
+	// decoding (--spec-type ngram-simple --draft-max 4) active so spec_i_batch is exercised under pressure.
+	// Two concurrent requests each with 96 prompt tokens + 2300 generated tokens (2396 tokens each)
+	// pass initial 2048-capped admission simultaneously (2 * (96 + 2048) = 4288 <= 4352), then collide
+	// mid-generation at 4792 > 4352 tokens.
+	var logBuf lockedTestBuffer
+	cmd := exec.CommandContext(ctx, serverBin,
+		"--model", ggufPath,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--no-webui",
+		"--offline",
+		"-t", "2",
+		"--fit", "off",
+		"-c", "4480",
+		"-np", "2",
+		"-b", "8",
+		"-ub", "8",
+		"--kv-unified",
+		"--spec-type", "ngram-simple",
+		"--mmproj", filepath.Join(l2Dir, "lazy-placeholder-mmproj.gguf"),
+		"--mmproj-lazy",
+	)
+	baseDir := filepath.Dir(serverBin)
+	cmd.Env = append(os.Environ(),
+		"LD_LIBRARY_PATH="+baseDir,
+		"OLLAMA_HOST_KV_CACHE_DIR="+l2Dir,
+		"OLLAMA_HOST_KV_CACHE_BYTES="+strconv.FormatUint(64<<20, 10),
+	)
+	cmd.Stdout = &logBuf
+	cmd.Stderr = &logBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start llama-server: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	ready := false
+	for range 150 {
+		resp, hErr := http.Get(fmt.Sprintf("http://127.0.0.1:%d/health", port))
+		if hErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("llama-server failed to become ready:\n%s", logBuf.String())
+	}
+
+	promptA := make([]int, 96)
+	promptB := make([]int, 96)
+	for i := range 96 {
+		promptA[i] = (i % 10) + 2
+		promptB[i] = ((i + 5) % 10) + 2
+	}
+
+	sendCompletion := func(prompt []int, nPred int) (int, string, int) {
+		body, _ := json.Marshal(map[string]any{
+			"prompt":      prompt,
+			"n_predict":   nPred,
+			"ignore_eos":  true,
+			"temperature": 0,
+			"seed":        42,
+		})
+		resp, reqErr := http.Post(fmt.Sprintf("http://127.0.0.1:%d/completion", port), "application/json", bytes.NewReader(body))
+		if reqErr != nil {
+			return 0, reqErr.Error(), 0
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		var parsed struct {
+			Content         string `json:"content"`
+			TokensPredicted int    `json:"tokens_predicted"`
+		}
+		_ = json.Unmarshal(raw, &parsed)
+		if resp.StatusCode != http.StatusOK {
+			return resp.StatusCode, string(raw), 0
+		}
+		return resp.StatusCode, parsed.Content, parsed.TokensPredicted
+	}
+
+	// First capture single-request deterministic baseline for promptB when running completely alone.
+	codeBase, baselineB, nBase := sendCompletion(promptB, 2300)
+	if codeBase != http.StatusOK || nBase != 2300 {
+		t.Fatalf("baseline promptB failed: HTTP %d n=%d body=%q\nlogs:\n%s", codeBase, nBase, baselineB, logBuf.String())
+	}
+
+	// Clear idle slots via /internal/vram/trim so concurrent run starts cleanly.
+	runner := &llamaServerRunner{port: port}
+	_, _ = runner.TrimVRAM(ctx, VRAMTrimRequest{KV: true, RS: true})
+
+	type res struct {
+		code    int
+		content string
+		nPred   int
+	}
+	resA := make(chan res, 1)
+	resB := make(chan res, 1)
+
+	go func() {
+		c, s, n := sendCompletion(promptA, 2300)
+		resA <- res{c, s, n}
+	}()
+	// Stagger B by 25ms so A is deterministically the older Anchor task and B is the younger paused task.
+	time.Sleep(25 * time.Millisecond)
+	go func() {
+		c, s, n := sendCompletion(promptB, 2300)
+		resB <- res{c, s, n}
+	}()
+
+	gotA := <-resA
+	gotB := <-resB
+
+	if gotA.code != http.StatusOK || gotA.nPred != 2300 {
+		t.Fatalf("Anchor request A failed under concurrent KV+spec pressure: HTTP %d n=%d body=%q\nlogs:\n%s",
+			gotA.code, gotA.nPred, gotA.content, logBuf.String())
+	}
+	if gotB.code != http.StatusOK || gotB.nPred != 2300 {
+		t.Fatalf("Younger request B failed instead of pausing to Host-RAM L2 and resuming: HTTP %d n=%d body=%q\nlogs:\n%s",
+			gotB.code, gotB.nPred, gotB.content, logBuf.String())
+	}
+	if gotB.content != baselineB {
+		t.Fatalf("paused+resumed request B output diverged from deterministic baseline!\ngot len=%d vs want len=%d",
+			len(gotB.content), len(baselineB))
+	}
+
+	logs := logBuf.String()
+	if strings.Contains(logs, "speculative batch index") {
+		t.Fatalf("unexpected speculative sub-batch exception in logs:\n%s", logs)
+	}
+	pauseCount := strings.Count(logs, "pausing youngest active slot")
+	if pauseCount == 0 || pauseCount > 2 {
+		t.Fatalf("expected thrash-free single pause to Host-RAM L2 (1..2 pauses, not ping-pong loop), got pauseCount=%d\nlogs:\n%s", pauseCount, logs)
+	}
+
+	// Also exercise streaming (`stream: true`) prompt-prefill pause/resume: while Anchor holds 2396 tokens,
+	// send a streaming request with a 2200-token prompt (batch size 8 -> multi-chunk prompt prefill collides
+	// at ~2100 prompt tokens before generation starts!) and verify HTTP 200, zero `data: null` SSE frames,
+	// and complete streamed generation after resume.
+	_, _ = runner.TrimVRAM(ctx, VRAMTrimRequest{KV: true, RS: true})
+	bigStreamPrompt := make([]int, 2200)
+	for i := range bigStreamPrompt {
+		bigStreamPrompt[i] = ((i + 3) % 10) + 2
+	}
+	resAnchor2 := make(chan res, 1)
+	go func() {
+		c, s, n := sendCompletion(promptA, 2300)
+		resAnchor2 <- res{c, s, n}
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	streamBody, _ := json.Marshal(map[string]any{
+		"prompt":      bigStreamPrompt,
+		"n_predict":   24,
+		"ignore_eos":  true,
+		"stream":      true,
+		"temperature": 0,
+		"seed":        42,
+	})
+	sResp, sErr := http.Post(fmt.Sprintf("http://127.0.0.1:%d/completion", port), "application/json", bytes.NewReader(streamBody))
+	if sErr != nil {
+		t.Fatalf("streaming completion failed: %v", sErr)
+	}
+	sRaw, _ := io.ReadAll(sResp.Body)
+	_ = sResp.Body.Close()
+	gotAnchor2 := <-resAnchor2
+	if gotAnchor2.code != http.StatusOK || gotAnchor2.nPred != 2300 {
+		t.Fatalf("Anchor2 failed during streaming prefill pause test: HTTP %d n=%d", gotAnchor2.code, gotAnchor2.nPred)
+	}
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("streaming paused-prefill request HTTP %d: %s\nlogs:\n%s", sResp.StatusCode, string(sRaw), logBuf.String())
+	}
+	sseText := string(sRaw)
+	if strings.Contains(sseText, "data: null") {
+		t.Fatalf("streaming paused-prefill request emitted duplicate is_begin 'data: null' SSE frame:\n%s", sseText)
+	}
+	if !strings.Contains(sseText, `"stop":true`) {
+		t.Fatalf("streaming paused-prefill request missing final stop:true SSE event:\n%s", sseText)
+	}
+}

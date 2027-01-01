@@ -1353,6 +1353,7 @@ func (runner *runnerRef) applyKVPagedStatsLocked(st llm.KVPagedStats) {
 	runner.kvL2HitTokens = st.L2HitTokens
 	runner.kvL2CachedBytes = st.L2CachedBytes
 	runner.kvLiveTelemetry = true
+	runner.kvFreeAuthoritative = true
 }
 
 func (runner *runnerRef) refreshKVTelemetry(ctx context.Context) {
@@ -1450,6 +1451,10 @@ func (runner *runnerRef) admissibleFreeKVTokensLocked() int {
 		return liveFree
 	}
 	reservedCap := max(total-runner.kvReservedTokens, 0)
+	if runner.kvFreeAuthoritative {
+		unmaterializedReserved := max(runner.kvReservedTokens-runner.kvUsedTokens, 0)
+		return min(max(liveFree-unmaterializedReserved, 0), reservedCap)
+	}
 	return min(liveFree, reservedCap)
 }
 
@@ -1458,7 +1463,7 @@ func (runner *runnerRef) freeKVTokensLocked() int {
 	if total <= 0 {
 		return 0
 	}
-	if runner.kvLiveTelemetry && (runner.kvFreeTokens > 0 || runner.kvUsedTokens >= total) {
+	if runner.kvFreeAuthoritative || (runner.kvLiveTelemetry && (runner.kvFreeTokens > 0 || runner.kvUsedTokens >= total)) {
 		if runner.kvFreeTokens >= total {
 			return total
 		}

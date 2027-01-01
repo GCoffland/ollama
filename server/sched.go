@@ -2229,6 +2229,7 @@ type runnerRef struct {
 	kvL2HitTokens       uint64
 	kvL2CachedBytes     uint64
 	kvLiveTelemetry     bool
+	kvFreeAuthoritative bool
 
 	// VMM 5-tier page table & anti-thrash residency quantum tracking
 	vramLiveTelemetry    bool
@@ -2760,6 +2761,9 @@ func (s *Scheduler) loadedModels() []loadedModel {
 		kvTotal := r.totalKVTokensLocked()
 		kvFree := r.freeKVTokensLocked()
 		kvUsed := max(kvTotal-kvFree, 0)
+		if r.kvFreeAuthoritative {
+			kvUsed = min(max(r.kvUsedTokens, 0), kvTotal)
+		}
 		lm := loadedModel{
 			model:             m,
 			runner:            r.runner,

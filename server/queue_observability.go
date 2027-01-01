@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
@@ -51,6 +53,37 @@ func requestOriginMetaFromContext(ctx context.Context) *requestOriginMeta {
 		return v
 	}
 	return nil
+}
+
+func shouldSkipGinAccessLog(method, path string, status int, isDebug bool) bool {
+	if isDebug || status < 200 || status >= 300 {
+		return false
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	switch path {
+	case "/", "/api/queue", "/api/ps", "/api/tags", "/api/version":
+		return true
+	default:
+		return false
+	}
+}
+
+func newServerGinLogger(out io.Writer) gin.HandlerFunc {
+	return gin.LoggerWithConfig(gin.LoggerConfig{
+		Output: out,
+		Skip: func(c *gin.Context) bool {
+			if c == nil || c.Request == nil || c.Request.URL == nil || c.Writer == nil {
+				return false
+			}
+			rawDbg := envconfig.Var("OLLAMA_DEBUG")
+			isDebug := envconfig.LogLevel() <= slog.LevelDebug ||
+				strings.EqualFold(rawDbg, "debug") ||
+				strings.EqualFold(rawDbg, "trace")
+			return shouldSkipGinAccessLog(c.Request.Method, c.Request.URL.Path, c.Writer.Status(), isDebug)
+		},
+	})
 }
 
 func requestOriginTagMiddleware() gin.HandlerFunc {
