@@ -100,6 +100,8 @@ type Scheduler struct {
 	maxReplicasOverride      *int
 	kvBudgetOverride         *string
 	splitModeOverride        *string
+	tensorSplitOverride      *string
+	tpThresholdGBOverride    *float64
 	hostKVCacheBytesOverride *uint64
 	agingDeadlineOverride    *time.Duration
 	hostKVCacheDir           string
@@ -109,7 +111,8 @@ type Scheduler struct {
 	// including by evicting one or more other models. We can only load
 	// one model at a time but new requests to models that already loaded can
 	// happen in parallel
-	activeLoading llm.LlamaServer
+	activeLoading          llm.LlamaServer
+	activeLoadingSplitMode string
 	loaded        map[string][]*runnerRef
 
 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
@@ -397,6 +400,10 @@ func (s *Scheduler) Run(ctx context.Context) {
 	go func() {
 		s.processCompleted(ctx)
 	}()
+
+	go func() {
+		s.monitorActiveVRAMPressure(ctx)
+	}()
 }
 
 // Cleanup never delays a request or queues more than one follow-up scan.
@@ -504,11 +511,13 @@ func (s *Scheduler) dispatchHighestPriorityRunnable(ctx context.Context, maxRunn
 				gpus := slices.Clone(rawGPUs)
 				systemInfo := s.getSystemInfoFn()
 				if *maxRunners <= 0 {
-					gpuCountForLimit := len(rawGPUs)
+					probeGPUs := rawGPUs
 					if pending.opts.NumGPU == 0 {
-						gpuCountForLimit = len(s.getGpuFn(ctx, runnersSnapshot))
+						probeGPUs = s.getGpuFn(ctx, runnersSnapshot)
 					}
-					*maxRunners = uint(defaultModelsPerGPU * max(gpuCountForLimit, 1))
+					if !hasVMMCapableDiscreteGPU(probeGPUs) {
+						*maxRunners = uint(defaultModelsPerGPU * max(len(probeGPUs), 1))
+					}
 				}
 				s.updateFreeSpace(gpus)
 
@@ -643,12 +652,14 @@ func (s *Scheduler) executePendingLoadOrDispatch(ctx context.Context, pending *L
 			gpus := slices.Clone(rawGPUs)
 			systemInfo := s.getSystemInfoFn()
 			if *maxRunners <= 0 {
-				gpuCountForLimit := len(rawGPUs)
+				probeGPUs := rawGPUs
 				if pending.opts.NumGPU == 0 {
-					gpuCountForLimit = len(s.getGpuFn(ctx, runnersSnapshot))
+					probeGPUs = s.getGpuFn(ctx, runnersSnapshot)
 				}
-				*maxRunners = uint(defaultModelsPerGPU * max(gpuCountForLimit, 1))
-				slog.Debug("updating default concurrency", "OLLAMA_MAX_LOADED_MODELS", *maxRunners, "gpu_count", len(gpus))
+				if !hasVMMCapableDiscreteGPU(probeGPUs) {
+					*maxRunners = uint(defaultModelsPerGPU * max(len(probeGPUs), 1))
+					slog.Debug("updating default concurrency", "OLLAMA_MAX_LOADED_MODELS", *maxRunners, "gpu_count", len(gpus))
+				}
 			}
 			s.updateFreeSpace(gpus)
 
@@ -913,7 +924,11 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		numParallel = 1
 		kvParallelScale = 1
 	} else if completion && !req.model.IsMLX() && rawParallel <= 0 {
-		numParallel = DefaultPagedAutoParallelSlots
+		if hasVMMCapableDiscreteGPU(gpus) && llm.LlamaServerFlashAttention(gpus) != ml.FlashAttentionDisabled {
+			numParallel = MaxVMMAutoParallelSlots
+		} else {
+			numParallel = DefaultPagedAutoParallelSlots
+		}
 		autoParallel = true
 	}
 
@@ -943,14 +958,21 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			gpuOnly := s.gpuOnlyEnabled()
+			initFA := llm.LlamaServerFlashAttention(gpus)
+			vmmDynamic := completion && hasVMMCapableDiscreteGPU(gpus) && initFA != ml.FlashAttentionDisabled
+			if vmmDynamic && req.numCtxAuto && f != nil {
+				if trainCtx := int(f.KV().ContextLength()); trainCtx > req.opts.NumCtx {
+					req.opts.NumCtx = trainCtx
+				}
+			}
 			canShrinkRecurrentSlots := autoParallel || (gpuOnly && llm.ComputeRecurrentBytesPerSlot(f) > 0)
 			canShrinkCtx := req.numCtxAuto || (gpuOnly && req.numCtxFromEnv)
 			placementSlots := numParallel
 			if canShrinkRecurrentSlots {
 				placementSlots = 1
 			}
-			predictedCtx := s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, gpus, kvParallelScale, completion)
-			predicted := predictModelVRAM(req.model, f, predictedCtx, placementSlots)
+			predictedCtx := s.resolvePagedKVPoolTokensDynamic(req.opts.NumCtx, f, gpus, kvParallelScale, completion, vmmDynamic && req.numCtxAuto)
+			predicted := predictModelVRAMWithFA(req.model, f, predictedCtx, placementSlots, initFA)
 			if gpuOnly {
 				allFree, allTotal, allCount := usableGPUVRAM(systemInfo, gpus)
 				if req.opts.NumGPU == 0 {
@@ -970,14 +992,20 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				}
 			}
 
-			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, predicted, req.opts)
-			if updatedCtx := s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, gpusForPlacement(loadGpus, launchOpts), kvParallelScale, completion); updatedCtx != predictedCtx {
+			modelWeightsOnly := predictModelVRAMWithFA(req.model, f, 0, 1, initFA)
+			placementTarget := predicted
+			if vmmDynamic && req.numCtxAuto {
+				placementTarget = predictVMMBootVRAMWithFA(req.model, f, min(predictedCtx, 4096), initFA)
+			}
+			loadGpus, launchOpts = s.selectDynamicModelPlacement(systemInfo, gpus, f, modelWeightsOnly, placementTarget, req.opts, completion)
+			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
+			placementVMM := completion && hasVMMCapableDiscreteGPU(gpusForPlacement(loadGpus, launchOpts)) && flashAttention != ml.FlashAttentionDisabled
+			if updatedCtx := s.resolvePagedKVPoolTokensDynamic(req.opts.NumCtx, f, gpusForPlacement(loadGpus, launchOpts), kvParallelScale, completion, placementVMM && req.numCtxAuto); updatedCtx != predictedCtx {
 				predictedCtx = updatedCtx
 			}
-			predicted = predictModelVRAM(req.model, f, predictedCtx, numParallel)
+			predicted = predictModelVRAMWithFA(req.model, f, predictedCtx, numParallel, flashAttention)
 			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
-			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
-			req.applyAutomaticGenerationBatch(completion, predictedCtx, predictModelVRAM(req.model, f, predictedCtx, placementSlots), availableForBatch, flashAttention, loadGpus)
+			req.applyAutomaticGenerationBatch(completion, predictedCtx, predictModelVRAMWithFA(req.model, f, predictedCtx, placementSlots, flashAttention), availableForBatch, flashAttention, loadGpus)
 			launchOpts.NumBatch = req.opts.NumBatch
 			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
@@ -992,6 +1020,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				availableForBatch:       availableForBatch,
 				flashAttention:          flashAttention,
 				completion:              completion,
+				vmmDynamic:              placementVMM,
 				autoParallel:            autoParallel,
 				canShrinkRecurrentSlots: canShrinkRecurrentSlots,
 				canShrinkCtx:            canShrinkCtx,
@@ -1016,7 +1045,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if gpuOnly {
 				placementGpus := gpusForPlacement(loadGpus, launchOpts)
 				placeFree, placeTotal, placeCount := usableGPUVRAM(systemInfo, placementGpus)
-				minLoadPrediction := predictModelVRAM(req.model, f, predictedCtx, placementSlots) + batchMemory
+				minSingleCardCtx := predictedCtx
+				if canShrinkCtx {
+					minSingleCardCtx = min(minSingleCardCtx, 4096)
+				}
+				minLoadPrediction := predictModelVRAMWithFA(req.model, f, minSingleCardCtx, placementSlots, flashAttention) + batchMemory
+				if placementVMM {
+					minLoadPrediction = predictVMMBootVRAMWithFA(req.model, f, min(minSingleCardCtx, 2048), flashAttention) + batchMemory
+				}
 				if len(placementGpus) == 1 && len(gpus) > 1 && req.opts.MainGPU == nil && minLoadPrediction > placeTotal {
 					groups := ml.ByLibrary(gpus)
 					if len(groups) > 0 {
@@ -1027,10 +1063,12 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						placeFree, placeTotal, placeCount = usableGPUVRAM(systemInfo, placementGpus)
 						availableForBatch, _, _ = availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 						flashAttention = llm.LlamaServerFlashAttention(loadGpus)
-						predictedCtx = s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion)
+						placementVMM = completion && hasVMMCapableDiscreteGPU(placementGpus) && flashAttention != ml.FlashAttentionDisabled
+						predictedCtx = s.resolvePagedKVPoolTokensDynamic(req.opts.NumCtx, f, placementGpus, kvParallelScale, completion, placementVMM && req.numCtxAuto)
 						pf.loadGpus = loadGpus
 						pf.availableForBatch = availableForBatch
 						pf.flashAttention = flashAttention
+						pf.vmmDynamic = placementVMM
 						pf.predictedCtx = predictedCtx
 						pf.recompute()
 						syncFromPF()
@@ -1048,12 +1086,19 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					s.loadedMu.Unlock()
 					return false
 				}
-				if predictedForLoad > placeFree {
-					if requireFull && len(s.loaded) > 0 && (s.hasIdleLoadedRunnerLocked() || (!req.vmmReclaimAttempted && s.hasReclaimableVRAMLocked())) {
+				vmmCoResident := placementVMM && len(s.loaded) > 0 && s.hasVMMManagedLoadedRunnerLocked()
+				canVMMReclaim := len(s.loaded) > 0 && !req.vmmReclaimAttempted && s.hasReclaimableVRAMLocked()
+				hasIdleDonor := len(s.loaded) > 0 && s.hasIdleLoadedRunnerLocked()
+				bootRequired := predictedForLoad
+				if vmmCoResident {
+					bootRequired = predictVMMBootVRAMWithFA(req.model, f, min(predictedCtx, 2048), flashAttention) + batchMemory
+				}
+				if bootRequired > placeFree {
+					if requireFull && (canVMMReclaim || hasIdleDonor) {
 						freeReserve := autoFitRuntimeReserve(req.model, f, batchMemory)
-						req.vmmRequiredDeficit = (predictedForLoad + freeReserve - placeFree) + uint64(64*format.MebiByte)
+						req.vmmRequiredDeficit = (bootRequired + freeReserve - placeFree) + uint64(64*format.MebiByte)
 						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM, reclaiming/evicting before loading",
-							"required", format.HumanBytes2(predictedForLoad+freeReserve),
+							"required", format.HumanBytes2(bootRequired+freeReserve),
 							"available", format.HumanBytes2(placeFree))
 						s.loadedMu.Unlock()
 						return true
@@ -1067,21 +1112,23 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					}
 				} else if placeFree > 0 {
 					freeReserve := autoFitRuntimeReserve(req.model, f, batchMemory)
-					if (placeFree <= freeReserve || predictedForLoad > placeFree-freeReserve) && requireFull && len(s.loaded) > 0 && (s.hasIdleLoadedRunnerLocked() || (!req.vmmReclaimAttempted && s.hasReclaimableVRAMLocked())) {
-						req.vmmRequiredDeficit = ((predictedForLoad + freeReserve) - placeFree) + uint64(64*format.MebiByte)
+					if (placeFree <= freeReserve || bootRequired > placeFree-freeReserve) && requireFull && (canVMMReclaim || hasIdleDonor) {
+						req.vmmRequiredDeficit = ((bootRequired + freeReserve) - placeFree) + uint64(64*format.MebiByte)
 						slog.Info("OLLAMA_GPU_ONLY: insufficient free VRAM for runtime scratch reserve, reclaiming/evicting before loading",
-							"required", format.HumanBytes2(predictedForLoad+freeReserve),
+							"required", format.HumanBytes2(bootRequired+freeReserve),
 							"available", format.HumanBytes2(placeFree))
 						s.loadedMu.Unlock()
 						return true
 					}
-					pf.fitToCap(placementGpus, placeFree)
-					syncFromPF()
+					if !vmmCoResident {
+						pf.fitToCap(placementGpus, placeFree)
+						syncFromPF()
+					}
 				}
 			} else if autoParallel {
 				placementGpus := gpusForPlacement(loadGpus, launchOpts)
 				if placeFree, _, placeCount := usableGPUVRAM(systemInfo, placementGpus); placeCount > 0 && placeFree > 0 {
-					if capped := capAutoParallelSlotsForVRAM(req.model, f, predictedCtx, batchMemory, numParallel, placeFree); capped != numParallel {
+					if capped := capAutoParallelSlotsForVRAMWithFA(req.model, f, predictedCtx, batchMemory, numParallel, placeFree, flashAttention); capped != numParallel {
 						pf.numParallel = capped
 						pf.recompute()
 						syncFromPF()
@@ -1122,11 +1169,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			placementGpus := gpusForPlacement(loadGpus, launchOpts)
 			availPlacementVRAM, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 			fullGPUOffload := gpuOnly || (launchOpts.NumGPU != 0 && !explicitPartialGPUOffload(launchOpts, f) && (availPlacementVRAM == 0 || predicted <= availPlacementVRAM))
-			resolvedSplitMode = llm.ResolveMultiGPUSplitMode(
+			splitWeights := s.effectiveSplitWeightsForGPUs(placementGpus)
+			resolvedSplitMode = llm.ResolveMultiGPUSplitModeWithWeights(
 				s.SplitMode(),
 				f.KV().Architecture(),
 				f.KV().Bool("prism.hadamard"),
+				f,
 				placementGpus,
+				splitWeights,
 				!completion,
 				fullGPUOffload,
 			)
@@ -1134,6 +1184,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
 			config.GPUOnly = gpuOnly
+			if len(splitWeights) == len(placementGpus) && len(splitWeights) > 1 {
+				config.TensorSplit = llm.FormatTensorSplitWeights(splitWeights)
+			}
 			if gpuOnly {
 				if canShrinkCtx {
 					config.FitMinCtx = 4096
@@ -1180,8 +1233,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 
 		s.activeLoading = llama
+		s.activeLoadingSplitMode = resolvedSplitMode
 		s.pruneCache()
 	} else {
+		resolvedSplitMode = s.activeLoadingSplitMode
 		wantPath := req.model.ModelPath
 		if wantPath == "" {
 			wantPath = req.model.ShortName
@@ -1218,8 +1273,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
-				s.activeLoading.Close()
-				s.activeLoading = nil
+				if active := s.takeActiveLoading(); active != nil {
+					active.Close()
+				}
 				select {
 				case req.errCh <- err:
 				default:
@@ -1230,8 +1286,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 
 		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
-		s.activeLoading.Close()
-		s.activeLoading = nil
+		if active := s.takeActiveLoading(); active != nil {
+			active.Close()
+		}
 
 		s.loadedMu.Lock()
 		loadedCount := s.totalLoadedRunnersLocked()
@@ -1364,6 +1421,7 @@ iGPUScan:
 		}
 	}
 	s.activeLoading = nil
+	s.activeLoadingSplitMode = ""
 	s.addLoadedRunnerLocked(runner)
 	slog.Info("loaded runners", "models", len(s.loaded), "replicas", s.totalLoadedRunnersLocked())
 	s.loadedMu.Unlock()
@@ -1453,11 +1511,21 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int
 
 	req.opts.NumCtx = newNumCtx
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+	fa := llm.LlamaServerFlashAttention(gpus)
+	predictedVRAM := llm.PredictServerVRAMWithFA(req.model.ModelPath, f, predictedCtx, fa)
 	available, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
-	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, llm.LlamaServerFlashAttention(gpus), gpus)
+	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, fa, gpus)
 	newNumBatch = req.opts.NumBatch
 	return oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, true
+}
+
+func (s *Scheduler) takeActiveLoading() llm.LlamaServer {
+	s.loadedMu.Lock()
+	active := s.activeLoading
+	s.activeLoading = nil
+	s.activeLoadingSplitMode = ""
+	s.loadedMu.Unlock()
+	return active
 }
 
 func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
@@ -1797,7 +1865,7 @@ func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
 
 func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) api.Options {
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+	predictedVRAM := llm.PredictServerVRAMWithFA(req.model.ModelPath, f, predictedCtx, llm.LlamaServerFlashAttention(gpus))
 	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
 
 	if reason := disableMmapDefaultReason(runtime.GOOS, req.opts, gpus, f.KV().BlockCount(), predictedVRAM, availableVRAM); reason != "" {
@@ -1861,7 +1929,7 @@ func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts 
 	modelSize := modelFileSize(req.model.modelPaths()...)
 	loadedMmapSize := s.loadedMmapModelSizeLocked()
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+	predictedVRAM := llm.PredictServerVRAMWithFA(req.model.ModelPath, f, predictedCtx, llm.LlamaServerFlashAttention(gpus))
 	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
 	placementGpus := gpusForPlacement(gpus, launchOpts)
 
@@ -2459,6 +2527,7 @@ func (s *Scheduler) unloadAllRunners() {
 		slog.Debug("shutting down currently loading runner")
 		runners = append(runners, s.activeLoading)
 		s.activeLoading = nil
+		s.activeLoadingSplitMode = ""
 	}
 	for _, runner := range all {
 		if runner.llama != nil {

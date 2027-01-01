@@ -46,8 +46,8 @@ Start building with open models. Access the latest releases locally or in the cl
 - **Hybrid Causal + Recurrent Boundary & Coarse Prefill Checkpointing:** Attaches zero-copy (`std::shared_ptr`) recurrent state snapshots (`r_l` conv + `s_l` Gated DeltaNet / Mamba / SSM states) and MTP boundary states to block-aligned Radix nodes at prompt/turn boundaries plus periodic coarse prefill intervals (`LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT`, default `1024` tokens, `0` to disable) so interrupted, retried, or branching long-context requests resume from the nearest checkpoint boundary instead of recomputing from token 0.
 - **Two-Layer KV-Budget Admission Control:** Enforces dispatch-time token reservation in the Go scheduler plus exact tokenized KV-page admission gating in `llama-server`. Concurrent bursts whose combined KV footprint exceeds `kv_total_tokens` wait cleanly in the admission queue with zero HTTP `500` errors, while a single request exceeding total runner context fails fast upfront with HTTP `400`.
 
-### 4. True Multi-GPU Tensor Parallelism (`TP=N`, `OLLAMA_SPLIT_MODE`)
-- **Configurable Multi-GPU Sharding (`OLLAMA_SPLIT_MODE=auto|tp|layer`):** Shards attention Q/K/V/O projections, MLP gate/up/down matrices, and quantized or FP16 KV heads across `N` GPUs (`--split-mode tensor`). In `auto` mode (default), automatically selects maximal valid `TP` divisors of model attention KV heads and quantization block sizes, falling back to `--split-mode layer` pipeline parallelism when indivisible.
+### 4. True Multi-GPU Tensor Parallelism (`TP=N`, `OLLAMA_SPLIT_MODE`, `OLLAMA_TENSOR_SPLIT`)
+- **Automatic Crossover & Asymmetric Multi-GPU Sharding (`OLLAMA_SPLIT_MODE=auto|tp|layer`, `OLLAMA_TENSOR_SPLIT`):** Automatically keeps small and embedding models below the interconnect crossover threshold `X` (`OLLAMA_TP_THRESHOLD_GB`) on the freest single GPU (avoiding PCIe sync barriers and extra per-GPU driver contexts while scaling out via independent data-parallel replicas under burst load), and shards heavy models `>= X` across GPUs via `--split-mode tensor` (`TP=N`). Supports manual proportional per-GPU split weights (`OLLAMA_TENSOR_SPLIT=2,1`, or automatic VRAM-proportional weights on mixed-size GPUs), automatically selecting asymmetric `TP` when attention KV heads divide cleanly into the weights and falling back to proportional `--split-mode layer` when indivisible.
 - **NCCL / RCCL & Direct N-GPU P2P AllReduce:** Links NVIDIA NCCL (`GGML_CUDA_NCCL`) on CUDA builds and AMD RCCL (`GGML_HIP_RCCL`) on ROCm builds (automatically keeping FP32 reductions in `ncclFloat` on pre-BF16 architectures such as Volta/Turing, CDNA1, and RDNA1/RDNA2 to avoid software BF16 overhead), and includes a built-in `N`-GPU direct peer-to-peer (`cudaMemcpyAsync` / `hipMemcpyPeerAsync` + event sync) AllReduce fallback with zero host-RAM bounce when NCCL/RCCL is not installed.
 
 ### 5. Bounded Host-RAM L2 KV-Cache & Recurrent Checkpoint Offloading (`OLLAMA_HOST_KV_CACHE_GB`)
@@ -69,17 +69,23 @@ Start building with open models. Access the latest releases locally or in the cl
 | `OLLAMA_SCHED_AGING_MS` | `20000` | Bounded anti-starvation aging deadline (ms) before queued requests for unloaded/parked models promote ahead of resident work. |
 | `LLAMA_ARG_FIT_TARGET` | `256` (when `OLLAMA_GPU_ONLY=true`) | Per-device free-VRAM safety margin in MiB preserved by `llama-server --fit`. |
 | `GGML_HIP_VMM` | auto (`1` discrete CDNA/RDNA1–3, `0` RDNA4/APU) | Runtime override (`0` or `1`) for HIP Virtual Memory Management (`ggml_cuda_pool_vmm`). |
-| `OLLAMA_MAX_REPLICAS_PER_MODEL` | `0` (auto) | Maximum elastic GPU replicas per loaded model across available GPUs. |
+| `OLLAMA_KV_CACHE_TYPE` | auto (GGUF precision match) | When unset with FlashAttention active, uses `f16` for 16/32-bit models and `q8_0` for `<= 8-bit` quantized models; set explicitly (`f16`, `q8_0`, `q4_0`) to override. |
+| `OLLAMA_CONTEXT_LENGTH` | auto (`n_ctx_train` on VMM GPUs) | Virtual context cap; when unset on VMM GPUs, expands automatically up to the model's `n_ctx_train` bounded by total GPU VRAM while mapping `2 MiB` physical slabs on demand. |
+| `OLLAMA_NUM_PARALLEL` | auto (up to `256` on VMM GPUs) | Virtual parallel slot cap; when unset on VMM GPUs, scales up to `256` slots (`LLAMA_MAX_SEQ`) gated dynamically at runtime by live physical GPU VRAM headroom. |
+| `OLLAMA_MAX_LOADED_MODELS` | `0` (uncapped on VMM GPUs) | Co-resident model limit; uncapped by count on VMM GPUs (bounded dynamically by 5-tier physical VRAM reclamation). |
+| `OLLAMA_MAX_REPLICAS_PER_MODEL` | `0` (auto) | Maximum elastic GPU replicas per loaded model across disjoint GPUs. |
 | `OLLAMA_KV_VRAM_BUDGET` | `""` (auto) | Per-runner GPU KV pool budget as explicit size (`12GiB`, `8192MiB`) or free-VRAM fraction (`0.85`). |
-| `OLLAMA_SPLIT_MODE` | `auto` | Multi-GPU execution mode: `auto` (prefer TP, fallback layer), `tp` (Tensor Parallel), or `layer`. |
-| `OLLAMA_HOST_KV_CACHE_GB` | `0` (disabled) | Bounded Host-RAM L2 KV & recurrent checkpoint cache budget in GiB (e.g. `32`). |
+| `OLLAMA_SPLIT_MODE` | `auto` | Multi-GPU execution mode: `auto` (single-GPU `< X`, prefer `TP` `>= X`, fallback `layer`), `tp`, or `layer`. |
+| `OLLAMA_TENSOR_SPLIT` | `""` (auto equal / VRAM-proportional) | Optional comma-separated per-GPU split weights (e.g. `2,1` or `3,1`) for heterogeneous GPUs. |
+| `OLLAMA_TP_THRESHOLD_GB` | auto (from layer count & interconnect) | Optional model weight threshold override (GiB) above which `OLLAMA_SPLIT_MODE=auto` shards across multiple GPUs. |
+| `OLLAMA_HOST_KV_CACHE_GB` | `0` (disabled) | Bounded Host-RAM L2 KV & recurrent checkpoint cache budget in GiB (e.g. `32`; demand-allocated per `.l2kv` block with LRU eviction). |
 | `OLLAMA_HOST_KV_CACHE_DIR` | auto (`/dev/shm` or `$TMPDIR`) | Optional directory override for Host-RAM L2 block files. |
 | `LLAMA_KV_MAX_CKPT_MB` | auto (~10% host RAM, <=4 ckpts) | Optional override (MiB) for in-RAM Radix hybrid recurrent checkpoint budget. |
 | `LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT` | `1024` | Coarse token spacing (min `512`, `0` disables mid-prefill checkpoints) for periodic Radix recurrent/MTP prefill snapshots. |
 | `OLLAMA_DEBUG` | `false` | Enable debug logging and verbose `llama-server --log-verbosity 4` trace output. |
 | `X-Ollama-Priority` (HTTP header) | `normal` | Request scheduling priority on `/api/chat` & `/api/generate`: `high`, `normal`, or `low`. |
 | `Idempotency-Key` / `X-Stainless-Retry-Count` / `X-Retry-Count` | optional | Explicit retry headers used with `RemoteIP` + payload digest to supersede stale queued retry attempts. |
-| `GET` / `POST /api/admin/config` | localhost only | Inspect or hot-update `gpu_only`, `max_replicas_per_model`, `kv_vram_budget`, `split_mode`, `host_kv_cache_gb`. |
+| `GET` / `POST /api/admin/config` | localhost only | Inspect or hot-update `gpu_only`, `max_replicas_per_model`, `kv_vram_budget`, `split_mode`, `tensor_split`, `tp_threshold_gb`, `host_kv_cache_gb`, `aging_deadline_ms`. |
 
 ---
 

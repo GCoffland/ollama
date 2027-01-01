@@ -414,13 +414,18 @@ OLLAMA_MODELS=/var/lib/ollama/models
 
 # --- Fork Serving, KV Cache & Multi-GPU Features ---
 OLLAMA_FLASH_ATTENTION=1
-OLLAMA_KV_CACHE_TYPE=q8_0
+# Auto-matches GGUF model weight precision when unset (f16 for 16/32-bit models, q8_0 for <=8-bit quantized models):
+# OLLAMA_KV_CACHE_TYPE=q8_0
 OLLAMA_GPU_ONLY=false
 OLLAMA_SPLIT_MODE=auto
+# OLLAMA_TENSOR_SPLIT=2,1
+# OLLAMA_TP_THRESHOLD_GB=
 # OLLAMA_MAX_REPLICAS_PER_MODEL=0
 # OLLAMA_KV_VRAM_BUDGET=0.85
 # OLLAMA_HOST_KV_CACHE_GB=0
+# Auto-expands virtual context up to GGUF n_ctx_train on VMM GPUs when unset:
 # OLLAMA_CONTEXT_LENGTH=32768
+# Auto-scales up to 256 virtual slots with live HBM2 admission on VMM GPUs when unset:
 # OLLAMA_NUM_PARALLEL=4
 # OLLAMA_KEEP_ALIVE=30m
 

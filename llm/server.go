@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/ml"
@@ -87,6 +86,7 @@ type LlamaServerConfig struct {
 	FitMinCtx            int
 	FitMinSlots          int
 	SplitMode            string
+	TensorSplit          string
 	KVVRAMBudget         string
 	KVPoolTokens         int
 	HostKVCacheBytes     uint64
@@ -227,7 +227,7 @@ func NewLlamaServer(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath st
 		opts.NumCtx = int(trainCtx)
 	}
 
-	kvct := strings.ToLower(envconfig.KvCacheType())
+	kvct := EffectiveKVCacheType(f, LlamaServerFlashAttention(gpus))
 	return NewLlamaServerRunner(gpus, modelPath, f, adapters, projectors, opts, numParallel, kvct, config)
 }
 

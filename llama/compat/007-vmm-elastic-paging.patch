@@ -29,6 +29,131 @@ index 16f038416..0cf6211cb 100644
      ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
      bool no_mmproj = false;                     // explicitly disable multimodal model
      std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
+diff --git a/common/fit.cpp b/common/fit.cpp
+index e75f1dd2c..17bd9dd12 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -1046,7 +1046,7 @@ enum common_params_fit_status common_fit_params_gpu_only(
+         return m;
+     };
+ 
+-    auto measure_state = [&](uint32_t try_ctx, uint32_t try_slots, dmds_t & out_dmds, int64_t & out_min_surplus) -> bool {
++    auto measure_raw = [&](uint32_t try_ctx, uint32_t try_slots, dmds_t & out_dmds) {
+         cparams->n_ctx     = try_ctx;
+         cparams->n_seq_max = try_slots;
+         devs.clear();
+@@ -1062,7 +1062,7 @@ enum common_params_fit_status common_fit_params_gpu_only(
+             try {
+                 dmds_t dmds_e = common_get_device_memory_data_impl(
+                     extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_e, nsk_e, nct_e, nex_e, log_level);
+-                for (size_t je = 0; je < devs_extra.size(); ++je) {
++                for (size_t je = 0; je < devs_extra.size() && je < dmds_e.size(); ++je) {
+                     for (size_t id = 0; id < devs.size(); ++id) {
+                         if (devs_extra[je] == devs[id]) {
+                             if (!extra->shares_model) {
+@@ -1078,14 +1078,72 @@ enum common_params_fit_status common_fit_params_gpu_only(
+                 LOG_WRN("%s: failed to measure speculative/extra context memory, continuing with main model: %s\n", __func__, e.what());
+             }
+         }
++    };
++
++    auto is_all_vmm_kv = [&]() -> bool {
++        if (!cparams->kv_unified || cparams->flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED || devs.empty()) {
++            return false;
++        }
++        for (size_t id = 0; id < devs.size(); ++id) {
++            if (ggml_backend_dev_vmm_buffer_type(devs[id], GGML_VMM_BUFFER_USAGE_KV) == nullptr) {
++                return false;
++            }
++        }
++        return true;
++    };
++
++    auto dev_virtual_cap = [&](size_t id, const llama_device_memory_data & dmd, bool all_vmm_kv) -> int64_t {
++        const int64_t free_b  = static_cast<int64_t>(dmd.free);
++        const int64_t total_b = static_cast<int64_t>(dmd.total);
++        if (all_vmm_kv && total_b > free_b + 64LL * 1024LL * 1024LL) {
++            const char * dname = ggml_backend_dev_name(devs[id]);
++            const std::string dn = dname != nullptr ? dname : "";
++            const bool is_rocm = dn.rfind("ROCm", 0) == 0 || dn.rfind("HIP", 0) == 0;
++            const int64_t drv_reserve = (is_rocm ? 192LL : 457LL) * 1024LL * 1024LL;
++            return std::max<int64_t>(free_b, total_b - drv_reserve);
++        }
++        return free_b;
++    };
++
++    auto measure_state = [&](uint32_t try_ctx, uint32_t try_slots, dmds_t & out_dmds, int64_t & out_min_surplus) -> bool {
++        measure_raw(try_ctx, try_slots, out_dmds);
++
++        const bool all_vmm_kv = is_all_vmm_kv();
+ 
+         out_min_surplus = INT64_MAX;
++        bool need_vmm_boot_check = false;
+         for (size_t id = 0; id < devs.size(); ++id) {
+             const int64_t free_b   = static_cast<int64_t>(out_dmds[id].free);
+             const int64_t used_b   = static_cast<int64_t>(out_dmds[id].mb.total());
+             const int64_t margin_b = dev_margin(id);
+-            const int64_t surplus  = free_b - used_b - margin_b;
+-            out_min_surplus = std::min(out_min_surplus, surplus);
++            const int64_t free_surplus = free_b - used_b - margin_b;
++            const int64_t cap_b = dev_virtual_cap(id, out_dmds[id], all_vmm_kv);
++            if (cap_b > free_b && free_surplus < 0) {
++                // Co-resident runner(s) currently occupy part of device VRAM: cap virtual pool against
++                // device total capacity while checking physical VMM boot working set against live free VRAM.
++                const int64_t virtual_surplus = cap_b - used_b - margin_b;
++                out_min_surplus = std::min(out_min_surplus, virtual_surplus);
++                need_vmm_boot_check = true;
++            } else {
++                out_min_surplus = std::min(out_min_surplus, free_surplus);
++            }
++        }
++        if (out_min_surplus >= 0 && need_vmm_boot_check) {
++            dmds_t dmds_boot;
++            const std::vector<ggml_backend_dev_t> saved_devs = devs;
++            measure_raw(std::min<uint32_t>(try_ctx, 2048u), 1u, dmds_boot);
++            cparams->n_ctx     = try_ctx;
++            cparams->n_seq_max = try_slots;
++            if (extra != nullptr && extra->cparams != nullptr) {
++                extra->cparams->n_ctx     = try_ctx;
++                extra->cparams->n_seq_max = try_slots;
++            }
++            devs = saved_devs;
++            for (size_t id = 0; id < devs.size() && id < dmds_boot.size(); ++id) {
++                const int64_t boot_surplus = static_cast<int64_t>(dmds_boot[id].free) -
++                                             static_cast<int64_t>(dmds_boot[id].mb.total()) - dev_margin(id);
++                out_min_surplus = std::min(out_min_surplus, boot_surplus);
++            }
+         }
+         return out_min_surplus >= 0;
+     };
+@@ -1157,11 +1215,12 @@ enum common_params_fit_status common_fit_params_gpu_only(
+                 if (fits_low_slots) {
+                     uint32_t cand_slots = cur_slots - 1;
+                     const uint64_t slot_span = cur_slots - eff_min_slots;
++                    const bool vmm_kv = is_all_vmm_kv();
+                     for (size_t id = 0; id < devs.size(); ++id) {
+                         const int64_t used_hi  = static_cast<int64_t>(dmds_cur[id].mb.total());
+                         const int64_t used_lo  = static_cast<int64_t>(dmds_low_slots[id].mb.total());
+                         const int64_t margin_b = dev_margin(id);
+-                        const int64_t avail_hi = static_cast<int64_t>(dmds_low_slots[id].free) - margin_b - used_lo;
++                        const int64_t avail_hi = dev_virtual_cap(id, dmds_low_slots[id], vmm_kv) - margin_b - used_lo;
+                         if (used_hi > used_lo && avail_hi >= 0) {
+                             const uint32_t dev_slots = eff_min_slots + static_cast<uint32_t>(
+                                 std::min<uint64_t>(slot_span - 1,
+@@ -1198,11 +1257,12 @@ enum common_params_fit_status common_fit_params_gpu_only(
+             }
+ 
+             uint32_t cand_ctx = cur_ctx;
++            const bool vmm_kv = is_all_vmm_kv();
+             for (size_t id = 0; id < devs.size(); ++id) {
+                 const int64_t used_hi  = static_cast<int64_t>(dmds_cur[id].mb.total());
+                 const int64_t used_lo  = static_cast<int64_t>(dmds_min[id].mb.total());
+                 const int64_t margin_b = dev_margin(id);
+-                const int64_t avail_hi = static_cast<int64_t>(dmds_min[id].free) - margin_b - used_lo;
++                const int64_t avail_hi = dev_virtual_cap(id, dmds_min[id], vmm_kv) - margin_b - used_lo;
+                 if (used_hi > used_lo && avail_hi >= 0) {
+                     const uint64_t span = cur_ctx - eff_min_ctx;
+                     const uint32_t dev_ctx = eff_min_ctx + static_cast<uint32_t>(
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
 index 764c9b14c..195c8bdde 100644
 --- a/ggml/include/ggml-backend.h
@@ -265,7 +390,7 @@ index 560dc94d6..23e785b23 100644
 +    return false;
 +}
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 7a8be90d0..e2cf53478 100644
+index 7a8be90d0..b38d328e6 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -911,8 +911,29 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
@@ -298,7 +423,7 @@ index 7a8be90d0..e2cf53478 100644
      // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
      if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
          next_graph_eviction_time = time_now + 10'000'000;
-@@ -1060,17 +1081,398 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1060,17 +1081,403 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
  
  // cuda buffer
  
@@ -399,7 +524,12 @@ index 7a8be90d0..e2cf53478 100644
 +            CUmemGenericAllocationHandle handle;
 +            CUresult err = cuMemCreate(&handle, granularity, &prop, 0);
 +            if ((int)err != 0) {
-+                GGML_LOG_ERROR("%s: cuMemCreate(%zu) failed on device %d\n", __func__, granularity, device);
++                (void)cudaGetLastError();
++                if (any_mapped) {
++                    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++                    ggml_cuda_vmm_bump_graph_epoch(device);
++                }
++                GGML_LOG_ERROR("%s: cuMemCreate(%zu) failed on device %d (err=%d)\n", __func__, granularity, device, (int)err);
 +                return false;
 +            }
 +            CUdeviceptr chunk_ptr = (CUdeviceptr)((char *)vmm_base + c * granularity);
@@ -697,7 +827,7 @@ index 7a8be90d0..e2cf53478 100644
          CUDA_CHECK(cudaFree(dev_ptr));
      }
  };
-@@ -1103,6 +1505,13 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+@@ -1103,6 +1510,13 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
          const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
  
          if (padded_size > original_size) {
@@ -711,7 +841,7 @@ index 7a8be90d0..e2cf53478 100644
              ggml_cuda_set_device(ctx->device);
              CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
              CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
-@@ -1113,6 +1522,11 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+@@ -1113,6 +1527,11 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
  
  static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -723,7 +853,7 @@ index 7a8be90d0..e2cf53478 100644
  
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
-@@ -1121,6 +1535,11 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+@@ -1121,6 +1540,11 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
  
  static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -735,7 +865,7 @@ index 7a8be90d0..e2cf53478 100644
  
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
-@@ -1129,6 +1548,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+@@ -1129,6 +1553,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
  
  static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -746,7 +876,7 @@ index 7a8be90d0..e2cf53478 100644
  
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
-@@ -1138,6 +1561,13 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+@@ -1138,6 +1566,13 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
  static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
          size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -760,7 +890,7 @@ index 7a8be90d0..e2cf53478 100644
  
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -1148,6 +1578,13 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+@@ -1148,6 +1583,13 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
  static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
          size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -774,7 +904,7 @@ index 7a8be90d0..e2cf53478 100644
  
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -1157,6 +1594,18 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
+@@ -1157,6 +1599,18 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
  
  static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -793,7 +923,7 @@ index 7a8be90d0..e2cf53478 100644
  
      ggml_cuda_set_device(ctx->device);
  
-@@ -1281,6 +1730,26 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+@@ -1281,6 +1735,26 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
  static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
  
@@ -820,7 +950,7 @@ index 7a8be90d0..e2cf53478 100644
      ggml_cuda_set_device(ctx->device);
      CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
-@@ -1315,7 +1784,16 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
+@@ -1315,7 +1789,16 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
      return ctx->name.c_str();
  }
  
@@ -837,7 +967,7 @@ index 7a8be90d0..e2cf53478 100644
      return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
  }
  
-@@ -1400,6 +1878,191 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -1400,6 +1883,191 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
      return &ggml_backend_cuda_buffer_types[device];
  }
  
@@ -1029,7 +1159,7 @@ index 7a8be90d0..e2cf53478 100644
  // Communication context for multi-GPU AllReduce during tensor parallelism.
  //
  // Created once per meta backend instance.  Resources for the selected mode
-@@ -5851,6 +6514,11 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -5851,6 +6519,11 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
                      /* .reg     = */ &reg,
                      /* .context = */ dev_ctx
                  };
@@ -1042,10 +1172,92 @@ index 7a8be90d0..e2cf53478 100644
              }
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 666a67a5a..b943f70ad 100644
+index 666a67a5a..9590b4ae6 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1946,6 +1946,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+@@ -549,9 +549,10 @@ llama_context::llama_context(
+ 
+         llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
+ 
+-        // graph outputs buffer
++        // graph outputs buffer (grows dynamically in decode()/encode() via output_reserve() if >8 sequences emit simultaneously)
+         {
+-            if (output_reserve(params.n_seq_max) < params.n_seq_max) {
++            const uint32_t n_init_out = std::max<uint32_t>(1u, std::min<uint32_t>(params.n_seq_max, std::min<uint32_t>(8u, cparams.n_outputs_max)));
++            if (output_reserve(n_init_out) < n_init_out) {
+                 throw std::runtime_error("failed to reserve initial output buffer");
+             }
+ 
+@@ -882,11 +883,16 @@ void llama_context::sched_reserve() {
+     int n_inputs_tg        = -1;
+     int n_input_tensors_tg = -1;
+ 
+-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
++    const uint32_t n_reserve_seqs = std::max<uint32_t>(1u, std::min<uint32_t>(n_seqs, std::min<uint32_t>(8u, n_tokens)));
++    uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
++    if (!cparams.embeddings && n_seqs > 8u) {
++        const uint32_t capped_out = std::max<uint32_t>(1u, std::min<uint32_t>(n_tokens, std::max<uint32_t>(n_reserve_seqs, n_reserve_seqs * std::max<uint32_t>(1u, cparams.n_outputs_max_per_seq))));
++        n_outputs_pp = std::min(n_outputs_pp, capped_out);
++    }
+ 
+     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+     {
+-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
++        auto * gf = graph_reserve(n_tokens, n_reserve_seqs, n_outputs_pp, mctx.get(),
+                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+         if (!gf) {
+             if (cparams.pipeline_parallel) {
+@@ -897,7 +903,7 @@ void llama_context::sched_reserve() {
+                     /*.parallel   =*/ false,
+                     /*.op_offload =*/ cparams.op_offload,
+                 });
+-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
++                gf = graph_reserve(n_tokens, n_reserve_seqs, n_outputs_pp, mctx.get());
+             }
+             if (!gf) {
+                 throw std::runtime_error("failed to allocate compute pp buffers");
+@@ -918,7 +924,8 @@ void llama_context::sched_reserve() {
+         n_splits_tg = n_splits_pp;
+         n_nodes_tg  = n_nodes_pp;
+     } else {
+-        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
++        const uint32_t n_tg_out = std::min<uint32_t>(n_reserve_seqs, cparams.n_outputs_max);
++        auto * gf = graph_reserve(n_reserve_seqs, n_reserve_seqs, n_tg_out, mctx.get(), model.no_alloc());
+         if (!gf) {
+             throw std::runtime_error("failed to allocate compute tg buffers");
+         }
+@@ -940,10 +947,10 @@ void llama_context::sched_reserve() {
+                 // [TAG_RESERVE_DIAG_DECAY]
+                 // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
+                 // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
+-                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
++                gf = graph_reserve(n_tokens, 1,              n_outputs_pp, mctx.get(), model.no_alloc());
+                 break;
+             default:
+-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
++                gf = graph_reserve(n_tokens, n_reserve_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+         };
+ 
+         if (!gf) {
+@@ -1111,10 +1118,15 @@ bool llama_context::memory_update(bool optimize) {
+ 
+         const uint32_t n_seqs = cparams.n_seq_max;
+         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
++        const uint32_t n_reserve_seqs = std::max<uint32_t>(1u, std::min<uint32_t>(n_seqs, std::min<uint32_t>(8u, n_tokens)));
+ 
+-        const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
++        uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
++        if (!cparams.embeddings && n_seqs > 8u) {
++            const uint32_t capped_out = std::max<uint32_t>(1u, std::min<uint32_t>(n_tokens, std::max<uint32_t>(n_reserve_seqs, n_reserve_seqs * std::max<uint32_t>(1u, cparams.n_outputs_max_per_seq))));
++            n_outputs_max = std::min(n_outputs_max, capped_out);
++        }
+ 
+-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
++        auto * gf = graph_reserve(n_tokens, n_reserve_seqs, n_outputs_max, mctx.get());
+         if (!gf) {
+             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
+         }
+@@ -1946,6 +1958,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
          LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
          return -1;
      }
@@ -1053,7 +1265,7 @@ index 666a67a5a..b943f70ad 100644
  
      const auto & hparams = model.hparams;
  
-@@ -2214,6 +2215,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2214,6 +2227,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
          return -1;
      }
@@ -1061,7 +1273,25 @@ index 666a67a5a..b943f70ad 100644
  
      if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
          LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
-@@ -5740,6 +5742,37 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -2711,7 +2725,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     const auto & hparams = model.hparams;
+     const auto & vocab   = model.vocab;
+ 
+-    const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
++    const int64_t min_seq_out   = std::max<int64_t>(1, std::min<int64_t>((int64_t) n_seq_max(), std::min<int64_t>(8, (int64_t) cparams.n_outputs_max)));
++    const int64_t n_outputs_max = std::max<int64_t>((int64_t) n_outputs, min_seq_out);
+ 
+     const auto n_batch    = cparams.n_batch;
+     const auto n_vocab    = vocab.n_tokens();
+@@ -5399,6 +5414,7 @@ uint32_t llama_kv_radix_match_and_attach_ext(
+     }
+ 
+     uint32_t l2_restored_tokens = 0;
++    kv->refresh_vmm_page_pool_budget();
+     const uint32_t matched = kv->get_page_pool()->radix_match_and_attach(
+         kv->get_cells_mut(seq_id),
+         seq_id,
+@@ -5740,6 +5756,37 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
      return ctx->memory_breakdown();
  }
  
@@ -1140,7 +1370,7 @@ index d9cd4f936..927fee4ab 100644
 +LLAMA_API llama_vram_context_stats llama_context_vram_get_stats   (const struct llama_context * ctx);
 +LLAMA_API void                     llama_context_vram_trim        (      struct llama_context * ctx, bool trim_kv, bool trim_rs, size_t * out_freed_kv, size_t * out_freed_rs);
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index f8c6afc5b..116f049f1 100644
+index f8c6afc5b..161f0135d 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -227,6 +227,12 @@ llama_kv_cache::llama_kv_cache(
@@ -1167,7 +1397,15 @@ index f8c6afc5b..116f049f1 100644
      {
          const size_t memory_size_k = size_k_bytes();
          const size_t memory_size_v = size_v_bytes();
-@@ -1369,6 +1379,18 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1120,6 +1130,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+     uint32_t n_seqs   = 1;
+ 
+     if (page_pool && n_stream == 1) {
++        refresh_vmm_page_pool_budget();
+         slot_info res = {
+             /*.s0   =*/ 0,
+             /*.s1   =*/ 0,
+@@ -1369,6 +1380,18 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
          head = sinfo.idxs[s].back() + 1;
      }
  
@@ -1186,10 +1424,148 @@ index f8c6afc5b..116f049f1 100644
      if (page_pool && n_stream == 1) {
          page_pool->on_apply_ubatch(v_cells[0], sinfo.idxs[0], ubatch);
      }
-@@ -3629,11 +3651,96 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+@@ -1562,6 +1585,9 @@ bool llama_kv_cache::dma_write_page_rank(uint32_t page_id, uint32_t tp_rank, con
+     if (!pinned_src || len < needed) {
+         return false;
+     }
++    if (!ensure_kv_tokens_mapped((page_id + 1u) * LLAMA_KV_PAGE_SIZE)) {
++        return false;
++    }
+ 
+     const uint8_t * cur = reinterpret_cast<const uint8_t *>(pinned_src);
+     const size_t cell_start = (size_t) page_id * LLAMA_KV_PAGE_SIZE;
+@@ -1753,10 +1779,15 @@ bool llama_kv_cache::dma_write_pages_rank(
+     }
+ 
+     const uint32_t total_pages = page_pool->get_total_pages();
++    uint32_t max_page_id = 0;
+     for (size_t i = 0; i < n_batch; ++i) {
+         if (page_ids[i] >= total_pages || !page_srcs[i]) {
+             return false;
+         }
++        max_page_id = std::max(max_page_id, page_ids[i]);
++    }
++    if (!ensure_kv_tokens_mapped((max_page_id + 1u) * LLAMA_KV_PAGE_SIZE)) {
++        return false;
+     }
+ 
+     const size_t max_run_pages = std::max<size_t>(1, staging_cap / max_layer_chunk);
+@@ -3629,11 +3660,208 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
  // llama_kv_cache_context
  //
  
++void llama_kv_cache::refresh_vmm_page_pool_budget() const {
++    if (!page_pool) {
++        return;
++    }
++    if (!vmm_demand_paged || vmm_mapped_tokens == 0) {
++        page_pool->set_vmm_allocation_budget(0, false);
++        return;
++    }
++    const uint32_t cap_sz = get_size();
++    if (vmm_mapped_tokens >= cap_sz) {
++        page_pool->set_vmm_allocation_budget(0, false);
++        return;
++    }
++
++    constexpr size_t VMM_SLAB = 2ULL * 1024ULL * 1024ULL;
++    constexpr size_t RECYCLE_MARGIN = 128ULL * 1024ULL * 1024ULL;
++    constexpr size_t HARD_CAP_MARGIN = 8ULL * 1024ULL * 1024ULL;
++
++    struct dev_budget {
++        ggml_backend_dev_t dev = nullptr;
++        size_t free_bytes      = 0;
++        size_t next_step_bytes = 0;
++        size_t bytes_per_256   = 0;
++    };
++    std::vector<dev_budget> dbs;
++    const uint32_t next_toks = std::min<uint32_t>(cap_sz, vmm_mapped_tokens + 256u);
++
++    auto add_tensor = [&](ggml_tensor * t) {
++        if (!t || !t->buffer || !ggml_backend_buffer_is_vmm(t->buffer)) {
++            return;
++        }
++        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
++        ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
++        if (!dev) {
++            return;
++        }
++        dev_budget * entry = nullptr;
++        for (auto & d : dbs) {
++            if (d.dev == dev) {
++                entry = &d;
++                break;
++            }
++        }
++        if (!entry) {
++            size_t dfree = 0, dtotal = 0;
++            ggml_backend_dev_memory(dev, &dfree, &dtotal);
++            dbs.push_back({ dev, dfree, 0, 0 });
++            entry = &dbs.back();
++        }
++        const size_t cur_b  = std::min<size_t>(ggml_nbytes(t), (size_t) vmm_mapped_tokens * t->nb[1]);
++        const size_t next_b = std::min<size_t>(ggml_nbytes(t), (size_t) next_toks * t->nb[1]);
++        const size_t cur_slabs  = (cur_b  + VMM_SLAB - 1) / VMM_SLAB;
++        const size_t next_slabs = (next_b + VMM_SLAB - 1) / VMM_SLAB;
++        if (next_slabs > cur_slabs) {
++            entry->next_step_bytes += (next_slabs - cur_slabs) * VMM_SLAB;
++        }
++        entry->bytes_per_256 += (size_t) 256u * t->nb[1];
++    };
++
++    for (const auto & layer : layers) {
++        for (ggml_tensor * t : { layer.k, layer.v }) {
++            if (!t) {
++                continue;
++            }
++            const uint32_t ns = ggml_backend_meta_tensor_n_shards(t);
++            if (ns > 0) {
++                for (uint32_t r = 0; r < ns; ++r) {
++                    add_tensor(ggml_backend_meta_tensor_shard(t, r));
++                }
++            } else {
++                add_tensor(t);
++            }
++        }
++    }
++
++    if (dbs.empty()) {
++        page_pool->set_vmm_allocation_budget(0, false);
++        return;
++    }
++
++    const uint32_t mapped_pages = vmm_mapped_tokens / LLAMA_KV_PAGE_SIZE;
++    uint32_t min_affordable_pages = page_pool->get_total_pages();
++    bool any_tight = false;
++    bool any_hard  = false;
++
++    for (const auto & d : dbs) {
++        const size_t step_need = std::max<size_t>(d.next_step_bytes, VMM_SLAB);
++        if (d.free_bytes < step_need + HARD_CAP_MARGIN) {
++            any_tight = true;
++            any_hard  = true;
++            min_affordable_pages = std::min(min_affordable_pages, mapped_pages);
++        } else if (d.free_bytes < step_need + RECYCLE_MARGIN) {
++            any_tight = true;
++            min_affordable_pages = std::min(min_affordable_pages, mapped_pages);
++        } else if (d.bytes_per_256 > 0) {
++            const size_t usable_extra = d.free_bytes - RECYCLE_MARGIN;
++            const uint64_t extra_steps = usable_extra / std::max<size_t>(d.bytes_per_256, VMM_SLAB);
++            if (extra_steps < (uint64_t) ((cap_sz - vmm_mapped_tokens + 255u) / 256u)) {
++                any_tight = true;
++                const uint32_t extra_pages = (uint32_t) std::min<uint64_t>(extra_steps * (256u / LLAMA_KV_PAGE_SIZE), page_pool->get_total_pages() - mapped_pages);
++                min_affordable_pages = std::min(min_affordable_pages, mapped_pages + extra_pages);
++            }
++        }
++    }
++
++    if (!any_tight) {
++        page_pool->set_vmm_allocation_budget(0, false);
++    } else {
++        page_pool->set_vmm_allocation_budget(std::max<uint32_t>(1u, min_affordable_pages), any_hard);
++    }
++}
++
 +bool llama_kv_cache::ensure_kv_tokens_mapped(uint32_t n_tokens_needed) {
 +    if (!vmm_demand_paged) {
 +        return true;
@@ -1284,7 +1660,7 @@ index f8c6afc5b..116f049f1 100644
  
      // worst case for graph reservation, only a unified cache splits into per-sequence lists
      n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
-@@ -3692,6 +3799,9 @@ bool llama_kv_cache_context::apply() {
+@@ -3692,6 +3920,9 @@ bool llama_kv_cache_context::apply() {
      kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
      n_kv      = kv->get_n_kv(sinfos[i_cur]);
      n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
@@ -1295,10 +1671,10 @@ index f8c6afc5b..116f049f1 100644
      return true;
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 4b6e26310..8c428314c 100644
+index 4b6e26310..3b91d70a1 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -157,6 +157,11 @@ public:
+@@ -157,6 +157,12 @@ public:
      const llama_kv_cache * get_paged_kv_cache() const override;
      bool                   has_partial_state()  const override { return swa_type != LLAMA_SWA_TYPE_NONE; }
  
@@ -1306,11 +1682,12 @@ index 4b6e26310..8c428314c 100644
 +    void vmm_trim(bool trim_kv, bool trim_rs, size_t & freed_kv, size_t & freed_rs) override;
 +    bool is_vmm_demand_paged() const { return vmm_demand_paged; }
 +    bool ensure_kv_tokens_mapped(uint32_t n_tokens_needed);
++    void refresh_vmm_page_pool_budget() const;
 +
      //
      // llama_kv_cache specific API
      //
-@@ -416,6 +421,9 @@ private:
+@@ -416,6 +422,9 @@ private:
      bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
  
      void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
@@ -1321,10 +1698,26 @@ index 4b6e26310..8c428314c 100644
  
  class llama_kv_cache_context : public llama_memory_context_i {
 diff --git a/src/llama-kv-page-pool.h b/src/llama-kv-page-pool.h
-index e61d28e1a..65e9f8723 100644
+index e61d28e1a..43c335eac 100644
 --- a/src/llama-kv-page-pool.h
 +++ b/src/llama-kv-page-pool.h
-@@ -449,7 +449,7 @@ public:
+@@ -141,6 +141,15 @@ public:
+     uint32_t get_page_size()   const { return LLAMA_KV_PAGE_SIZE; }
+     uint32_t get_total_pages() const { return n_pages; }
+ 
++    // Configure dynamic VMM physical-slab ceiling: when max_affordable_pages > 0, alloc_phys_page_locked()
++    // recycles unpinned LRU Radix cache pages inside [0 .. max_affordable_pages) rather than popping
++    // unmapped high virtual pages >= max_affordable_pages when live GPU physical HBM2 is tight.
++    void set_vmm_allocation_budget(uint32_t max_affordable_pages, bool hard_cap) {
++        std::lock_guard<std::mutex> lock(mu);
++        vmm_max_affordable_pages = max_affordable_pages;
++        vmm_hard_cap             = hard_cap;
++    }
++
+     void reset() {
+         std::lock_guard<std::mutex> lock(mu);
+ 
+@@ -449,7 +458,7 @@ public:
                      }
                      if (dup_pg.active_seq_refs == 0 && !dup_pg.in_radix) {
                          dup_pg = kv_phys_page{};
@@ -1333,7 +1726,36 @@ index e61d28e1a..65e9f8723 100644
                      }
                  }
  
-@@ -771,7 +771,7 @@ public:
+@@ -714,14 +723,25 @@ public:
+             }
+ 
+             if (!cands.empty()) {
+-                // Bound L2 restore by available + unpinned-evictable GPU pages (leaving >=1 page for suffix evaluation).
++                // Bound L2 restore by physically affordable free pages + unpinned-evictable GPU pages (leaving >=1 page for suffix evaluation).
+                 uint32_t evictable_gpu_pages = 0;
+                 for (uint32_t p = 0; p < n_pages; ++p) {
+-                    if (pages[p].allocated && pages[p].in_radix && pages[p].active_seq_refs == 0) {
++                    if (pages[p].allocated && pages[p].in_radix && pages[p].active_seq_refs == 0 &&
++                        (vmm_max_affordable_pages == 0 || p < vmm_max_affordable_pages)) {
+                         evictable_gpu_pages++;
+                     }
+                 }
+-                const uint32_t total_avail = (uint32_t) free_list.size() + evictable_gpu_pages;
++                uint32_t usable_free_pages = (uint32_t) free_list.size();
++                if (vmm_max_affordable_pages > 0) {
++                    usable_free_pages = 0;
++                    for (auto it = free_list.rbegin(); it != free_list.rend(); ++it) {
++                        if (*it >= vmm_max_affordable_pages) {
++                            break;
++                        }
++                        usable_free_pages++;
++                    }
++                }
++                const uint32_t total_avail = usable_free_pages + evictable_gpu_pages;
+                 const size_t max_restorable = total_avail > 1 ? (size_t) (total_avail - 1) : 0;
+                 if (cands.size() > max_restorable) {
+                     cands.resize(max_restorable);
+@@ -771,7 +791,7 @@ public:
                          if ((require_partial_ckpt && !c.has_partial) || (require_aux_ckpt && !c.has_aux)) {
                              const uint32_t drop_p = items.back().dst_page_id;
                              pages[drop_p] = kv_phys_page{};
@@ -1342,7 +1764,7 @@ index e61d28e1a..65e9f8723 100644
                              items.pop_back();
                          } else {
                              break;
-@@ -781,11 +781,11 @@ public:
+@@ -781,11 +801,11 @@ public:
  
                  if (!items.empty()) {
                      const size_t n_ok = l2_restore_batch(items);
@@ -1356,7 +1778,7 @@ index e61d28e1a..65e9f8723 100644
                      }
  
                      for (size_t idx = 0; idx < n_ok; ++idx) {
-@@ -953,6 +953,30 @@ public:
+@@ -953,6 +973,30 @@ public:
          st.recurrent_checkpoints = recurrent_ckpt_count;
      }
  
@@ -1387,7 +1809,7 @@ index e61d28e1a..65e9f8723 100644
  private:
      static uint64_t hash_block(const llama_token * toks, uint64_t seed) {
          // 64-bit FNV-1a + SplitMix64 finalizer over 16 int32 token IDs + LoRA hash
-@@ -984,6 +1008,14 @@ private:
+@@ -984,6 +1028,14 @@ private:
          return snap;
      }
  
@@ -1402,7 +1824,7 @@ index e61d28e1a..65e9f8723 100644
      void remove_from_free_list_locked(uint32_t page_id) {
          for (auto it = free_list.rbegin(); it != free_list.rend(); ++it) {
              if (*it == page_id) {
-@@ -1066,7 +1098,7 @@ private:
+@@ -1066,7 +1118,7 @@ private:
                  }
                  if (pg.active_seq_refs == 0 && !pg.in_radix) {
                      pg = kv_phys_page{};
@@ -1411,6 +1833,46 @@ index e61d28e1a..65e9f8723 100644
                  }
              } else {
                  // If an exclusively-pinned Radix leaf page was partially truncated (max_p1 < 16),
+@@ -1269,18 +1321,35 @@ private:
+     }
+ 
+     int32_t alloc_phys_page_locked(llama_kv_cells & cells) {
+-        if (!free_list.empty()) {
++        if (!free_list.empty() && (vmm_max_affordable_pages == 0 || free_list.back() < vmm_max_affordable_pages)) {
+             const uint32_t p = free_list.back();
+             free_list.pop_back();
+             return (int32_t) p;
+         }
+-        return evict_one_lru_radix_leaf_locked(cells);
++        while (true) {
++            const int32_t reclaimed = evict_one_lru_radix_leaf_locked(cells);
++            if (reclaimed < 0) {
++                break;
++            }
++            if (vmm_max_affordable_pages == 0 || (uint32_t) reclaimed < vmm_max_affordable_pages) {
++                return reclaimed;
++            }
++            return_free_page_locked((uint32_t) reclaimed);
++        }
++        if (!free_list.empty() && (!vmm_hard_cap || free_list.back() < vmm_max_affordable_pages)) {
++            const uint32_t p = free_list.back();
++            free_list.pop_back();
++            return (int32_t) p;
++        }
++        return -1;
+     }
+ 
+     mutable std::mutex mu;
+ 
+-    uint32_t total_cells = 0;
+-    uint32_t n_pages     = 0;
++    uint32_t total_cells              = 0;
++    uint32_t n_pages                  = 0;
++    uint32_t vmm_max_affordable_pages = 0;
++    bool     vmm_hard_cap             = false;
+     size_t   max_partial_ckpt_bytes = 256ULL * 1024ULL * 1024ULL;
+ 
+     std::vector<kv_phys_page> pages;
 diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
 index b6ec4c361..144dd63ff 100644
 --- a/src/llama-memory-hybrid.h
@@ -1914,7 +2376,7 @@ index 09cae0ad8..1f97fe809 100644
  MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
      const char * mmproj_fname,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index f4d8113a4..a01d61fa6 100644
+index f4d8113a4..b7645dc5c 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -26,6 +26,7 @@
@@ -2316,7 +2778,7 @@ index f4d8113a4..a01d61fa6 100644
                                  uint32_t cand_gen_reserve = 0;
                                  if (task.need_sampling()) {
                                      const int32_t c_max_gen = std::max<int32_t>(0, slot->n_ctx - (int32_t) task.n_tokens());
-@@ -3514,8 +3729,46 @@ private:
+@@ -3514,14 +3729,107 @@ private:
                                      }
                                  }
  
@@ -2365,7 +2827,68 @@ index f4d8113a4..a01d61fa6 100644
                                  if (avail_pages < reserved_active_pages + needed_pages) {
                                      SRV_DBG("paged KV pool busy (avail_pages=%u < reserved_active=%u + needed=%u, pinned_cached=%u), defer task id=%d\n",
                                              avail_pages, reserved_active_pages, needed_pages, pinned_cached, id_task);
-@@ -3864,6 +4117,88 @@ private:
+                                     queue_tasks.defer(std::move(task));
+                                     break;
+                                 }
++
++                                // Physical HBM2 admission gate for activating additional concurrent slots (Decision Tree 4):
++                                // when >=1 slot is already running on a VMM GPU, verify free physical device memory covers
++                                // any newly needed recurrent RS slot slice + 192 MiB safety floor before admitting slot 2..N.
++                                llama_vram_context_stats vst = llama_context_vram_get_stats(ctx_tgt);
++                                if (vst.kv_vmm || vst.rs_virtual_bytes > 0) {
++                                    size_t extra_rs_need = 0;
++                                    if (vst.rs_virtual_bytes > 0 && !slots.empty()) {
++                                        const size_t per_rs_slot = vst.rs_virtual_bytes / slots.size();
++                                        const size_t need_rs_mapped = std::min<size_t>(vst.rs_virtual_bytes, (size_t)(n_active_slots + 1) * per_rs_slot);
++                                        if (need_rs_mapped > vst.rs_mapped_bytes) {
++                                            extra_rs_need = need_rs_mapped - vst.rs_mapped_bytes;
++                                        }
++                                    }
++                                    auto min_gpu_free_headroom = [&](size_t & out_floor) -> size_t {
++                                        size_t min_free = SIZE_MAX;
++                                        out_floor = 192ULL * 1024ULL * 1024ULL;
++                                        const size_t n_devs = ggml_backend_dev_count();
++                                        for (size_t di = 0; di < n_devs; ++di) {
++                                            ggml_backend_dev_t d = ggml_backend_dev_get(di);
++                                            if (!d || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++                                                continue;
++                                            }
++                                            size_t df = 0, dt = 0;
++                                            ggml_backend_dev_memory(d, &df, &dt);
++                                            if (dt > 0) {
++                                                const char * dname = ggml_backend_dev_name(d);
++                                                const std::string dn = dname != nullptr ? dname : "";
++                                                const bool is_rocm = dn.rfind("ROCm", 0) == 0 || dn.rfind("HIP", 0) == 0;
++                                                out_floor = std::max<size_t>(out_floor, (is_rocm ? 192ULL : 256ULL) * 1024ULL * 1024ULL);
++                                                min_free = std::min(min_free, df);
++                                            }
++                                        }
++                                        return min_free;
++                                    };
++                                    size_t slot_hbm_floor = 192ULL * 1024ULL * 1024ULL;
++                                    size_t min_free = min_gpu_free_headroom(slot_hbm_floor);
++                                    if (min_free != SIZE_MAX && min_free < extra_rs_need + slot_hbm_floor) {
++                                        for (auto & s_idle : slots) {
++                                            if (&s_idle != slot && !s_idle.is_processing() && s_idle.prompt.n_tokens() > 0) {
++                                                s_idle.prompt_clear();
++                                            }
++                                        }
++                                        size_t fkv = 0, frs = 0;
++                                        llama_context_vram_trim(ctx_tgt, true, true, &fkv, &frs);
++                                        min_free = min_gpu_free_headroom(slot_hbm_floor);
++                                        if (min_free != SIZE_MAX && min_free < extra_rs_need + slot_hbm_floor) {
++                                            SRV_DBG("physical GPU VRAM tight for concurrent slot %u (free=%.1f MiB < need=%.1f MiB), defer task id=%d\n",
++                                                    n_active_slots + 1, min_free / (1024.0 * 1024.0),
++                                                    (extra_rs_need + slot_hbm_floor) / (1024.0 * 1024.0), id_task);
++                                            queue_tasks.defer(std::move(task));
++                                            break;
++                                        }
++                                    }
++                                }
+                             }
+                         }
+                     }
+@@ -3864,6 +4172,88 @@ private:
                      res->id = task.id;
                      queue_results.send(std::move(res));
                  } break;
@@ -2454,7 +2977,7 @@ index f4d8113a4..a01d61fa6 100644
          }
  
          return true;
-@@ -4021,13 +4356,17 @@ private:
+@@ -4021,13 +4411,17 @@ private:
          // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
          {
              bool all_idle = true;
@@ -2475,7 +2998,7 @@ index f4d8113a4..a01d61fa6 100644
  
              if (all_idle) {
                  SRV_TRC("%s", "all slots are idle\n");
-@@ -4042,6 +4381,17 @@ private:
+@@ -4042,6 +4436,17 @@ private:
                  server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
                  task.id = queue_tasks.get_new_id();
                  queue_tasks.post(std::move(task));
@@ -2493,7 +3016,7 @@ index f4d8113a4..a01d61fa6 100644
              }
          }
  
-@@ -4570,7 +4920,7 @@ private:
+@@ -4570,7 +4975,7 @@ private:
                              // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
                              bool radix_attached = false;
                              if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
@@ -2502,7 +3025,7 @@ index f4d8113a4..a01d61fa6 100644
                                      int32_t max_radix_past = std::min<int32_t>(slot.task->n_tokens() - 1, (int32_t) leading_text_prefix_len(input_tokens));
                                      if (slot.task->n_tokens_shared > 0) {
                                          max_radix_past = std::min(max_radix_past, slot.task->n_tokens_shared);
-@@ -4582,8 +4932,32 @@ private:
+@@ -4582,8 +4987,32 @@ private:
                                          max_radix_past = std::min(max_radix_past, slot.alora_invocation_start - 1);
                                      }
                                      if (max_radix_past >= LLAMA_KV_PAGE_SIZE) {
@@ -2537,7 +3060,7 @@ index f4d8113a4..a01d61fa6 100644
                                      }
                                  }
  
-@@ -4753,8 +5127,32 @@ private:
+@@ -4753,8 +5182,32 @@ private:
                                  }
  
                                  if (reuse.n_past == 0 && !reuse.ckpt) {
@@ -2572,7 +3095,7 @@ index f4d8113a4..a01d61fa6 100644
                                  }
  
                                  pos_next = reuse.pos_next;
-@@ -4833,12 +5231,28 @@ private:
+@@ -4833,12 +5286,28 @@ private:
                      // If previous prefill iteration stopped cleanly on a strategic 16-token page boundary,
                      // commit decoded blocks into the in-VRAM GPU RadixTree ONLY (flush_l2 = false so prefill
                      // never stalls on PCIe D2H KV reads or Host-RAM /dev/shm writes; L2 flushes on slot release).
@@ -2603,7 +3126,7 @@ index f4d8113a4..a01d61fa6 100644
                      }
  
                      // shared prompt prefix: once it is processed, the children continue from it with their own prompt
-@@ -4961,15 +5375,7 @@ private:
+@@ -4961,15 +5430,7 @@ private:
                      const int32_t radix_pre_suffix_stop = (need_radix_ckpt && radix_user_stop == 0 && slot.task->n_tokens() >= 2 * LLAMA_KV_PAGE_SIZE + 16 && slot.task->n_tokens() <= 4096)
                          ? ((slot.task->n_tokens() - 28) / LLAMA_KV_PAGE_SIZE) * LLAMA_KV_PAGE_SIZE
                          : 0;
@@ -2620,7 +3143,7 @@ index f4d8113a4..a01d61fa6 100644
  
                      // add prompt tokens for processing in the current batch
                      while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
-@@ -5018,7 +5424,7 @@ private:
+@@ -5018,7 +5479,7 @@ private:
                                  const bool is_end_ckpt        = (cur_n == radix_align_stop);
                                  const bool is_user_ckpt       = (radix_user_stop > 0 && cur_n == radix_user_stop);
                                  const bool is_pre_suffix_ckpt = (radix_pre_suffix_stop > 0 && cur_n == radix_pre_suffix_stop);
@@ -2629,7 +3152,7 @@ index f4d8113a4..a01d61fa6 100644
                                  if (is_end_ckpt || is_user_ckpt || is_pre_suffix_ckpt || is_coarse_ckpt) {
                                      break;
                                  }
-@@ -5769,7 +6175,7 @@ server_context_meta server_context::get_meta() const {
+@@ -5769,7 +6230,7 @@ server_context_meta server_context::get_meta() const {
          /* model_tags              */ impl->model_tags,
          /* model_path              */ impl->params_base.model.path,
          /* model_output_modalities */ server_model_output_modalities(impl->model_tgt, impl->has_cap_chat(), impl->has_cap_tts()),
@@ -2638,7 +3161,7 @@ index f4d8113a4..a01d61fa6 100644
          /* has_inp_image           */ impl->chat_params.allow_image,
          /* has_inp_audio           */ impl->chat_params.allow_audio,
          /* has_inp_video           */ impl->chat_params.allow_video,
-@@ -5888,16 +6294,62 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5888,16 +6349,62 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
  
          // process prompt
          std::vector<server_tokens> inputs;
@@ -2705,7 +3228,7 @@ index f4d8113a4..a01d61fa6 100644
          }
  
          // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
-@@ -7227,6 +7679,62 @@ void server_routes::init_routes() {
+@@ -7227,6 +7734,62 @@ void server_routes::init_routes() {
          res->ok(result->to_json());
          return res;
      };
