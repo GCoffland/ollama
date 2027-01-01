@@ -375,6 +375,8 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	case runner = <-runnerCh:
 	case err = <-errCh:
 		return nil, nil, nil, err
+	case <-ctx.Done():
+		return nil, nil, nil, ctx.Err()
 	}
 
 	return runner.llama, m, &opts, nil
@@ -2608,6 +2610,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.Use(
 		cors.New(corsConfig),
 		allowedHostsMiddleware(s.addr),
+		requestOriginTagMiddleware(),
 	)
 
 	// General
@@ -2647,6 +2650,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 
 	// Inference
 	r.GET("/api/ps", s.PsHandler)
+	r.GET("/api/queue", s.QueueHandler)
 	r.GET("/api/admin/config", s.GetAdminConfigHandler)
 	r.POST("/api/admin/config", s.UpdateAdminConfigHandler)
 	r.POST("/api/generate", s.withInferenceRequestLogging("/api/generate", s.GenerateHandler)...)
@@ -2814,7 +2818,11 @@ func Serve(ln net.Listener) error {
 	default:
 		s.defaultNumCtx = 4096
 	}
-	slog.Info("vram-based default context", "total_vram", format.HumanBytes2(totalVRAM), "default_num_ctx", s.defaultNumCtx)
+	if hasVMMCapableDiscreteGPU(gpus) && envconfig.ContextLength() == 0 {
+		slog.Info("dynamic VMM context sizing enabled", "total_vram", format.HumanBytes2(totalVRAM), "vmm_policy", "auto n_ctx_train", "non_vmm_fallback_ctx", s.defaultNumCtx)
+	} else {
+		slog.Info("vram-based default context", "total_vram", format.HumanBytes2(totalVRAM), "default_num_ctx", s.defaultNumCtx)
+	}
 
 	err = srvr.Serve(ln)
 	// If server is closed from the signal handler, wait for the ctx to be done

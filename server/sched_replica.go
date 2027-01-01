@@ -488,9 +488,19 @@ func (s *Scheduler) QueuedRequestCount() int {
 const staleRetrySupersedeMinAge = 5 * time.Second
 
 func (s *Scheduler) enqueueWaiter(req *LlmRequest) {
-	if req == nil || req.ctx.Err() != nil {
+	if req == nil {
 		return
 	}
+	if req.ctx != nil && req.ctx.Err() != nil {
+		if req.wasQueued {
+			select {
+			case req.errCh <- req.ctx.Err():
+			default:
+			}
+		}
+		return
+	}
+	req.wasQueued = true
 	if req.enqueueSeq == 0 {
 		req.enqueueSeq = s.enqueueSeq.Add(1)
 	}
@@ -548,7 +558,20 @@ func (s *Scheduler) enqueueWaiter(req *LlmRequest) {
 	s.waitMu.Lock()
 	s.waitQueue = append(s.waitQueue, w)
 	slices.SortFunc(s.waitQueue, compareQueuedWaiters)
+	qDepth := len(s.waitQueue)
 	s.waitMu.Unlock()
+
+	if qDepth > 1 {
+		slog.Info("job_queued",
+			"id", req.reqID,
+			"model", modelDisplayLabel(req.model),
+			"client", req.clientIP,
+			"endpoint", req.endpoint,
+			"priority", priorityLabel(req.priority),
+			"prompt_est_tokens", req.estimatedTokens,
+			"queue_depth", qDepth,
+		)
+	}
 
 	// Re-check in case context cancelled right before registration
 	if req.ctx.Err() != nil {
@@ -586,6 +609,14 @@ func (s *Scheduler) removeWaiter(target *LlmRequest) bool {
 }
 
 func (s *Scheduler) orderedWaitQueueSnapshot() []*LlmRequest {
+	return s.orderedWaitQueueSnapshotMode(false)
+}
+
+func (s *Scheduler) orderedWaitQueueSnapshotNonBlocking() []*LlmRequest {
+	return s.orderedWaitQueueSnapshotMode(true)
+}
+
+func (s *Scheduler) orderedWaitQueueSnapshotMode(nonBlocking bool) []*LlmRequest {
 	// Snapshot hot resident (unparked) model set without holding waitMu across loadedMu/refMu.
 	s.loadedMu.Lock()
 	allRunners := s.allLoadedRunnersLocked()
@@ -593,8 +624,17 @@ func (s *Scheduler) orderedWaitQueueSnapshot() []*LlmRequest {
 
 	hotResident := make(map[string]bool, len(allRunners))
 	for _, r := range allRunners {
-		r.refMu.Lock()
-		isHot := !r.unloaded && (!r.vramLiveTelemetry || r.weightsParkedBytes == 0)
+		if r == nil {
+			continue
+		}
+		if nonBlocking {
+			if !r.refMu.TryLock() {
+				continue
+			}
+		} else {
+			r.refMu.Lock()
+		}
+		isHot := !r.unloaded && !r.loading && (!r.vramLiveTelemetry || r.weightsParkedBytes == 0)
 		mKey := r.modelKey
 		r.refMu.Unlock()
 		if isHot && mKey != "" {
@@ -820,6 +860,7 @@ func (s *Scheduler) LoadedReplicaCount(modelKey string) int {
 func (s *Scheduler) addLoadedRunnerLocked(runner *runnerRef) {
 	s.nextReplicaSeq++
 	runner.replicaID = s.nextReplicaSeq
+	runner.sched = s
 	s.loaded[runner.modelKey] = append(s.loaded[runner.modelKey], runner)
 }
 
@@ -1336,6 +1377,32 @@ func (runner *runnerRef) refreshKVTelemetry(ctx context.Context) {
 		return
 	}
 	runner.refMu.Lock()
+	if !runner.unloaded {
+		runner.applyKVPagedStatsLocked(st)
+	}
+	runner.refMu.Unlock()
+}
+
+func (runner *runnerRef) tryRefreshKVTelemetry(ctx context.Context) {
+	if runner == nil || !runner.refMu.TryLock() {
+		return
+	}
+	srv := runner.llama
+	loading := runner.loading
+	unloaded := runner.unloaded
+	runner.refMu.Unlock()
+
+	if loading || unloaded || srv == nil {
+		return
+	}
+	provider, ok := srv.(llm.KVPagedStatsProvider)
+	if !ok {
+		return
+	}
+	st, valid := provider.FetchKVPagedStats(ctx)
+	if !valid || !runner.refMu.TryLock() {
+		return
+	}
 	if !runner.unloaded {
 		runner.applyKVPagedStatsLocked(st)
 	}

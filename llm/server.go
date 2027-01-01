@@ -87,6 +87,8 @@ type LlamaServerConfig struct {
 	FitMinSlots          int
 	SplitMode            string
 	TensorSplit          string
+	DisplayName          string
+	ReplicaID            int
 	KVVRAMBudget         string
 	KVPoolTokens         int
 	HostKVCacheBytes     uint64

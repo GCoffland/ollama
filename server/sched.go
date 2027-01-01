@@ -61,19 +61,25 @@ type LlmRequest struct {
 
 	shift *bool
 
-	assignedRunner   *runnerRef
+	assignedRunner      *runnerRef
 	spawningReplica     bool
 	vmmReclaimAttempted bool
 	vmmRequiredDeficit  uint64
+	reqID               string
+	clientIP            string
+	endpoint            string
+	originMeta          *requestOriginMeta
 	clientID            string
 	requestDigest       uint64
 	isExplicitRetry     bool
 	prefixHashes        []uint64
-	estimatedTokens  int
-	reservedKVTokens int
-	priority         int
-	enqueueSeq       uint64
-	enqueuedAt       time.Time
+	estimatedTokens     int
+	reservedKVTokens    int
+	priority            int
+	enqueueSeq          uint64
+	wasQueued           bool
+	enqueuedAt          time.Time
+	startedAt           time.Time
 }
 
 type Scheduler struct {
@@ -90,6 +96,10 @@ type Scheduler struct {
 	enqueueSeq          atomic.Uint64
 	completedLoopActive atomic.Bool
 	lastKnownGPUCount   atomic.Int32
+
+	jobsMu     sync.Mutex
+	activeJobs map[*LlmRequest]*activeJobEntry
+	reqIDSeq   atomic.Uint64
 
 	// loadedMu protects loaded, nextReplicaSeq, and activeLoading
 	loadedMu       sync.Mutex
@@ -351,25 +361,49 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 func (s *Scheduler) getRunnerWithCtxSource(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numCtxFromEnv bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
 	opts.NumCtx = max(opts.NumCtx, minimumRunnerContextLength(m))
 	meta := schedulingMetaFromContext(c)
+	origin := requestOriginMetaFromContext(c)
+	seq := s.enqueueSeq.Add(1)
+	reqID := ""
+	clientIP := ""
+	endpoint := ""
+	if origin != nil {
+		reqID = origin.reqID
+		clientIP = origin.clientIP
+		endpoint = origin.endpoint
+	}
+	if reqID == "" {
+		reqID = fmt.Sprintf("r-%06x", s.reqIDSeq.Add(1))
+	}
+	if clientIP == "" && meta.clientID != "" {
+		rawClient := meta.clientID
+		if idx := strings.Index(rawClient, "|idem:"); idx >= 0 {
+			rawClient = rawClient[:idx]
+		}
+		clientIP = rawClient
+	}
 
 	req := &LlmRequest{
-		ctx:              c,
-		model:            m,
-		opts:             opts,
-		sessionDuration:  sessionDuration,
-		successCh:        make(chan *runnerRef, 1),
-		errCh:            make(chan error, 1),
-		numCtxAuto:       numCtxAuto,
-		numCtxFromEnv:    numCtxFromEnv,
-		numBatchAuto:     numBatchAuto,
+		ctx:             c,
+		model:           m,
+		opts:            opts,
+		sessionDuration: sessionDuration,
+		successCh:       make(chan *runnerRef, 1),
+		errCh:           make(chan error, 1),
+		numCtxAuto:      numCtxAuto,
+		numCtxFromEnv:   numCtxFromEnv,
+		numBatchAuto:    numBatchAuto,
 		shift:           shift,
+		reqID:           reqID,
+		clientIP:        clientIP,
+		endpoint:        endpoint,
+		originMeta:      origin,
 		priority:        meta.priority,
 		prefixHashes:    meta.prefixHashes,
 		estimatedTokens: meta.estimatedTokens,
 		clientID:        meta.clientID,
 		requestDigest:   meta.requestDigest,
 		isExplicitRetry: meta.isExplicitRetry,
-		enqueueSeq:      s.enqueueSeq.Add(1),
+		enqueueSeq:      seq,
 		enqueuedAt:      time.Now(),
 	}
 
@@ -446,7 +480,12 @@ func (s *Scheduler) dispatchHighestPriorityRunnable(ctx context.Context, maxRunn
 	blockedModels := make(map[string]bool)
 	for _, pending := range candidates {
 		if pending.ctx.Err() != nil {
-			s.removeWaiter(pending)
+			if s.removeWaiter(pending) {
+				select {
+				case pending.errCh <- pending.ctx.Err():
+				default:
+				}
+			}
 			continue
 		}
 
@@ -571,6 +610,10 @@ func (s *Scheduler) executePendingLoadOrDispatch(ctx context.Context, pending *L
 	pending.schedAttempts++
 	if pending.ctx.Err() != nil {
 		slog.Debug("pending request cancelled or timed out, skipping scheduling")
+		select {
+		case pending.errCh <- pending.ctx.Err():
+		default:
+		}
 		return true
 	}
 	logutil.Trace("processing incoming request", "model", pending.model.ModelPath)
@@ -870,11 +913,22 @@ func (pending *LlmRequest) tryUseIdleRunner(runner *runnerRef, finished chan *Ll
 		runner.sessionDuration = pending.sessionDuration.Duration
 	}
 	pending.assignedRunner = runner
+	repID := runner.replicaID
+	gpuLabels := formatDeviceIDLabels(runner.gpus)
+	inFlight := int(runner.activeLoadLocked())
+	slots := runner.numParallel
+	s := runner.sched
 	runner.refMu.Unlock()
 
+	if s != nil {
+		s.recordJobStarted(pending, repID, gpuLabels, inFlight, slots)
+	}
 	pending.successCh <- runner
 	go func() {
 		<-pending.ctx.Done()
+		if s != nil {
+			s.recordJobFinished(pending)
+		}
 		slog.Debug("context for request finished", "runner", runner)
 		finished <- pending
 	}()
@@ -885,6 +939,7 @@ func (pending *LlmRequest) tryUseIdleRunner(runner *runnerRef, finished chan *Ll
 // Wires up a finished event after the request context is completed
 // Updates session duration, and resets expiration timer
 func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *LlmRequest) {
+	s := runner.sched
 	runner.refMu.Lock()
 	defer runner.refMu.Unlock()
 	runner.refCount++
@@ -898,9 +953,19 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 		runner.sessionDuration = pending.sessionDuration.Duration
 	}
 	pending.assignedRunner = runner
+	repID := runner.replicaID
+	gpuLabels := formatDeviceIDLabels(runner.gpus)
+	inFlight := int(runner.activeLoadLocked())
+	slots := runner.numParallel
+	if s != nil {
+		s.recordJobStarted(pending, repID, gpuLabels, inFlight, slots)
+	}
 	pending.successCh <- runner
 	go func() {
 		<-pending.ctx.Done()
+		if s != nil {
+			s.recordJobFinished(pending)
+		}
 		slog.Debug("context for request finished", "runner", runner)
 		finished <- pending
 	}()
@@ -1206,6 +1271,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 			config.KVVRAMBudget = s.KVVRAMBudget()
 			config.KVPoolTokens = predictedCtx
+			config.DisplayName = modelDisplayLabel(req.model)
+			config.ReplicaID = s.nextReplicaSeq + 1
 			hostBytes, hostSet := s.HostKVCacheBytes()
 			config.HostKVCacheBytes = hostBytes
 			config.HostKVCacheSet = hostSet
@@ -1213,6 +1280,24 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if config.ManifestDigest == "" && req.model.ManifestDigest != "" {
 				config.ManifestDigest = req.model.ManifestDigest
 			}
+			effKVType := llm.EffectiveKVCacheType(f, flashAttention)
+			bootEst := predictedForLoad
+			if placementVMM {
+				bootEst = predictVMMBootVRAMWithFA(req.model, f, min(predictedCtx, 2048), flashAttention) + batchMemory
+			}
+			logScheduleLoadPlan(
+				req.model,
+				placementGpus,
+				resolvedSplitMode,
+				config.TensorSplit,
+				effKVType,
+				predictedCtx,
+				numParallel,
+				launchOpts.NumBatch,
+				placementVMM,
+				envconfig.LazyMMProj() && len(req.model.ProjectorPaths) > 0,
+				bootEst,
+			)
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -1226,6 +1311,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			llama, err = mlxrunner.NewClient(req.model.ShortName, req.opts.NumCtx, req.numCtxAuto)
 		}
 		if err != nil {
+			s.recordJobFinished(req)
 			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
 			req.errCh <- err
 			s.loadedMu.Unlock()
@@ -1266,12 +1352,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	}
 
 	loadCtx, cancelLoad := s.sharedModelLoadContext(req)
+	s.recordJobLoading(req, gpusForPlacement(loadGpus, launchOpts))
 	gpuIDs, err := llama.Load(loadCtx, systemInfo, loadGpus, requireFull)
 	if err != nil {
 		cancelLoad()
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
+				s.recordJobFinished(req)
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
 				if active := s.takeActiveLoading(); active != nil {
 					active.Close()
@@ -1282,6 +1370,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				}
 				return false
 			}
+			s.clearJobLoadingSilent(req)
 			return true
 		}
 
@@ -1297,6 +1386,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		if !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
 			if oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, ok := req.reduceAutoNumCtxForLoadOOM(f, kvParallelScale, completion, systemInfo, loadGpus, launchOpts); ok {
 				req.oomRetryAttempted = true
+				s.clearJobLoadingSilent(req)
 				slog.Warn("llama-server load failed; reducing automatic context and retrying once",
 					"model", req.model.ModelPath,
 					"old_num_ctx", oldNumCtx,
@@ -1312,10 +1402,12 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 		if otherLoaded && !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
 			req.oomRetryAttempted = true
+			s.clearJobLoadingSilent(req)
 			slog.Warn("llama-server load failed; evicting all other models and retrying once", "model", req.model.ModelPath, "error", err)
 			return true
 		}
 
+		s.recordJobFinished(req)
 		select {
 		case req.errCh <- err:
 		default:
@@ -1388,6 +1480,7 @@ iGPUScan:
 		trainContext:    trainContext,
 	}
 	runner.model.Store(req.model)
+	runner.startupLoading.Store(true)
 	runner.numParallel = numParallel
 	if finalPredictedCtx > 0 {
 		runner.kvTotalTokens = finalPredictedCtx
@@ -1440,6 +1533,8 @@ iGPUScan:
 		if err = llama.WaitUntilRunning(loadCtx); err != nil {
 			runner.inFlightPending = 0
 			runner.loading = false
+			runner.startupLoading.Store(false)
+			s.recordJobFinished(req)
 			slog.Error("error loading llama server", "error", err)
 			select {
 			case req.errCh <- err:
@@ -1455,12 +1550,14 @@ iGPUScan:
 		}
 		runner.inFlightPending = 0
 		runner.loading = false
+		runner.startupLoading.Store(false)
 		if provider, ok := llama.(llm.KVPagedStatsProvider); ok {
 			if st, valid := provider.FetchKVPagedStats(loadCtx); valid {
 				runner.applyKVPagedStatsLocked(st)
 			}
 		}
 		if req.ctx.Err() != nil {
+			s.recordJobFinished(req)
 			select {
 			case req.errCh <- req.ctx.Err():
 			default:
@@ -1479,8 +1576,14 @@ iGPUScan:
 		}
 		runner.refCount++
 		runner.reserveKVForRequestLocked(req)
+		repID := runner.replicaID
+		gpuLabels := formatDeviceIDLabels(runner.gpus)
+		inFlight := int(runner.activeLoadLocked())
+		slots := runner.numParallel
+		s.recordJobStarted(req, repID, gpuLabels, inFlight, slots)
 		go func() {
 			<-req.ctx.Done()
+			s.recordJobFinished(req)
 			slog.Debug("context for request finished")
 			s.finishedReqCh <- req
 		}()
@@ -2065,7 +2168,7 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 				slog.Warn("unexpected nil runner reference, memory prediction may be incorrect")
 			}
 			r.refMu.Unlock()
-		} else {
+		} else if !r.unloading.Load() && r.model.Load() != nil {
 			// Runner is mid-startup holding refMu; rely on immutable reservedVRAM snapshot.
 			for _, gpu := range allGpus {
 				predMap[gpu.DeviceID] += r.reservedVRAM[gpu.DeviceID]
@@ -2087,7 +2190,7 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 				// after we start our first runner, then we'll never account for that, so picking the smallest free value seems prudent.
 				allGpus[i].FreeMemory = allGpus[i].TotalMemory - p
 			}
-			slog.Info("updated VRAM based on existing loaded models", "gpu", allGpus[i].ID, "library", allGpus[i].Library, "total", format.HumanBytes2(allGpus[i].TotalMemory), "available", format.HumanBytes2(allGpus[i].FreeMemory))
+			slog.Debug("updated VRAM based on existing loaded models", "gpu", allGpus[i].ID, "library", allGpus[i].Library, "total", format.HumanBytes2(allGpus[i].TotalMemory), "available", format.HumanBytes2(allGpus[i].FreeMemory))
 		}
 	}
 }
@@ -2098,6 +2201,9 @@ type runnerRef struct {
 	refCount        uint // prevent unloading if > 0
 	inFlightPending uint // reserved during initial WaitUntilRunning
 	unloaded        bool
+	startupLoading  atomic.Bool
+	unloading       atomic.Bool
+	sched           *Scheduler
 
 	replicaID    int
 	llama        llm.LlamaServer
@@ -2157,6 +2263,8 @@ func (runner *runnerRef) unload() {
 		return
 	}
 	runner.unloaded = true
+	runner.unloading.Store(true)
+	runner.startupLoading.Store(false)
 	if runner.expireTimer != nil {
 		runner.expireTimer.Stop()
 		runner.expireTimer = nil
@@ -2352,7 +2460,22 @@ func (runner *runnerRef) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo {
 }
 
 func (runner *runnerRef) GetActiveDeviceIDs() []ml.DeviceID {
-	return runner.gpus
+	if runner.unloading.Load() {
+		return nil
+	}
+	if runner.refMu.TryLock() {
+		devs := slices.Clone(runner.gpus)
+		runner.refMu.Unlock()
+		return devs
+	}
+	if runner.unloading.Load() || runner.model.Load() == nil {
+		return nil
+	}
+	devs := make([]ml.DeviceID, 0, len(runner.reservedVRAM))
+	for devID := range runner.reservedVRAM {
+		devs = append(devs, devID)
+	}
+	return devs
 }
 
 func (runner *runnerRef) HasExited() bool {
@@ -2542,6 +2665,7 @@ func (s *Scheduler) unloadAllRunners() {
 		stops.Go(func() { runner.Close() })
 	}
 	stops.Wait()
+	s.clearActiveJobs()
 }
 
 func (s *Scheduler) expireRunner(model *Model) {

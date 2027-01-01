@@ -1115,6 +1115,47 @@ type ProcessModelResponse struct {
 	VRAMReclaimableBytes uint64 `json:"vram_reclaimable_bytes,omitempty"`
 }
 
+// QueueGPUStatus summarizes live per-GPU physical and virtualized VRAM state in [QueueResponse].
+type QueueGPUStatus struct {
+	ID               string `json:"id"`
+	Library          string `json:"library"`
+	Name             string `json:"name,omitempty"`
+	TotalBytes       uint64 `json:"total_bytes"`
+	AvailableBytes   uint64 `json:"available_bytes"`
+	MappedBytes      uint64 `json:"mapped_bytes,omitempty"`
+	ParkedBytes      uint64 `json:"parked_bytes,omitempty"`
+	ReclaimableBytes uint64 `json:"reclaimable_bytes,omitempty"`
+}
+
+// QueueJob describes an active (running/loading) or queued inference request in [QueueResponse].
+type QueueJob struct {
+	ID              string    `json:"id"`
+	Position        int       `json:"position,omitempty"`
+	State           string    `json:"state"`
+	Model           string    `json:"model"`
+	ReplicaID       int       `json:"replica_id,omitempty"`
+	GPUs            []string  `json:"gpus,omitempty"`
+	Client          string    `json:"client,omitempty"`
+	Endpoint        string    `json:"endpoint,omitempty"`
+	Priority        string    `json:"priority"`
+	Aged            bool      `json:"aged,omitempty"`
+	PromptEstTokens int       `json:"prompt_est_tokens,omitempty"`
+	EnqueuedAt      time.Time `json:"enqueued_at"`
+	StartedAt       time.Time `json:"started_at,omitempty"`
+	QueueWaitMS     int64     `json:"queue_wait_ms"`
+	RunningMS       int64     `json:"running_ms,omitempty"`
+	Reason          string    `json:"reason,omitempty"`
+}
+
+// QueueResponse is the response from [Client.ListQueue] (GET /api/queue).
+type QueueResponse struct {
+	GPUs           []QueueGPUStatus `json:"gpus,omitempty"`
+	HostL2Bytes    uint64           `json:"host_l2_bytes,omitempty"`
+	HostL2CapBytes uint64           `json:"host_l2_cap_bytes,omitempty"`
+	Running        []QueueJob       `json:"running"`
+	Queued         []QueueJob       `json:"queued"`
+}
+
 type TokenResponse struct {
 	Token string `json:"token"`
 }

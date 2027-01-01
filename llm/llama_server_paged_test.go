@@ -869,6 +869,20 @@ func TestLlamaServerVMMVirtualizationEndToEndOnGPU(t *testing.T) {
 	}
 
 	baseDir := filepath.Dir(serverBin)
+	if vramTotFiles, _ := filepath.Glob("/sys/class/drm/card*/device/mem_info_vram_total"); len(vramTotFiles) > 0 {
+		for _, totPath := range vramTotFiles {
+			usedPath := filepath.Join(filepath.Dir(totPath), "mem_info_vram_used")
+			tb, errT := os.ReadFile(totPath)
+			ub, errU := os.ReadFile(usedPath)
+			if errT == nil && errU == nil {
+				tot, e1 := strconv.ParseUint(strings.TrimSpace(string(tb)), 10, 64)
+				used, e2 := strconv.ParseUint(strings.TrimSpace(string(ub)), 10, 64)
+				if e1 == nil && e2 == nil && tot > 0 && (tot <= used || tot-used < 768*1024*1024) {
+					t.Skipf("skipping live VMM slab-expansion test while external GPU workload leaves <768 MiB free (%d MiB free)", (tot-min(tot, used))/(1024*1024))
+				}
+			}
+		}
+	}
 	ldPath := strings.Join([]string{baseDir, rocmDir, "/opt/rocm/lib", "/opt/rocm/lib/rocm_sysdeps/lib"}, ":")
 	env := append(os.Environ(),
 		"LD_LIBRARY_PATH="+ldPath,
@@ -951,6 +965,11 @@ func TestLlamaServerVMMVirtualizationEndToEndOnGPU(t *testing.T) {
 	}
 	if st0.KVMappedBytes >= st0.KVVirtualBytes {
 		t.Fatalf("expected demand-paged KV mapped (%d) < virtual (%d), got %+v", st0.KVMappedBytes, st0.KVVirtualBytes, st0)
+	}
+	if m := deviceFreeRegex.FindStringSubmatch(logBuf.String()); len(m) == 3 {
+		if freeMiB, err := strconv.ParseUint(m[2], 10, 64); err == nil && freeMiB < 512 {
+			t.Skipf("skipping VMM slab-expansion assertion while external workload occupies GPU (%d MiB free < 512 MiB)", freeMiB)
+		}
 	}
 
 	runGreedyCompletion := func(promptTokens []int) string {

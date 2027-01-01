@@ -105,10 +105,18 @@ func (runner *runnerRef) effectivePCIeBytesPerMSLocked() float64 {
 }
 
 func (runner *runnerRef) refreshVRAMTelemetry(ctx context.Context) {
-	if runner == nil || runner.llama == nil {
+	if runner == nil {
 		return
 	}
-	virt, ok := runner.llama.(llm.VRAMVirtualizer)
+	runner.refMu.Lock()
+	srv := runner.llama
+	loading := runner.loading
+	unloaded := runner.unloaded
+	runner.refMu.Unlock()
+	if loading || unloaded || srv == nil {
+		return
+	}
+	virt, ok := srv.(llm.VRAMVirtualizer)
 	if !ok {
 		return
 	}
@@ -117,7 +125,34 @@ func (runner *runnerRef) refreshVRAMTelemetry(ctx context.Context) {
 		return
 	}
 	runner.refMu.Lock()
-	runner.applyVRAMStatusLocked(st)
+	if !runner.unloaded {
+		runner.applyVRAMStatusLocked(st)
+	}
+	runner.refMu.Unlock()
+}
+
+func (runner *runnerRef) tryRefreshVRAMTelemetry(ctx context.Context) {
+	if runner == nil || !runner.refMu.TryLock() {
+		return
+	}
+	srv := runner.llama
+	loading := runner.loading
+	unloaded := runner.unloaded
+	runner.refMu.Unlock()
+	if loading || unloaded || srv == nil {
+		return
+	}
+	virt, ok := srv.(llm.VRAMVirtualizer)
+	if !ok {
+		return
+	}
+	st, ok := virt.FetchVRAMStatus(ctx)
+	if !ok || !runner.refMu.TryLock() {
+		return
+	}
+	if !runner.unloaded {
+		runner.applyVRAMStatusLocked(st)
+	}
 	runner.refMu.Unlock()
 }
 
@@ -330,7 +365,19 @@ func (s *Scheduler) reclaimVRAMForLoadOpts(ctx context.Context, targetModelKey s
 		}
 		c.runner.refMu.Lock()
 		c.runner.applyVRAMStatusLocked(res.Status)
+		donorModel := c.runner.model.Load()
 		c.runner.refMu.Unlock()
+		if res.FreedBytes > 0 {
+			trigger := "load_fit"
+			if idleOnly {
+				trigger = "active_pressure"
+			}
+			slog.Info("vram_reclaim",
+				"tier", "1-2:trim_kv_rs_mmproj",
+				"donor", modelDisplayLabel(donorModel),
+				"freed", format.HumanBytes2(res.FreedBytes),
+				"trigger", trigger)
+		}
 		totalFreed += res.FreedBytes
 	}
 
@@ -363,12 +410,23 @@ func (s *Scheduler) reclaimVRAMForLoadOpts(ctx context.Context, targetModelKey s
 		}
 		c.runner.refMu.Lock()
 		c.runner.applyVRAMStatusLocked(parkRes.Status)
+		donorModel := c.runner.model.Load()
 		c.runner.refMu.Unlock()
 		if parkRes.FreedBytes > 0 {
-			slog.Info("parked idle runner tail weight slabs for co-residency",
-				"donor_model", c.runner.modelKey,
+			trigger := "load_fit"
+			if idleOnly {
+				trigger = "active_pressure"
+			}
+			donorName := modelDisplayLabel(donorModel)
+			if donorName == "unknown" {
+				donorName = c.runner.modelKey
+			}
+			slog.Info("vram_reclaim",
+				"tier", "3:park_weights",
+				"donor", donorName,
 				"freed", format.HumanBytes2(parkRes.FreedBytes),
-				"total_parked", format.HumanBytes2(parkRes.WeightsParkedBytes))
+				"total_parked", format.HumanBytes2(parkRes.WeightsParkedBytes),
+				"trigger", trigger)
 			totalFreed += parkRes.FreedBytes
 		}
 	}

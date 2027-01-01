@@ -37,7 +37,7 @@ Start building with open models. Access the latest releases locally or in the cl
     -H 'Content-Type: application/json' \
     -d '{"gpu_only":true,"max_replicas_per_model":4,"kv_vram_budget":"0.85","split_mode":"auto","host_kv_cache_gb":32}'
   ```
-- **Extended `/api/ps` Per-Replica Telemetry:** Reports `replica_id`, `gpus`, `in_flight`, `split_mode` (`single`, `tp`, `layer`, `cpu`), `kv_total_tokens`, `kv_used_tokens`, `kv_free_tokens`, `kv_utilization`, `radix_cached_tokens`, `radix_hit_tokens`, `l2_hit_tokens`, and `l2_cached_bytes`.
+- **Extended `/api/ps`, `GET /api/queue` & `ollama queue` Live Job Telemetry:** `/api/ps` reports per-replica `replica_id`, `gpus`, `in_flight`, `split_mode` (`single`, `tp`, `layer`, `cpu`), `kv_total_tokens`, `kv_used_tokens`, `kv_free_tokens`, `kv_utilization`, `radix_cached_tokens`, `radix_hit_tokens`, `l2_hit_tokens`, `l2_cached_bytes`, and `vram_parked_bytes`; `ollama queue` (`ollama queue -w` live watch, `ollama queue --json`, `ollama ps -q`, and `GET /api/queue`) displays per-GPU mapped/parked/free VRAM, Host-RAM L2 cache usage, active running/loading jobs (`ID`, `MODEL`, `REPLICA`, `CLIENT`, `ENDPOINT`, `PRI`, `PROMPT`, `WAIT`, `RUNNING`), and priority-ordered queued waiters (`POS`, `AGED`, `WAITING`, `REASON`).
 
 ### 3. 16-Token Block-Paged KV Cache, Zero-Copy LRU RadixAttention & KV Admission Queuing
 - **Block-Paged Physical KV Pool (`OLLAMA_KV_VRAM_BUDGET`):** Replaces static `OLLAMA_NUM_PARALLEL * num_ctx` KV partitioning with a shared pool of 16-token physical KV pages sized from an explicit byte budget (e.g. `12GiB`) or free-VRAM fraction (e.g. `0.85`), accurately accounting for `f32`, `f16`, `bf16`, `f8_e4m3` (`fp8`), `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, hybrid `full_attention_interval` layers, and built-in MTP `f16` draft KV layers. Either a single maximum-context request or many concurrent shorter requests can dynamically consume up to 100% of the pool without runner restarts.
@@ -85,6 +85,7 @@ Start building with open models. Access the latest releases locally or in the cl
 | `OLLAMA_DEBUG` | `false` | Enable debug logging and verbose `llama-server --log-verbosity 4` trace output. |
 | `X-Ollama-Priority` (HTTP header) | `normal` | Request scheduling priority on `/api/chat` & `/api/generate`: `high`, `normal`, or `low`. |
 | `Idempotency-Key` / `X-Stainless-Retry-Count` / `X-Retry-Count` | optional | Explicit retry headers used with `RemoteIP` + payload digest to supersede stale queued retry attempts. |
+| `GET /api/queue` / `ollama queue` (`-w`, `--json`) | all API clients | Inspect live per-GPU VMM headroom, running/loading inference jobs, and priority-ordered queued jobs with wait reasons. |
 | `GET` / `POST /api/admin/config` | localhost only | Inspect or hot-update `gpu_only`, `max_replicas_per_model`, `kv_vram_budget`, `split_mode`, `tensor_split`, `tp_threshold_gb`, `host_kv_cache_gb`, `aging_deadline_ms`. |
 
 ---

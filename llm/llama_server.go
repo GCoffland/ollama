@@ -168,6 +168,9 @@ type llamaServerRunner struct {
 	status             *StatusWriter
 	options            api.Options
 	modelPath          string
+	displayName        string
+	replicaID          int
+	startedLogged      atomic.Bool
 	// mediaMarker must match the LLAMA_MEDIA_MARKER value passed to llama-server.
 	// llama.cpp randomizes this by default; Ollama renders stable [img-N] markers
 	// and rewrites them before forwarding the request.
@@ -2222,6 +2225,8 @@ func NewLlamaServerRunner(
 		status:           status,
 		options:          opts,
 		modelPath:        modelPath,
+		displayName:      strings.TrimSpace(config.DisplayName),
+		replicaID:        config.ReplicaID,
 		splitDirs:        splitModel.dirs,
 		mediaMarker:      mediaMarker,
 		vramByDevice:     make(map[string]uint64),
@@ -2292,6 +2297,9 @@ func (s *llamaServerRunner) startProcess() error {
 	// Reap subprocess when it exits.
 	go func(cmd *exec.Cmd, done chan struct{}) {
 		err := cmd.Wait()
+		if s.output != nil {
+			s.output.Flush()
+		}
 		s.doneErr = err
 		if msg := s.lastErrMsg(); err != nil && msg != "" {
 			slog.Error("llama-server terminated", "error", err, "exit", ExitStatusFromError(err))
@@ -2322,8 +2330,18 @@ func imageTokenServerArgs(modelArch string) []string {
 // the model at startup and auto-detects GPU layers, so this just waits for
 // health to report ready. The scheduler handles full-fit preflight for
 // llama-server before this point.
+func (s *llamaServerRunner) modelLabel() string {
+	if s.displayName != "" {
+		if s.replicaID > 1 {
+			return fmt.Sprintf("%s#%d", s.displayName, s.replicaID)
+		}
+		return s.displayName
+	}
+	return s.modelPath
+}
+
 func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, _ bool) ([]ml.DeviceID, error) {
-	slog.Info("loading model via llama-server", "model", s.modelPath)
+	slog.Info("loading model via llama-server", "model", s.modelLabel())
 
 	if err := s.WaitUntilRunning(ctx); err != nil {
 		retried, retryErr := s.retryWithMMProjCPUOffload(err)
@@ -2471,6 +2489,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	if s.status != nil {
 		s.status.SetLastError("")
 	}
+	s.startedLogged.Store(false)
 }
 
 func (s *llamaServerRunner) hasParsedVRAM() bool {
@@ -2627,7 +2646,10 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 	}
 	loadDeadline := lastActivity.Add(stallTimeout)
 
-	slog.Info("waiting for llama-server to start responding")
+	if s.startedLogged.Load() && !s.HasExited() {
+		return nil
+	}
+	slog.Info("waiting for llama-server to start responding", "model", s.modelLabel())
 	var lastStatus ServerStatus = -1
 
 	for {
@@ -2694,7 +2716,13 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 			if s.status != nil {
 				s.status.SetLastError("")
 			}
-			slog.Info(fmt.Sprintf("llama-server started in %0.2f seconds", time.Since(s.loadStart).Seconds()))
+			if s.startedLogged.CompareAndSwap(false, true) {
+				var elapsed float64
+				if !s.loadStart.IsZero() {
+					elapsed = time.Since(s.loadStart).Seconds()
+				}
+				slog.Info(fmt.Sprintf("llama-server started in %0.2f seconds", elapsed), "model", s.modelLabel())
+			}
 			return nil
 		case ServerStatusError:
 			msg := s.lastErrMsg()
@@ -4316,32 +4344,133 @@ func deviceName(backendName string) string {
 	return backendName
 }
 
-func (w *memoryParsingWriter) Write(b []byte) (int, error) {
-	if w.runner != nil && len(b) > 0 {
-		if w.runner.loadTracking.Load() {
-			w.runner.noteLoadActivity(time.Now())
-		}
-
-		func() {
-			w.runner.memoryMu.Lock()
-			defer w.runner.memoryMu.Unlock()
-
-			w.pendingLine = append(w.pendingLine, b...)
-			for {
-				nl := bytes.IndexByte(w.pendingLine, '\n')
-				if nl < 0 {
-					break
-				}
-				line := w.pendingLine[:nl]
-				w.parseLogLineLocked(line)
-				w.pendingLine = w.pendingLine[nl+1:]
-			}
-			if len(w.pendingLine) == 0 && cap(w.pendingLine) > 4096 {
-				w.pendingLine = nil
-			}
-		}()
+func shouldSuppressLlamaServerNoiseLine(line []byte) bool {
+	if envconfig.LogLevel() <= slog.LevelDebug {
+		return false
 	}
-	return w.inner.Write(b)
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return true
+	}
+	// Never suppress any error/warning/OOM/cancel lines.
+	lower := bytes.ToLower(trimmed)
+	for _, keep := range [][]byte{
+		[]byte("err"),
+		[]byte("warn"),
+		[]byte("wrn"),
+		[]byte("fail"),
+		[]byte("abort"),
+		[]byte("assert"),
+		[]byte("fault"),
+		[]byte("cancel task"),
+		[]byte("out of memory"),
+	} {
+		if bytes.Contains(lower, keep) {
+			return false
+		}
+	}
+	// Suppress repetitive per-request / per-3s slot progress & startup boilerplate at INFO level.
+	for _, noisyPrefix := range [][]byte{
+		[]byte("slot       select:"),
+		[]byte("slot launch_slot_:"),
+		[]byte("slot      release:"),
+		[]byte("srv  init_listene:"),
+		[]byte("srv  server_setup: security: no API key"),
+		[]byte("cmn  common_param: common_params_print_info: verbosity ="),
+		[]byte("srv          init: --cache-idle-slots requires --cache-ram"),
+	} {
+		if bytes.HasPrefix(trimmed, noisyPrefix) {
+			return true
+		}
+	}
+	if bytes.HasPrefix(trimmed, []byte("slot print_timing:")) {
+		if bytes.Contains(trimmed, []byte("| prompt processing, n_tokens =")) ||
+			bytes.Contains(trimmed, []byte("| n_gen =")) ||
+			bytes.Contains(trimmed, []byte("|    graphs reused =")) ||
+			bytes.Contains(trimmed, []byte("|       total time =")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *memoryParsingWriter) Write(b []byte) (int, error) {
+	if w.runner == nil {
+		if w.inner == nil {
+			return len(b), nil
+		}
+		return w.inner.Write(b)
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if w.runner.loadTracking.Load() {
+		w.runner.noteLoadActivity(time.Now())
+	}
+
+	var forwardBuf bytes.Buffer
+	label := strings.TrimSpace(w.runner.modelLabel())
+
+	w.runner.memoryMu.Lock()
+	w.pendingLine = append(w.pendingLine, b...)
+	for {
+		nl := bytes.IndexByte(w.pendingLine, '\n')
+		if nl < 0 {
+			break
+		}
+		line := bytes.TrimSuffix(w.pendingLine[:nl], []byte{'\r'})
+		w.parseLogLineLocked(line)
+		if !shouldSuppressLlamaServerNoiseLine(line) {
+			if label != "" {
+				forwardBuf.WriteString("[llama-server model=")
+				forwardBuf.WriteString(label)
+				forwardBuf.WriteString("] ")
+			}
+			forwardBuf.Write(line)
+			forwardBuf.WriteByte('\n')
+		}
+		w.pendingLine = w.pendingLine[nl+1:]
+	}
+	if len(w.pendingLine) == 0 && cap(w.pendingLine) > 4096 {
+		w.pendingLine = nil
+	}
+	w.runner.memoryMu.Unlock()
+
+	if w.inner != nil && forwardBuf.Len() > 0 {
+		if _, err := w.inner.Write(forwardBuf.Bytes()); err != nil {
+			return 0, err
+		}
+	}
+	return len(b), nil
+}
+
+func (w *memoryParsingWriter) Flush() {
+	if w == nil || w.runner == nil {
+		return
+	}
+	var forwardBuf bytes.Buffer
+	label := strings.TrimSpace(w.runner.modelLabel())
+
+	w.runner.memoryMu.Lock()
+	if len(w.pendingLine) > 0 {
+		line := bytes.TrimSuffix(w.pendingLine, []byte{'\r'})
+		w.parseLogLineLocked(line)
+		if !shouldSuppressLlamaServerNoiseLine(line) {
+			if label != "" {
+				forwardBuf.WriteString("[llama-server model=")
+				forwardBuf.WriteString(label)
+				forwardBuf.WriteString("] ")
+			}
+			forwardBuf.Write(line)
+			forwardBuf.WriteByte('\n')
+		}
+		w.pendingLine = nil
+	}
+	w.runner.memoryMu.Unlock()
+
+	if w.inner != nil && forwardBuf.Len() > 0 {
+		_, _ = w.inner.Write(forwardBuf.Bytes())
+	}
 }
 
 func (w *memoryParsingWriter) parseLogLineLocked(line []byte) {
