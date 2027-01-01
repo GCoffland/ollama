@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -292,4 +293,79 @@ func TestSnapshotQueueNonBlockingDuringSlowStartupAndUnload(t *testing.T) {
 	require.Len(t, snap.GPUs, 1)
 	require.Equal(t, uint64(4*format.GibiByte), snap.GPUs[0].MappedBytes, "only loading runner reservedVRAM should be counted; unloading runner must contribute 0")
 	require.Len(t, snap.Queued, 2)
+}
+
+func TestGinQuietStatusPollingLogger(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var logBuf strings.Builder
+	r := gin.New()
+	r.Use(newServerGinLogger(&logBuf))
+	r.HEAD("/", func(c *gin.Context) { c.Status(http.StatusOK) })
+	r.GET("/", func(c *gin.Context) { c.String(http.StatusOK, "Ollama is running") })
+	r.GET("/api/queue", func(c *gin.Context) {
+		if c.Query("fail") == "1" {
+			c.String(http.StatusInternalServerError, "err")
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+	r.GET("/api/ps", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"models": []any{}}) })
+	r.GET("/api/tags", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"models": []any{}}) })
+	r.GET("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": "0.40.28"}) })
+	r.POST("/v1/chat/completions", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+
+	t.Setenv("OLLAMA_DEBUG", "INFO")
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodHead, "/"},
+		{http.MethodGet, "/"},
+		{http.MethodGet, "/api/queue"},
+		{http.MethodGet, "/api/ps"},
+		{http.MethodGet, "/api/tags"},
+		{http.MethodGet, "/api/version"},
+	} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+	}
+	require.Empty(t, logBuf.String(), "200 OK status/health polls must be suppressed from Gin access logs at INFO")
+
+	// Non-200 on a status endpoint MUST still be logged.
+	wErr := httptest.NewRecorder()
+	r.ServeHTTP(wErr, httptest.NewRequest(http.MethodGet, "/api/queue?fail=1", nil))
+	require.Equal(t, http.StatusInternalServerError, wErr.Code)
+	require.Contains(t, logBuf.String(), "/api/queue")
+
+	// Normal inference POST returning 200 MUST still be logged.
+	logBuf.Reset()
+	wChat := httptest.NewRecorder()
+	r.ServeHTTP(wChat, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	require.Equal(t, http.StatusOK, wChat.Code)
+	require.Contains(t, logBuf.String(), "/v1/chat/completions")
+
+	// When OLLAMA_DEBUG=1 (or DEBUG), even 200 OK /api/queue polls are logged.
+	logBuf.Reset()
+	t.Setenv("OLLAMA_DEBUG", "1")
+	wDbg := httptest.NewRecorder()
+	r.ServeHTTP(wDbg, httptest.NewRequest(http.MethodGet, "/api/queue", nil))
+	require.Equal(t, http.StatusOK, wDbg.Code)
+	require.Contains(t, logBuf.String(), "/api/queue")
+
+	// Authoritative VMM paged KV telemetry with 0 physically affordable free tokens
+	// must NOT fall back to (virtual_total - used) = 224144.
+	rVMM := &runnerRef{numParallel: 4}
+	rVMM.applyKVPagedStatsLocked(llm.KVPagedStats{
+		Paged:       true,
+		PageSize:    16,
+		TotalTokens: 262144,
+		UsedTokens:  38000,
+		FreeTokens:  0,
+	})
+	require.Equal(t, 0, rVMM.freeKVTokensLocked())
+	require.Equal(t, 0, rVMM.admissibleFreeKVTokensLocked())
+	require.Equal(t, 38000, rVMM.kvUsedTokens)
 }

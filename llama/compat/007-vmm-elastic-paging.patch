@@ -1172,7 +1172,7 @@ index 7a8be90d0..b38d328e6 100644
              }
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 666a67a5a..9590b4ae6 100644
+index 666a67a5a..36615054d 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -549,9 +549,10 @@ llama_context::llama_context(
@@ -1283,7 +1283,15 @@ index 666a67a5a..9590b4ae6 100644
  
      const auto n_batch    = cparams.n_batch;
      const auto n_vocab    = vocab.n_tokens();
-@@ -5399,6 +5414,7 @@ uint32_t llama_kv_radix_match_and_attach_ext(
+@@ -5093,6 +5108,7 @@ bool llama_kv_cache_get_paged_stats(const llama_context * ctx, llama_kv_paged_st
+     if (!kv || !kv->get_page_pool()) {
+         return false;
+     }
++    kv->refresh_vmm_page_pool_budget();
+     kv->get_page_pool()->get_stats(*stats);
+     if (const llama_kv_l2_store * l2 = kv->get_l2_store()) {
+         stats->l2_enabled      = l2->is_enabled();
+@@ -5399,6 +5415,7 @@ uint32_t llama_kv_radix_match_and_attach_ext(
      }
  
      uint32_t l2_restored_tokens = 0;
@@ -1291,7 +1299,7 @@ index 666a67a5a..9590b4ae6 100644
      const uint32_t matched = kv->get_page_pool()->radix_match_and_attach(
          kv->get_cells_mut(seq_id),
          seq_id,
-@@ -5740,6 +5756,37 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -5740,6 +5757,37 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
      return ctx->memory_breakdown();
  }
  
@@ -1370,7 +1378,7 @@ index d9cd4f936..927fee4ab 100644
 +LLAMA_API llama_vram_context_stats llama_context_vram_get_stats   (const struct llama_context * ctx);
 +LLAMA_API void                     llama_context_vram_trim        (      struct llama_context * ctx, bool trim_kv, bool trim_rs, size_t * out_freed_kv, size_t * out_freed_rs);
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index f8c6afc5b..161f0135d 100644
+index f8c6afc5b..e1a7b5c44 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -227,6 +227,12 @@ llama_kv_cache::llama_kv_cache(
@@ -1416,7 +1424,7 @@ index f8c6afc5b..161f0135d 100644
 +                needed = std::max(needed, idx + 1);
 +            }
 +        }
-+        if (needed > vmm_mapped_tokens) {
++        if (needed > vmm_mapped_tokens.load(std::memory_order_acquire)) {
 +            ensure_kv_tokens_mapped(needed);
 +        }
 +    }
@@ -1450,7 +1458,7 @@ index f8c6afc5b..161f0135d 100644
      }
  
      const size_t max_run_pages = std::max<size_t>(1, staging_cap / max_layer_chunk);
-@@ -3629,11 +3660,208 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+@@ -3629,11 +3660,209 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
  // llama_kv_cache_context
  //
  
@@ -1458,12 +1466,13 @@ index f8c6afc5b..161f0135d 100644
 +    if (!page_pool) {
 +        return;
 +    }
-+    if (!vmm_demand_paged || vmm_mapped_tokens == 0) {
++    const uint32_t mapped_toks = vmm_mapped_tokens.load(std::memory_order_acquire);
++    if (!vmm_demand_paged || mapped_toks == 0) {
 +        page_pool->set_vmm_allocation_budget(0, false);
 +        return;
 +    }
 +    const uint32_t cap_sz = get_size();
-+    if (vmm_mapped_tokens >= cap_sz) {
++    if (mapped_toks >= cap_sz) {
 +        page_pool->set_vmm_allocation_budget(0, false);
 +        return;
 +    }
@@ -1479,7 +1488,7 @@ index f8c6afc5b..161f0135d 100644
 +        size_t bytes_per_256   = 0;
 +    };
 +    std::vector<dev_budget> dbs;
-+    const uint32_t next_toks = std::min<uint32_t>(cap_sz, vmm_mapped_tokens + 256u);
++    const uint32_t next_toks = std::min<uint32_t>(cap_sz, mapped_toks + 256u);
 +
 +    auto add_tensor = [&](ggml_tensor * t) {
 +        if (!t || !t->buffer || !ggml_backend_buffer_is_vmm(t->buffer)) {
@@ -1503,7 +1512,7 @@ index f8c6afc5b..161f0135d 100644
 +            dbs.push_back({ dev, dfree, 0, 0 });
 +            entry = &dbs.back();
 +        }
-+        const size_t cur_b  = std::min<size_t>(ggml_nbytes(t), (size_t) vmm_mapped_tokens * t->nb[1]);
++        const size_t cur_b  = std::min<size_t>(ggml_nbytes(t), (size_t) mapped_toks * t->nb[1]);
 +        const size_t next_b = std::min<size_t>(ggml_nbytes(t), (size_t) next_toks * t->nb[1]);
 +        const size_t cur_slabs  = (cur_b  + VMM_SLAB - 1) / VMM_SLAB;
 +        const size_t next_slabs = (next_b + VMM_SLAB - 1) / VMM_SLAB;
@@ -1534,7 +1543,7 @@ index f8c6afc5b..161f0135d 100644
 +        return;
 +    }
 +
-+    const uint32_t mapped_pages = vmm_mapped_tokens / LLAMA_KV_PAGE_SIZE;
++    const uint32_t mapped_pages = mapped_toks / LLAMA_KV_PAGE_SIZE;
 +    uint32_t min_affordable_pages = page_pool->get_total_pages();
 +    bool any_tight = false;
 +    bool any_hard  = false;
@@ -1551,7 +1560,7 @@ index f8c6afc5b..161f0135d 100644
 +        } else if (d.bytes_per_256 > 0) {
 +            const size_t usable_extra = d.free_bytes - RECYCLE_MARGIN;
 +            const uint64_t extra_steps = usable_extra / std::max<size_t>(d.bytes_per_256, VMM_SLAB);
-+            if (extra_steps < (uint64_t) ((cap_sz - vmm_mapped_tokens + 255u) / 256u)) {
++            if (extra_steps < (uint64_t) ((cap_sz - mapped_toks + 255u) / 256u)) {
 +                any_tight = true;
 +                const uint32_t extra_pages = (uint32_t) std::min<uint64_t>(extra_steps * (256u / LLAMA_KV_PAGE_SIZE), page_pool->get_total_pages() - mapped_pages);
 +                min_affordable_pages = std::min(min_affordable_pages, mapped_pages + extra_pages);
@@ -1575,7 +1584,7 @@ index f8c6afc5b..161f0135d 100644
 +    // dequantizers read across all n_kv rows), so VMM physical mapping must cover the 256-padded bound.
 +    const uint32_t padded = n_tokens_needed > (UINT32_MAX - 255u) ? cap_sz : (uint32_t) GGML_PAD(n_tokens_needed, 256u);
 +    const uint32_t target = std::min<uint32_t>(cap_sz, std::max<uint32_t>(padded, 2048u));
-+    if (target <= vmm_mapped_tokens) {
++    if (target <= vmm_mapped_tokens.load(std::memory_order_acquire)) {
 +        return true;
 +    }
 +    for (const auto & layer : layers) {
@@ -1591,7 +1600,7 @@ index f8c6afc5b..161f0135d 100644
 +            }
 +        }
 +    }
-+    vmm_mapped_tokens = target;
++    vmm_mapped_tokens.store(target, std::memory_order_release);
 +    return true;
 +}
 +
@@ -1648,7 +1657,7 @@ index f8c6afc5b..161f0135d 100644
 +            }
 +        }
 +    }
-+    vmm_mapped_tokens = high_cell;
++    vmm_mapped_tokens.store(high_cell, std::memory_order_release);
 +}
 +
  llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
@@ -1660,7 +1669,7 @@ index f8c6afc5b..161f0135d 100644
  
      // worst case for graph reservation, only a unified cache splits into per-sequence lists
      n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
-@@ -3692,6 +3920,9 @@ bool llama_kv_cache_context::apply() {
+@@ -3692,6 +3921,9 @@ bool llama_kv_cache_context::apply() {
      kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
      n_kv      = kv->get_n_kv(sinfos[i_cur]);
      n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
@@ -1671,10 +1680,18 @@ index f8c6afc5b..161f0135d 100644
      return true;
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 4b6e26310..3b91d70a1 100644
+index 4b6e26310..346378990 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -157,6 +157,12 @@ public:
+@@ -5,6 +5,7 @@
+ #include "llama-kv-cells.h"
+ #include "llama-memory.h"
+ 
++#include <atomic>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -157,6 +158,12 @@ public:
      const llama_kv_cache * get_paged_kv_cache() const override;
      bool                   has_partial_state()  const override { return swa_type != LLAMA_SWA_TYPE_NONE; }
  
@@ -1687,18 +1704,18 @@ index 4b6e26310..3b91d70a1 100644
      //
      // llama_kv_cache specific API
      //
-@@ -416,6 +422,9 @@ private:
+@@ -416,6 +423,9 @@ private:
      bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
  
      void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 +
-+    bool     vmm_demand_paged  = false;
-+    uint32_t vmm_mapped_tokens = 0;
++    bool                  vmm_demand_paged = false;
++    std::atomic<uint32_t> vmm_mapped_tokens { 0 };
  };
  
  class llama_kv_cache_context : public llama_memory_context_i {
 diff --git a/src/llama-kv-page-pool.h b/src/llama-kv-page-pool.h
-index e61d28e1a..43c335eac 100644
+index e61d28e1a..f107ee58b 100644
 --- a/src/llama-kv-page-pool.h
 +++ b/src/llama-kv-page-pool.h
 @@ -141,6 +141,15 @@ public:
@@ -1778,7 +1795,50 @@ index e61d28e1a..43c335eac 100644
                      }
  
                      for (size_t idx = 0; idx < n_ok; ++idx) {
-@@ -953,6 +973,30 @@ public:
+@@ -928,6 +948,10 @@ public:
+     void get_stats(llama_kv_paged_stats & st) const {
+         std::lock_guard<std::mutex> lock(mu);
+ 
++        const uint32_t eff_cap = (vmm_max_affordable_pages > 0 && vmm_max_affordable_pages < n_pages)
++            ? vmm_max_affordable_pages
++            : n_pages;
++
+         uint32_t pinned    = 0;
+         uint32_t evictable = 0;
+         for (uint32_t p = 0; p < n_pages; ++p) {
+@@ -936,16 +960,27 @@ public:
+             }
+             if (pages[p].active_seq_refs > 0) {
+                 pinned++;
+-            } else if (pages[p].in_radix) {
++            } else if (pages[p].in_radix && p < eff_cap) {
+                 evictable++;
+             }
+         }
+ 
+-        const uint32_t free_cnt = (uint32_t) free_list.size();
++        const uint32_t total_free_cnt = (uint32_t) free_list.size();
++        uint32_t affordable_free_cnt  = total_free_cnt;
++        if (eff_cap < n_pages) {
++            affordable_free_cnt = 0;
++            for (auto it = free_list.rbegin(); it != free_list.rend(); ++it) {
++                if (*it >= eff_cap) {
++                    break;
++                }
++                affordable_free_cnt++;
++            }
++        }
++
+         st.page_size             = LLAMA_KV_PAGE_SIZE;
+         st.total_pages           = n_pages;
+-        st.free_pages            = free_cnt;
+-        st.used_pages            = n_pages >= free_cnt ? n_pages - free_cnt : 0;
++        st.free_pages            = affordable_free_cnt;
++        st.used_pages            = n_pages >= total_free_cnt ? n_pages - total_free_cnt : 0;
+         st.pinned_pages          = pinned;
+         st.evictable_radix_pages = evictable;
+         st.radix_cached_pages    = radix_cached_pages;
+@@ -953,6 +988,30 @@ public:
          st.recurrent_checkpoints = recurrent_ckpt_count;
      }
  
@@ -1809,7 +1869,7 @@ index e61d28e1a..43c335eac 100644
  private:
      static uint64_t hash_block(const llama_token * toks, uint64_t seed) {
          // 64-bit FNV-1a + SplitMix64 finalizer over 16 int32 token IDs + LoRA hash
-@@ -984,6 +1028,14 @@ private:
+@@ -984,6 +1043,14 @@ private:
          return snap;
      }
  
@@ -1824,7 +1884,7 @@ index e61d28e1a..43c335eac 100644
      void remove_from_free_list_locked(uint32_t page_id) {
          for (auto it = free_list.rbegin(); it != free_list.rend(); ++it) {
              if (*it == page_id) {
-@@ -1066,7 +1118,7 @@ private:
+@@ -1066,7 +1133,7 @@ private:
                  }
                  if (pg.active_seq_refs == 0 && !pg.in_radix) {
                      pg = kv_phys_page{};
@@ -1833,7 +1893,7 @@ index e61d28e1a..43c335eac 100644
                  }
              } else {
                  // If an exclusively-pinned Radix leaf page was partially truncated (max_p1 < 16),
-@@ -1269,18 +1321,35 @@ private:
+@@ -1269,18 +1336,35 @@ private:
      }
  
      int32_t alloc_phys_page_locked(llama_kv_cells & cells) {
@@ -2376,7 +2436,7 @@ index 09cae0ad8..1f97fe809 100644
  MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
      const char * mmproj_fname,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index f4d8113a4..b7645dc5c 100644
+index f4d8113a4..4a6c094db 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -26,6 +26,7 @@
@@ -2395,7 +2455,49 @@ index f4d8113a4..b7645dc5c 100644
  #include <utility>
  #include <fstream>
  
-@@ -1062,6 +1064,20 @@ public:
+@@ -146,6 +148,8 @@ enum slot_state {
+     SLOT_STATE_PROCESSING_PROMPT,
+     SLOT_STATE_DONE_PROMPT,
+     SLOT_STATE_GENERATING,
++    SLOT_STATE_PAUSED_VRAM,   // KV/RS swapped to Host-RAM L2 under multi-slot VRAM pressure
++    SLOT_STATE_RESUMING_VRAM, // restoring tail tokens after Host-RAM L2 prefix re-attachment
+ };
+ 
+ struct server_slot; // forward declaration
+@@ -351,6 +355,10 @@ struct server_slot {
+     slot_state state = SLOT_STATE_IDLE;
+ 
+     server_prompt prompt;
++    server_tokens paused_tokens;
++    bool          paused_was_generating = false;
++    bool          started_once          = false;
++    int32_t       last_gen_radix_ckpt   = 0;
+ 
+     bool prompt_save(server_prompt_cache & prompt_cache) const {
+         if (prompt.tokens.size() == 0) {
+@@ -485,6 +493,10 @@ struct server_slot {
+         audio_commit_rows.clear();
+         inp_embd.clear();
+         rt.reset();
++        paused_tokens.clear();
++        paused_was_generating = false;
++        started_once          = false;
++        last_gen_radix_ckpt   = 0;
+     }
+ 
+     void init_sampler() const {
+@@ -589,6 +601,10 @@ struct server_slot {
+         return state != SLOT_STATE_IDLE;
+     }
+ 
++    bool is_paused_vram() const {
++        return state == SLOT_STATE_PAUSED_VRAM;
++    }
++
+     bool can_speculate() const {
+         return !!spec;
+     }
+@@ -1062,6 +1078,20 @@ public:
      llama_model * model_tgt = nullptr;
  
      mtmd_context * mctx = nullptr;
@@ -2416,7 +2518,7 @@ index f4d8113a4..b7645dc5c 100644
      mtmd_helper_cap mtmd_cap = {};
      // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
      mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
-@@ -1306,11 +1322,21 @@ private:
+@@ -1306,11 +1336,21 @@ private:
          // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
          mtmd_memory_usage mmproj_usage = {{}, -1, false};
          int64_t mmproj_usage_t_us = 0;
@@ -2438,7 +2540,7 @@ index f4d8113a4..b7645dc5c 100644
  
          // optionally fit mmproj memory usage
          // on resume params_base already holds the margin from the first load
-@@ -1325,6 +1351,11 @@ private:
+@@ -1325,6 +1365,11 @@ private:
                  SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
                  GGML_ASSERT(!params_base.fit_params_target.empty());
                  for (auto & [dev, size] : mmproj_mem) {
@@ -2450,7 +2552,7 @@ index f4d8113a4..b7645dc5c 100644
                      if (params_base.fit_params_gpu_only) {
                          SRV_DBG("[mtmd] adding %.2f MiB to fit_params_device_extra for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
                          params_base.fit_params_device_extra[dev] += size;
-@@ -1452,12 +1483,20 @@ private:
+@@ -1452,12 +1497,20 @@ private:
                  }
              }
  
@@ -2476,7 +2578,7 @@ index f4d8113a4..b7645dc5c 100644
  
              init_opt.video_params.fps_target = params_base.video_fps;
              init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
-@@ -1475,7 +1514,16 @@ private:
+@@ -1475,7 +1528,16 @@ private:
              }
          }
  
@@ -2494,7 +2596,7 @@ index f4d8113a4..b7645dc5c 100644
          // the helper only knows about the built-in video decoder
          mtmd_cap.video = mtmd_cap.video || (mtmd_cap.vision && init_opt.video_params.decoder != nullptr);
  
-@@ -1595,7 +1643,7 @@ private:
+@@ -1595,7 +1657,7 @@ private:
              slot.n_ctx   = n_ctx_slot();
  
              slot.mctx                   = mctx;
@@ -2503,7 +2605,7 @@ index f4d8113a4..b7645dc5c 100644
  
              if (has_cap_tts()) {
                  slot.tts.ctx.init(ctx_tgt, mctx);
-@@ -1708,6 +1756,8 @@ private:
+@@ -1708,6 +1770,8 @@ private:
          // propagate new defaults back to caller
          params = params_base;
  
@@ -2512,7 +2614,7 @@ index f4d8113a4..b7645dc5c 100644
          if (!is_resume) {
              return init();
          }
-@@ -2081,8 +2131,200 @@ public:
+@@ -2081,8 +2145,200 @@ public:
          };
      }
  
@@ -2713,7 +2815,7 @@ index f4d8113a4..b7645dc5c 100644
      void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX, bool flush_l2 = true, bool save_ckpt = true) {
          if (!is_paged_kv_active()) {
              return;
-@@ -2247,7 +2489,7 @@ private:
+@@ -2247,7 +2503,7 @@ private:
          }
  
          slot.prompt.clear();
@@ -2722,7 +2824,7 @@ index f4d8113a4..b7645dc5c 100644
          slot.prompt.lora = slot.lora;
          for (uint32_t i = 0; i < matched_tgt; ++i) {
              slot.prompt.tokens.push_back(raw_toks[i]);
-@@ -2275,17 +2517,9 @@ private:
+@@ -2275,17 +2531,9 @@ private:
  
          if (can_commit) {
              slot_radix_commit(slot, (size_t) slot.prompt.n_tokens(), /* flush_l2 = */ true, /* save_ckpt = */ true);
@@ -2743,7 +2845,23 @@ index f4d8113a4..b7645dc5c 100644
              slot.prompt_clear();
          }
      }
-@@ -3450,18 +3684,7 @@ private:
+@@ -3447,21 +3695,23 @@ private:
+                     // this candidate's unpinned prompt & decode reserve) exceeds total reclaimable KV pages,
+                     // defer cleanly in queue_tasks until an active slot finishes and releases KV pages.
+                     if (is_paged_kv_active() && !task.tokens.empty()) {
++                        bool any_paused_vram = false;
++                        for (const auto & s : slots) {
++                            if (s.is_paused_vram() || s.state == SLOT_STATE_RESUMING_VRAM) {
++                                any_paused_vram = true;
++                                break;
++                            }
++                        }
++                        if (any_paused_vram) {
++                            SRV_DBG("deferring new task id=%d while an earlier slot is paused/resuming from Host-RAM L2\n", id_task);
++                            queue_tasks.defer(std::move(task));
++                            break;
++                        }
++
                          uint32_t n_active_slots = 0;
                          uint32_t reserved_active_pages = 0;
                          llama_kv_paged_stats kv_st = {};
@@ -2763,7 +2881,18 @@ index f4d8113a4..b7645dc5c 100644
  
                          if (have_st) {
                              for (const auto & s : slots) {
-@@ -3495,14 +3718,6 @@ private:
+@@ -3469,7 +3719,9 @@ private:
+                                     continue;
+                                 }
+                                 n_active_slots++;
+-                                const int32_t s_total_prompt = s.task->n_tokens();
++                                const int32_t s_total_prompt = (s.state == SLOT_STATE_RESUMING_VRAM || s.paused_was_generating)
++                                    ? (int32_t) s.paused_tokens.size()
++                                    : s.task->n_tokens();
+                                 const int32_t s_done_prompt  = std::min<int32_t>(s.prompt.n_tokens(), s_total_prompt);
+                                 const uint32_t s_rem_prompt  = (uint32_t) std::max<int32_t>(0, s_total_prompt - s_done_prompt);
+ 
+@@ -3495,14 +3747,6 @@ private:
                                  const size_t probe_len = text_prefix < task.tokens.size() ? text_prefix + 1 : task.tokens.size();
                                  const llama_token * probe_ptr = &static_cast<const server_tokens &>(task.tokens)[0];
  
@@ -2778,7 +2907,7 @@ index f4d8113a4..b7645dc5c 100644
                                  uint32_t cand_gen_reserve = 0;
                                  if (task.need_sampling()) {
                                      const int32_t c_max_gen = std::max<int32_t>(0, slot->n_ctx - (int32_t) task.n_tokens());
-@@ -3514,14 +3729,107 @@ private:
+@@ -3514,14 +3758,107 @@ private:
                                      }
                                  }
  
@@ -2888,7 +3017,7 @@ index f4d8113a4..b7645dc5c 100644
                              }
                          }
                      }
-@@ -3864,6 +4172,88 @@ private:
+@@ -3864,6 +4201,88 @@ private:
                      res->id = task.id;
                      queue_results.send(std::move(res));
                  } break;
@@ -2977,9 +3106,12 @@ index f4d8113a4..b7645dc5c 100644
          }
  
          return true;
-@@ -4021,13 +4411,17 @@ private:
+@@ -4020,14 +4439,20 @@ private:
+         // check if all slots are idle
          // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
          {
++            try_resume_paused_vram_slots();
++
              bool all_idle = true;
 +            int32_t n_active_slots = 0;
  
@@ -2989,7 +3121,7 @@ index f4d8113a4..b7645dc5c 100644
 -                    break;
 +                if (slot.is_processing()) {
 +                    n_active_slots++;
-+                    if (!slot.audio_wait) {
++                    if (!slot.audio_wait && !slot.is_paused_vram()) {
 +                        all_idle = false;
 +                    }
                  }
@@ -2998,7 +3130,7 @@ index f4d8113a4..b7645dc5c 100644
  
              if (all_idle) {
                  SRV_TRC("%s", "all slots are idle\n");
-@@ -4042,6 +4436,17 @@ private:
+@@ -4042,6 +4467,17 @@ private:
                  server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
                  task.id = queue_tasks.get_new_id();
                  queue_tasks.post(std::move(task));
@@ -3016,7 +3148,83 @@ index f4d8113a4..b7645dc5c 100644
              }
          }
  
-@@ -4570,7 +4975,7 @@ private:
+@@ -4096,7 +4532,11 @@ private:
+         int32_t off_next = 0;
+         int32_t n_batch = llama_n_batch(ctx_tgt);
+         for (int32_t off = 0; off < batch.size(); off = off_next) {
+-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
++            int32_t n_tokens = std::min(n_batch, batch.size() - off);
++            align_subbatch_or_strip_spec(off, n_batch, n_tokens);
++            if (n_tokens <= 0) {
++                break;
++            }
+             try {
+                 scoped_timer t(t_decode, n_decode);
+                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
+@@ -4321,6 +4761,19 @@ private:
+ 
+             generating.push_back(&slot);
+ 
++            if (is_paged_kv_active() &&
++                !slot.task->is_child() &&
++                !slot.task->is_stateless() &&
++                slot.task->params.cache_prompt &&
++                !is_enc_dec &&
++                slot.prompt.tokens.n_media() == 0 &&
++                slot.prompt.n_tokens() >= LLAMA_KV_PAGE_SIZE &&
++                (slot.prompt.n_tokens() % LLAMA_KV_PAGE_SIZE) == 0 &&
++                slot.prompt.n_tokens() >= slot.last_gen_radix_ckpt + 256) {
++                slot_radix_commit(slot, (size_t) slot.prompt.n_tokens(), /* flush_l2 = */ false, /* save_ckpt = */ true);
++                slot.last_gen_radix_ckpt = slot.prompt.n_tokens();
++            }
++
+             if (spec) {
+                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+ 
+@@ -4471,6 +4924,31 @@ private:
+                     return;
+                 }
+ 
++                if (slot.state == SLOT_STATE_RESUMING_VRAM) {
++                    const int32_t target_n = (int32_t) slot.paused_tokens.size();
++                    while (slot.prompt.n_tokens() < target_n && batch.size() < n_batch) {
++                        const int32_t cur_idx = slot.prompt.n_tokens();
++                        const llama_token cur_tok = slot.paused_tokens[cur_idx];
++                        const bool is_last_resume_tok = (cur_idx + 1 == target_n);
++                        const bool need_out = slot.need_embd() || (spec != nullptr && is_last_resume_tok);
++                        add_ok &= batch.add(slot.id,
++                            cur_tok,
++                            /* pos       = */ slot.prompt.tokens.pos_next(),
++                            /* output    = */ need_out,
++                            /* is_prompt = */ true);
++                        slot.prompt.tokens.push_back(cur_tok);
++                    }
++                    if (slot.prompt.n_tokens() == target_n) {
++                        slot.i_batch = batch.size() - 1;
++                    } else {
++                        slot.i_batch = -1;
++                    }
++                    if (!slot_batched) {
++                        slot_batched = &slot;
++                    }
++                    return;
++                }
++
+                 // this slot still has a prompt to be processed
+                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                     const auto & input_tokens = slot.task->tokens;
+@@ -4480,7 +4958,9 @@ private:
+ 
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
+-                        slot.stats.update_prompt_start();
++                        if (!slot.started_once) {
++                            slot.stats.update_prompt_start();
++                        }
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+ 
+@@ -4570,7 +5050,7 @@ private:
                              // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
                              bool radix_attached = false;
                              if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
@@ -3025,7 +3233,7 @@ index f4d8113a4..b7645dc5c 100644
                                      int32_t max_radix_past = std::min<int32_t>(slot.task->n_tokens() - 1, (int32_t) leading_text_prefix_len(input_tokens));
                                      if (slot.task->n_tokens_shared > 0) {
                                          max_radix_past = std::min(max_radix_past, slot.task->n_tokens_shared);
-@@ -4582,8 +4987,32 @@ private:
+@@ -4582,8 +5062,32 @@ private:
                                          max_radix_past = std::min(max_radix_past, slot.alora_invocation_start - 1);
                                      }
                                      if (max_radix_past >= LLAMA_KV_PAGE_SIZE) {
@@ -3060,7 +3268,7 @@ index f4d8113a4..b7645dc5c 100644
                                      }
                                  }
  
-@@ -4753,8 +5182,32 @@ private:
+@@ -4753,8 +5257,32 @@ private:
                                  }
  
                                  if (reuse.n_past == 0 && !reuse.ckpt) {
@@ -3095,7 +3303,41 @@ index f4d8113a4..b7645dc5c 100644
                                  }
  
                                  pos_next = reuse.pos_next;
-@@ -4833,12 +5286,28 @@ private:
+@@ -4782,15 +5310,19 @@ private:
+                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
+                         }
+ 
+-                        slot.stats.n_prompt_cached    = n_past;
+-                        slot.stats.n_prompt_processed = 0;
+-
+-                        metrics.add_prompt_cached(n_past);
++                        if (!slot.started_once) {
++                            slot.stats.n_prompt_cached    = n_past;
++                            slot.stats.n_prompt_processed = 0;
++                            metrics.add_prompt_cached(n_past);
++                        } else if (n_past > 0 && (uint64_t) n_past > slot.stats.n_prompt_cached) {
++                            metrics.add_prompt_cached((uint64_t) n_past - slot.stats.n_prompt_cached);
++                            slot.stats.n_prompt_cached = (uint64_t) n_past;
++                        }
+ 
+                         slot.prompt.tokens.keep_first(n_past);
+ 
+-                        // this is to signal the client that the request has started processing
+-                        if (slot.task->params.stream) {
++                        // this is to signal the client that the request has started processing (emit at most once per task)
++                        if (!slot.started_once && slot.task->params.stream) {
+                             if (slot.task->params.return_progress) {
+                                 // send initial 0% progress update if needed
+                                 send_partial_response(slot, {}, true);
+@@ -4799,6 +5331,7 @@ private:
+                                 send_partial_response(slot, {}, false, true);
+                             }
+                         }
++                        slot.started_once = true;
+                     } // end of SLOT_STATE_STARTED
+ 
+                     if (!slot.can_split()) {
+@@ -4833,12 +5366,28 @@ private:
                      // If previous prefill iteration stopped cleanly on a strategic 16-token page boundary,
                      // commit decoded blocks into the in-VRAM GPU RadixTree ONLY (flush_l2 = false so prefill
                      // never stalls on PCIe D2H KV reads or Host-RAM /dev/shm writes; L2 flushes on slot release).
@@ -3126,7 +3368,7 @@ index f4d8113a4..b7645dc5c 100644
                      }
  
                      // shared prompt prefix: once it is processed, the children continue from it with their own prompt
-@@ -4961,15 +5430,7 @@ private:
+@@ -4961,15 +5510,7 @@ private:
                      const int32_t radix_pre_suffix_stop = (need_radix_ckpt && radix_user_stop == 0 && slot.task->n_tokens() >= 2 * LLAMA_KV_PAGE_SIZE + 16 && slot.task->n_tokens() <= 4096)
                          ? ((slot.task->n_tokens() - 28) / LLAMA_KV_PAGE_SIZE) * LLAMA_KV_PAGE_SIZE
                          : 0;
@@ -3143,7 +3385,7 @@ index f4d8113a4..b7645dc5c 100644
  
                      // add prompt tokens for processing in the current batch
                      while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
-@@ -5018,7 +5479,7 @@ private:
+@@ -5018,7 +5559,7 @@ private:
                                  const bool is_end_ckpt        = (cur_n == radix_align_stop);
                                  const bool is_user_ckpt       = (radix_user_stop > 0 && cur_n == radix_user_stop);
                                  const bool is_pre_suffix_ckpt = (radix_pre_suffix_stop > 0 && cur_n == radix_pre_suffix_stop);
@@ -3152,7 +3394,511 @@ index f4d8113a4..b7645dc5c 100644
                                  if (is_end_ckpt || is_user_ckpt || is_pre_suffix_ckpt || is_coarse_ckpt) {
                                      break;
                                  }
-@@ -5769,7 +6230,7 @@ server_context_meta server_context::get_meta() const {
+@@ -5182,6 +5723,338 @@ private:
+         return true;
+     }
+ 
++    void strip_slot_spec_draft_in_batch(server_slot & slot, int32_t off) {
++        if (slot.spec_i_batch.size() <= 1) {
++            if (slot.spec_i_batch.size() == 1) {
++                slot.i_batch = slot.spec_i_batch[0];
++                slot.spec_i_batch.clear();
++                slot.spec_draft.clear();
++                slot.spec_is_replay = false;
++            }
++            return;
++        }
++        const int32_t s_beg   = slot.spec_i_batch.front();
++        const int32_t s_end   = slot.spec_i_batch.back() + 1;
++        const int32_t n_draft = s_end - (s_beg + 1);
++        if (s_beg < off || n_draft <= 0 || s_end > batch.size()) {
++            return;
++        }
++
++        batch.tokens.erase(batch.tokens.begin() + (s_beg + 1), batch.tokens.begin() + s_end);
++
++        for (auto & other : slots) {
++            if (&other == &slot) {
++                continue;
++            }
++            if (other.i_batch >= s_end) {
++                other.i_batch -= n_draft;
++            }
++            for (auto & idx : other.spec_i_batch) {
++                if (idx >= s_end) {
++                    idx -= n_draft;
++                }
++            }
++        }
++
++        if (slot.prompt.n_tokens() >= n_draft) {
++            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
++        }
++        if (ctx_dft) {
++            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, slot.prompt.tokens.pos_next(), -1);
++        }
++        slot.spec_draft.clear();
++        slot.spec_draft_q.clear();
++        slot.spec_i_batch.clear();
++        slot.spec_is_replay = false;
++        slot.i_batch        = s_beg;
++    }
++
++    void wake_deferred_tasks_if_no_paused_vram(int id_slot) {
++        for (const auto & s : slots) {
++            if (s.is_paused_vram() || s.state == SLOT_STATE_RESUMING_VRAM) {
++                return;
++            }
++        }
++        size_t n_idle = 0;
++        for (const auto & s : slots) {
++            if (!s.is_processing()) {
++                n_idle++;
++            }
++        }
++        for (size_t i = 0; i < n_idle; ++i) {
++            queue_tasks.pop_deferred_task(id_slot);
++        }
++    }
++
++    void align_subbatch_or_strip_spec(int32_t off, int32_t n_batch_cur, int32_t & n_tokens) {
++        if (off >= batch.size()) {
++            n_tokens = 0;
++            return;
++        }
++
++        while (true) {
++            n_tokens = std::min(n_batch_cur, batch.size() - off);
++
++            // First clamp n_tokens so `[off, off + n_tokens)` ends cleanly before any speculative group
++            // starting strictly after `off` rather than slicing mid-draft.
++            for (const auto & slot : slots) {
++                if (slot.spec_i_batch.empty()) {
++                    continue;
++                }
++                const int32_t s_beg = slot.spec_i_batch.front();
++                const int32_t s_end = slot.spec_i_batch.back() + 1;
++                if (s_beg > off && s_beg < off + n_tokens && s_end > off + n_tokens) {
++                    n_tokens = s_beg - off;
++                }
++            }
++
++            // If the speculative group starting right at `off` still exceeds `n_tokens` (because n_batch_cur
++            // is smaller than 1 + n_draft), strip optional draft tokens back to 1 base token and re-run
++            // clamping against subsequent slots' shifted `[s_beg, s_end)` ranges.
++            bool stripped_at_off = false;
++            for (auto & slot : slots) {
++                if (slot.spec_i_batch.empty()) {
++                    continue;
++                }
++                const int32_t s_beg = slot.spec_i_batch.front();
++                const int32_t s_end = slot.spec_i_batch.back() + 1;
++                if (s_beg == off && s_end > off + n_tokens) {
++                    strip_slot_spec_draft_in_batch(slot, off);
++                    stripped_at_off = true;
++                    break;
++                }
++            }
++            if (!stripped_at_off) {
++                break;
++            }
++        }
++    }
++
++    void unwind_slot_from_batch_tail(server_slot & victim, int32_t off) {
++        int32_t n_undecoded = 0;
++        for (int32_t k = batch.size() - 1; k >= off; --k) {
++            if (batch.tokens[k].id_slot != victim.id) {
++                continue;
++            }
++            batch.tokens.erase(batch.tokens.begin() + k);
++            n_undecoded++;
++            for (auto & other : slots) {
++                if (&other == &victim) {
++                    continue;
++                }
++                if (other.i_batch > k) {
++                    other.i_batch--;
++                }
++                for (auto & idx : other.spec_i_batch) {
++                    if (idx > k) {
++                        idx--;
++                    }
++                }
++            }
++        }
++        if (n_undecoded > 0) {
++            if (victim.state == SLOT_STATE_DONE_PROMPT) {
++                victim.state = SLOT_STATE_PROCESSING_PROMPT;
++            }
++            if (victim.prompt.n_tokens() >= n_undecoded) {
++                victim.prompt.tokens.keep_first(victim.prompt.n_tokens() - n_undecoded);
++            }
++            if (ctx_dft) {
++                llama_memory_seq_rm(llama_get_memory(ctx_dft), victim.id, victim.prompt.tokens.pos_next(), -1);
++            }
++        }
++        victim.spec_draft.clear();
++        victim.spec_draft_q.clear();
++        victim.spec_i_batch.clear();
++        victim.spec_is_replay = false;
++        victim.i_batch        = -1;
++
++        if (batch.slot_batched == &victim) {
++            batch.slot_batched = nullptr;
++            for (int32_t k = 0; k < batch.size(); ++k) {
++                if (server_slot * s = get_slot_by_id(batch.tokens[k].id_slot)) {
++                    if (s != &victim && s->is_processing() && !s->is_paused_vram()) {
++                        batch.slot_batched = s;
++                        break;
++                    }
++                }
++            }
++        }
++    }
++
++    bool try_pause_youngest_slot_to_l2(int32_t off) {
++        if (!is_paged_kv_active() || batch.has_embd()) {
++            return false;
++        }
++        int32_t n_resident     = 0;
++        int     oldest_task_id = INT32_MAX;
++        for (const auto & s : slots) {
++            if (!s.is_processing() || s.is_paused_vram() || s.state == SLOT_STATE_WAIT_OTHER || !s.task) {
++                continue;
++            }
++            n_resident++;
++            if (s.task->id < oldest_task_id) {
++                oldest_task_id = s.task->id;
++            }
++        }
++        if (n_resident < 2) {
++            return false;
++        }
++
++        server_slot * victim          = nullptr;
++        int           youngest_task_id = -1;
++        for (auto & s : slots) {
++            if (!s.is_processing() || s.is_paused_vram() || s.state == SLOT_STATE_WAIT_OTHER || !s.task) {
++                continue;
++            }
++            if (s.task->id <= oldest_task_id) {
++                continue;
++            }
++            if (s.task->type != SERVER_TASK_TYPE_COMPLETION || s.task->is_parent() || s.task->is_child() ||
++                s.audio_stream || s.rt || s.prompt.tokens.n_media() > 0) {
++                continue;
++            }
++            if (s.task->id > youngest_task_id) {
++                youngest_task_id = s.task->id;
++                victim           = &s;
++            }
++        }
++        if (!victim) {
++            return false;
++        }
++
++        unwind_slot_from_batch_tail(*victim, off);
++
++        const bool was_gen = (victim->state == SLOT_STATE_GENERATING) ||
++            (victim->state == SLOT_STATE_RESUMING_VRAM && victim->paused_was_generating);
++
++        if (victim->state == SLOT_STATE_GENERATING) {
++            victim->paused_tokens = victim->prompt.tokens.clone();
++        }
++        victim->paused_was_generating = was_gen;
++
++        const size_t n_decoded = (size_t) std::max<int32_t>(0, victim->prompt.n_tokens());
++        const size_t n_aligned = (n_decoded / LLAMA_KV_PAGE_SIZE) * LLAMA_KV_PAGE_SIZE;
++        if (n_aligned >= LLAMA_KV_PAGE_SIZE && !victim->task->is_stateless() && !is_enc_dec) {
++            slot_radix_commit(*victim, n_aligned, /* flush_l2 = */ true, /* save_ckpt = */ true);
++        }
++
++        const size_t total_saved = was_gen ? victim->paused_tokens.size() : (size_t) victim->task->n_tokens();
++        SRV_INF("KV/VRAM pressure: pausing youngest active slot %d (task %d, %zu decoded / %zu saved tokens) to Host-RAM L2\n",
++                victim->id, victim->task->id, n_decoded, total_saved);
++
++        victim->prompt_clear();
++        size_t fkv = 0, frs = 0;
++        if (ctx_tgt) {
++            llama_context_vram_trim(ctx_tgt, true, false, &fkv, &frs);
++        }
++        if (ctx_dft) {
++            llama_context_vram_trim(ctx_dft, true, false, &fkv, &frs);
++        }
++        victim->state = SLOT_STATE_PAUSED_VRAM;
++        return true;
++    }
++
++    void try_resume_paused_vram_slots() {
++        server_slot * oldest_paused  = nullptr;
++        int           oldest_task_id = INT32_MAX;
++        int32_t       n_resident     = 0;
++
++        for (auto & s : slots) {
++            if (!s.is_processing() || !s.task) {
++                continue;
++            }
++            if (s.is_paused_vram()) {
++                if (s.task->id < oldest_task_id) {
++                    oldest_task_id = s.task->id;
++                    oldest_paused  = &s;
++                }
++            } else if (s.state != SLOT_STATE_WAIT_OTHER) {
++                n_resident++;
++            }
++        }
++        if (!oldest_paused) {
++            return;
++        }
++
++        if (n_resident > 0 && is_paged_kv_active()) {
++            llama_kv_paged_stats kv_st = {};
++            if (!query_clamped_paged_kv_stats(kv_st)) {
++                return;
++            }
++            uint32_t reserved_resident_pages = 0;
++            for (const auto & s : slots) {
++                if (!s.is_processing() || s.is_paused_vram() || s.state == SLOT_STATE_WAIT_OTHER || !s.task) {
++                    continue;
++                }
++                const int32_t s_total_prompt = s.state == SLOT_STATE_RESUMING_VRAM
++                    ? (int32_t) s.paused_tokens.size()
++                    : s.task->n_tokens();
++                const int32_t s_done_prompt  = std::min<int32_t>(s.prompt.n_tokens(), s_total_prompt);
++                const uint32_t s_rem_prompt  = (uint32_t) std::max<int32_t>(0, s_total_prompt - s_done_prompt);
++                uint32_t s_rem_gen = 0;
++                if (s.task->need_sampling()) {
++                    const int32_t s_max_gen = std::max<int32_t>(0, s.n_ctx - std::max<int32_t>(s_total_prompt, s.prompt.n_tokens()));
++                    if (s.n_predict_max >= 0) {
++                        const int32_t rem_pred = std::max<int32_t>(0, s.n_predict_max - (int32_t) s.stats.n_gen);
++                        s_rem_gen = (uint32_t) std::min<int32_t>(std::min<int32_t>(rem_pred, 2048), s_max_gen);
++                    } else {
++                        s_rem_gen = (uint32_t) std::min<int32_t>(1024, s_max_gen);
++                    }
++                }
++                reserved_resident_pages += (s_rem_prompt + s_rem_gen + kv_st.page_size - 1) / kv_st.page_size + (spec ? 2U : 1U);
++            }
++
++            const uint32_t paused_toks = oldest_paused->paused_was_generating
++                ? (uint32_t) oldest_paused->paused_tokens.size()
++                : (uint32_t) oldest_paused->task->n_tokens();
++            uint32_t paused_gen_res = 0;
++            if (oldest_paused->task->need_sampling()) {
++                const int32_t p_max_gen = std::max<int32_t>(0, oldest_paused->n_ctx - (int32_t) paused_toks);
++                if (oldest_paused->n_predict_max >= 0) {
++                    const int32_t rem_pred = std::max<int32_t>(0, oldest_paused->n_predict_max - (int32_t) oldest_paused->stats.n_gen);
++                    paused_gen_res = (uint32_t) std::min<int32_t>(std::min<int32_t>(rem_pred, 2048), p_max_gen);
++                } else {
++                    paused_gen_res = (uint32_t) std::min<int32_t>(1024, p_max_gen);
++                }
++            }
++            constexpr uint32_t HYSTERESIS_PAGES = 64U;
++            const uint32_t paused_need_pages = (paused_toks + paused_gen_res + kv_st.page_size - 1) / kv_st.page_size + HYSTERESIS_PAGES;
++            const uint32_t avail_pages = kv_st.free_pages + kv_st.evictable_radix_pages;
++            if (avail_pages < reserved_resident_pages + paused_need_pages) {
++                return;
++            }
++        }
++
++        if (!oldest_paused->paused_was_generating) {
++            oldest_paused->paused_tokens.clear();
++            oldest_paused->state = SLOT_STATE_STARTED;
++            SRV_INF("resuming paused prompt slot %d (task %d) from Host-RAM L2\n",
++                    oldest_paused->id, oldest_paused->task->id);
++            wake_deferred_tasks_if_no_paused_vram(oldest_paused->id);
++            return;
++        }
++
++        const int32_t total_paused = (int32_t) oldest_paused->paused_tokens.size();
++        const int32_t matched = slot_radix_match_and_attach(*oldest_paused, oldest_paused->paused_tokens, total_paused);
++        SRV_INF("resuming paused generating slot %d (task %d): restored %d / %d tokens from Host-RAM L2\n",
++                oldest_paused->id, oldest_paused->task->id, matched, total_paused);
++
++        if (matched >= total_paused) {
++            oldest_paused->paused_tokens.clear();
++            oldest_paused->paused_was_generating = false;
++            oldest_paused->last_gen_radix_ckpt   = (total_paused / LLAMA_KV_PAGE_SIZE) * LLAMA_KV_PAGE_SIZE;
++            oldest_paused->state   = SLOT_STATE_GENERATING;
++            oldest_paused->i_batch = -1;
++            if (oldest_paused->can_speculate()) {
++                common_speculative_begin(spec.get(), oldest_paused->id, oldest_paused->prompt.tokens.get_text_tokens());
++            }
++            wake_deferred_tasks_if_no_paused_vram(oldest_paused->id);
++        } else {
++            oldest_paused->state = SLOT_STATE_RESUMING_VRAM;
++        }
++    }
++
+     // returns true = success ; false = retry with smaller batch size
+     // throw std::runtime_error on fatal error
+     bool decode(int32_t & n_batch, int32_t off) {
+@@ -5226,12 +6099,55 @@ private:
+         });
+ 
+         if (ret != 0) {
++            if (ret == 1) {
++                if (try_clear_idle_slots()) {
++                    return false;
++                }
++                if (try_pause_youngest_slot_to_l2(off)) {
++                    n_batch = llama_n_batch(ctx_tgt);
++                    return false;
++                }
++            }
+             {
+                 std::string err;
+ 
+                 if (n_batch == 1 && ret == 1) {
+-                    // TODO: try to terminate only the largest active slot/sequence and continue with the rest
+-                    //       need to remove the tokens from the current batch too
++                    server_slot * largest_slot = nullptr;
++                    int32_t       largest_toks = -1;
++                    int32_t       n_resident   = 0;
++                    for (auto & slot : slots) {
++                        if (!slot.is_processing() || slot.is_paused_vram() || slot.state == SLOT_STATE_WAIT_OTHER) {
++                            continue;
++                        }
++                        n_resident++;
++                        const int32_t stoks = slot.prompt.n_tokens();
++                        if (stoks > largest_toks) {
++                            largest_toks = stoks;
++                            largest_slot = &slot;
++                        }
++                    }
++                    if (largest_slot && n_resident > 1) {
++                        const int evicted_task_id = largest_slot->task ? largest_slot->task->id : -1;
++                        const bool evicted_is_parent = largest_slot->task && largest_slot->task->is_parent();
++                        SRV_ERR("Context size has been exceeded on slot %d (task %d, %d tokens); releasing largest slot so %d sibling slot(s) continue\n",
++                                largest_slot->id, evicted_task_id, largest_toks, n_resident - 1);
++                        unwind_slot_from_batch_tail(*largest_slot, off);
++                        send_error(*largest_slot, "Context size has been exceeded.");
++                        largest_slot->release();
++                        largest_slot->prompt_clear();
++                        if (evicted_is_parent && evicted_task_id >= 0) {
++                            for (auto & child_slot : slots) {
++                                if (child_slot.state == SLOT_STATE_WAIT_OTHER &&
++                                    child_slot.task && child_slot.task->id_parent == evicted_task_id) {
++                                    send_error(child_slot, "Context size has been exceeded.");
++                                    child_slot.release();
++                                    child_slot.prompt_clear();
++                                }
++                            }
++                        }
++                        n_batch = llama_n_batch(ctx_tgt);
++                        return false;
++                    }
+                     err = "Context size has been exceeded.";
+                 }
+ 
+@@ -5240,35 +6156,36 @@ private:
+                 }
+ 
+                 if (ret < -1) {
+-                    // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
+                     err = "Compute error.";
+                 }
+ 
+-                // TODO: handle ret == 2 (abort) when we start aborting
+-
+                 if (!err.empty()) {
+                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
+ 
+                     for (auto & slot : slots) {
+-                        if (slot.is_processing()) {
++                        if (slot.is_processing() && !slot.is_paused_vram()) {
+                             send_error(slot, err);
+                             slot.release();
+-
+-                            // note: it's complicated to keep track of how much of the current batch has been
+-                            //       processed before the error occurred, so we simply clear the entire context
+                             slot.prompt_clear();
+                         }
+                     }
++                    bool any_paused_left = false;
++                    for (const auto & slot : slots) {
++                        if (slot.is_paused_vram()) {
++                            any_paused_left = true;
++                            break;
++                        }
++                    }
++                    if (any_paused_left) {
++                        batch.truncate(off);
++                        return false;
++                    }
+ 
+-                    // stop, do not retry with smaller batch size
+                     throw std::runtime_error(err);
+                 }
+             }
+ 
+-            // retry with half the batch size to try to find a free slot in the KV cache
+-            if (!try_clear_idle_slots()) {
+-                n_batch /= 2;
+-            }
++            n_batch /= 2;
+ 
+             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
+ 
+@@ -5332,6 +6249,13 @@ private:
+         // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
+         // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840
+         iterate(slots, [&](server_slot & slot) {
++            if (slot.spec_i_batch.empty()) {
++                return;
++            }
++            // Skip speculative groups deferred intact to a later sub-batch (`>= off + n_batch_tokens`).
++            if (slot.spec_i_batch.front() >= off + n_batch_tokens) {
++                return;
++            }
+             for (auto & i : slot.spec_i_batch) {
+                 if (!is_inside_view(i)) {
+                     throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
+@@ -5357,6 +6281,21 @@ private:
+                 return;
+             }
+ 
++            if (slot.state == SLOT_STATE_RESUMING_VRAM) {
++                if (slot.prompt.n_tokens() >= (int32_t) slot.paused_tokens.size()) {
++                    slot.paused_tokens.clear();
++                    slot.paused_was_generating = false;
++                    slot.last_gen_radix_ckpt   = (slot.prompt.n_tokens() / LLAMA_KV_PAGE_SIZE) * LLAMA_KV_PAGE_SIZE;
++                    slot.state   = SLOT_STATE_GENERATING;
++                    slot.i_batch = -1;
++                    if (slot.can_speculate()) {
++                        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
++                    }
++                    wake_deferred_tasks_if_no_paused_vram(slot.id);
++                }
++                return;
++            }
++
+             if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
+                     // prompt evaluated for embedding
+@@ -5449,14 +6388,20 @@ private:
+                     slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+                 return;
+             }
++            if (!is_inside_view(slot.spec_i_batch.front())) {
++                return;
++            }
+ 
+             // save the original draft size
+             const size_t n_draft = slot.spec_draft.size();
+ 
+             GGML_ASSERT(n_draft > 0);
+ 
+-            // batch indices of the draft tokens, used to get the token probabilities below
++            // translate global batch indices into local sub-batch `batch.view` coordinates `[0, n_batch_tokens)`
+             auto spec_i_batch = std::move(slot.spec_i_batch);
++            for (auto & idx : spec_i_batch) {
++                idx -= off;
++            }
+ 
+             // verify and try to accept the draft
+             {
+@@ -5769,7 +6714,7 @@ server_context_meta server_context::get_meta() const {
          /* model_tags              */ impl->model_tags,
          /* model_path              */ impl->params_base.model.path,
          /* model_output_modalities */ server_model_output_modalities(impl->model_tgt, impl->has_cap_chat(), impl->has_cap_tts()),
@@ -3161,7 +3907,7 @@ index f4d8113a4..b7645dc5c 100644
          /* has_inp_image           */ impl->chat_params.allow_image,
          /* has_inp_audio           */ impl->chat_params.allow_audio,
          /* has_inp_video           */ impl->chat_params.allow_video,
-@@ -5888,16 +6349,62 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5888,16 +6833,62 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
  
          // process prompt
          std::vector<server_tokens> inputs;
@@ -3228,7 +3974,7 @@ index f4d8113a4..b7645dc5c 100644
          }
  
          // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
-@@ -7227,6 +7734,62 @@ void server_routes::init_routes() {
+@@ -7227,6 +8218,62 @@ void server_routes::init_routes() {
          res->ok(result->to_json());
          return res;
      };
