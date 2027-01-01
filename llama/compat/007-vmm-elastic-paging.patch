@@ -1140,14 +1140,14 @@ index d9cd4f936..927fee4ab 100644
 +LLAMA_API llama_vram_context_stats llama_context_vram_get_stats   (const struct llama_context * ctx);
 +LLAMA_API void                     llama_context_vram_trim        (      struct llama_context * ctx, bool trim_kv, bool trim_rs, size_t * out_freed_kv, size_t * out_freed_rs);
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index f8c6afc5b..dbffe56a0 100644
+index f8c6afc5b..116f049f1 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -227,6 +227,12 @@ llama_kv_cache::llama_kv_cache(
          if (offload) {
              auto * dev = model.dev_layer(il);
              buft = ggml_backend_dev_buffer_type(dev);
-+            if (!no_alloc && !v_trans && page_pool != nullptr && !other) {
++            if (!no_alloc && !v_trans && n_stream == 1 && page_pool != nullptr && !other) {
 +                if (auto * vmm_buft = ggml_backend_dev_vmm_buffer_type(dev, GGML_VMM_BUFFER_USAGE_KV)) {
 +                    buft = vmm_buft;
 +                    vmm_demand_paged = true;
@@ -1186,18 +1186,21 @@ index f8c6afc5b..dbffe56a0 100644
      if (page_pool && n_stream == 1) {
          page_pool->on_apply_ubatch(v_cells[0], sinfo.idxs[0], ubatch);
      }
-@@ -3629,11 +3651,87 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+@@ -3629,11 +3651,96 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
  // llama_kv_cache_context
  //
  
-+void llama_kv_cache::ensure_kv_tokens_mapped(uint32_t n_tokens_needed) {
++bool llama_kv_cache::ensure_kv_tokens_mapped(uint32_t n_tokens_needed) {
 +    if (!vmm_demand_paged) {
-+        return;
++        return true;
 +    }
 +    const uint32_t cap_sz = get_size();
-+    const uint32_t target = std::min<uint32_t>(cap_sz, std::max<uint32_t>(n_tokens_needed, 2048u));
++    // get_n_kv() and get_n_kv_rows() pad views to 256-token multiples (and Q8_0->F16 FlashAttention
++    // dequantizers read across all n_kv rows), so VMM physical mapping must cover the 256-padded bound.
++    const uint32_t padded = n_tokens_needed > (UINT32_MAX - 255u) ? cap_sz : (uint32_t) GGML_PAD(n_tokens_needed, 256u);
++    const uint32_t target = std::min<uint32_t>(cap_sz, std::max<uint32_t>(padded, 2048u));
 +    if (target <= vmm_mapped_tokens) {
-+        return;
++        return true;
 +    }
 +    for (const auto & layer : layers) {
 +        for (ggml_tensor * t : { layer.k, layer.v }) {
@@ -1206,10 +1209,14 @@ index f8c6afc5b..dbffe56a0 100644
 +            }
 +            const size_t t_off = (size_t)((const char *)t->data - (const char *)ggml_backend_buffer_get_base(t->buffer));
 +            const size_t bytes = std::min<size_t>(ggml_nbytes(t), (size_t)target * t->nb[1]);
-+            ggml_backend_vmm_ensure_range_mapped(t->buffer, t_off, bytes);
++            if (!ggml_backend_vmm_ensure_range_mapped(t->buffer, t_off, bytes)) {
++                LLAMA_LOG_ERROR("%s: failed to map VMM KV cache pages (target=%u, bytes=%zu)\n", __func__, target, bytes);
++                return false;
++            }
 +        }
 +    }
 +    vmm_mapped_tokens = target;
++    return true;
 +}
 +
 +void llama_kv_cache::vmm_get_stats(vmm_mem_stats & st) const {
@@ -1244,9 +1251,11 @@ index f8c6afc5b..dbffe56a0 100644
 +    if (!trim_kv || !vmm_demand_paged || !page_pool || v_cells.empty()) {
 +        return;
 +    }
-+    const uint32_t cap_sz = get_size();
++    const uint32_t cap_sz    = get_size();
 +    page_pool->evict_all_unpinned_radix_pages(v_cells[0]);
-+    const uint32_t high_cell = std::min<uint32_t>(cap_sz, std::max<uint32_t>(std::min<uint32_t>(cap_sz, 2048u), page_pool->highest_allocated_cell_p1()));
++    const uint32_t raw_high  = page_pool->highest_allocated_cell_p1();
++    const uint32_t pad_high  = raw_high > (UINT32_MAX - 255u) ? cap_sz : (uint32_t) GGML_PAD(raw_high, 256u);
++    const uint32_t high_cell = std::min<uint32_t>(cap_sz, std::max<uint32_t>(std::min<uint32_t>(cap_sz, 2048u), pad_high));
 +
 +    for (const auto & layer : layers) {
 +        for (ggml_tensor * t : { layer.k, layer.v }) {
@@ -1275,8 +1284,18 @@ index f8c6afc5b..dbffe56a0 100644
  
      // worst case for graph reservation, only a unified cache splits into per-sequence lists
      n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+@@ -3692,6 +3799,9 @@ bool llama_kv_cache_context::apply() {
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
++    if (!kv->ensure_kv_tokens_mapped(std::max<uint32_t>(n_kv > 0 ? (uint32_t) n_kv : 0u, n_kv_rows))) {
++        return false;
++    }
+ 
+     return true;
+ }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 4b6e26310..7f281fad7 100644
+index 4b6e26310..8c428314c 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -157,6 +157,11 @@ public:
@@ -1286,7 +1305,7 @@ index 4b6e26310..7f281fad7 100644
 +    void vmm_get_stats(vmm_mem_stats & st) const override;
 +    void vmm_trim(bool trim_kv, bool trim_rs, size_t & freed_kv, size_t & freed_rs) override;
 +    bool is_vmm_demand_paged() const { return vmm_demand_paged; }
-+    void ensure_kv_tokens_mapped(uint32_t n_tokens_needed);
++    bool ensure_kv_tokens_mapped(uint32_t n_tokens_needed);
 +
      //
      // llama_kv_cache specific API

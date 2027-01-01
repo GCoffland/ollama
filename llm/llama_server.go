@@ -193,6 +193,7 @@ type llamaServerRunner struct {
 	loadActivity  atomic.Int64
 	loadTracking  atomic.Bool
 	rawEmbeddings bool
+	closeMu       sync.Mutex
 	splitDirs     []string
 
 	sem *semaphore.Weighted
@@ -3788,8 +3789,10 @@ func (s *llamaServerRunner) Close() error {
 }
 
 func (s *llamaServerRunner) stopProcess() error {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 	if s.cmd != nil && s.cmd.Process != nil {
-		if s.cmd.ProcessState != nil {
+		if s.HasExited() {
 			return nil
 		}
 		slog.Debug("stopping llama-server", "pid", s.Pid())

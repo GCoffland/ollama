@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"math"
 	"net"
 	"os"
@@ -602,14 +603,121 @@ func (s *Scheduler) orderedWaitQueueSnapshot() []*LlmRequest {
 	return out
 }
 
-func (s *Scheduler) drainPendingToWaitQueue() {
+func (s *Scheduler) drainPendingToWaitQueue() int {
+	drained := 0
 	for {
 		select {
 		case req := <-s.pendingReqCh:
 			s.enqueueWaiter(req)
+			drained++
 		default:
+			return drained
+		}
+	}
+}
+
+func (s *Scheduler) armIdleRunnerExpirationLocked(runner *runnerRef, minGrace time.Duration) {
+	dur := runner.sessionDuration
+	if dur < minGrace {
+		dur = minGrace
+	}
+	if dur <= 0 {
+		slog.Debug("runner with zero duration has gone idle, expiring to unload", "runner", runner)
+		if runner.expireTimer != nil {
+			runner.expireTimer.Stop()
+			runner.expireTimer = nil
+		}
+		s.expiredCh <- runner
+		return
+	}
+	if runner.expireTimer == nil {
+		slog.Debug("runner with non-zero duration has gone idle, adding timer", "runner", runner, "duration", dur)
+		runner.expireTimer = time.AfterFunc(dur, func() {
+			slog.Debug("timer expired, expiring to unload", "runner", runner)
+			runner.refMu.Lock()
+			defer runner.refMu.Unlock()
+			if runner.expireTimer != nil {
+				runner.expireTimer.Stop()
+				runner.expireTimer = nil
+			}
+			s.expiredCh <- runner
+		})
+	} else {
+		slog.Debug("runner with non-zero duration has gone idle, resetting timer", "runner", runner, "duration", dur)
+		runner.expireTimer.Reset(dur)
+	}
+	runner.expiresAt = time.Now().Add(dur)
+}
+
+func (s *Scheduler) hasCompatibleLiveWaiterForLoad(modelKey string, primaryNumCtx int, exclude *LlmRequest) bool {
+	if modelKey == "" {
+		return false
+	}
+	if s.drainPendingToWaitQueue() > 0 {
+		s.notifySchedulerWake()
+	}
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
+	for _, w := range s.waitQueue {
+		if w == nil || w.req == nil || w.req == exclude {
+			continue
+		}
+		if w.req.ctx == nil || w.req.ctx.Err() != nil {
+			continue
+		}
+		if schedulerModelKey(w.req.model) != modelKey {
+			continue
+		}
+		if !w.req.numCtxAuto && primaryNumCtx > 0 && w.req.opts.NumCtx > primaryNumCtx {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Scheduler) sharedModelLoadContext(primaryReq *LlmRequest) (context.Context, context.CancelFunc) {
+	baseCtx := s.lifecycleCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if primaryReq == nil || primaryReq.ctx == nil {
+		return context.WithCancel(baseCtx)
+	}
+	modelKey := schedulerModelKey(primaryReq.model)
+	primaryNumCtx := primaryReq.opts.NumCtx
+	primaryCtx := primaryReq.ctx
+	loadCtx, cancel := context.WithCancelCause(baseCtx)
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-loadCtx.Done():
+			return
+		case <-primaryCtx.Done():
+		}
+		if !s.hasCompatibleLiveWaiterForLoad(modelKey, primaryNumCtx, primaryReq) {
+			cancel(primaryCtx.Err())
 			return
 		}
+		slog.Info("initiating request canceled during model load; continuing load for queued live waiters", "model", modelKey)
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-loadCtx.Done():
+				return
+			case <-ticker.C:
+				if !s.hasCompatibleLiveWaiterForLoad(modelKey, primaryNumCtx, primaryReq) {
+					cancel(primaryCtx.Err())
+					return
+				}
+			}
+		}
+	}()
+	return loadCtx, func() {
+		cancel(nil)
+		<-watcherDone
 	}
 }
 

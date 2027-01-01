@@ -83,6 +83,7 @@ type Scheduler struct {
 	unloadedCh    chan any
 	cachePruneCh  chan struct{}
 	wakeSchedCh   chan struct{}
+	lifecycleCtx  context.Context //nolint:containedctx
 
 	waitMu              sync.Mutex
 	waitQueue           []*queuedWaiter
@@ -228,6 +229,7 @@ func InitScheduler(ctx context.Context) *Scheduler {
 		unloadedCh:         make(chan any, maxQueue),
 		cachePruneCh:       make(chan struct{}, 1),
 		wakeSchedCh:        make(chan struct{}, 1),
+		lifecycleCtx:       ctx,
 		loaded:             make(map[string][]*runnerRef),
 		hostKVCacheDir:     hostDir,
 		ownsHostKVCacheDir: ownsDir,
@@ -383,6 +385,9 @@ func (s *Scheduler) getRunnerWithCtxSource(c context.Context, m *Model, opts api
 // Returns immediately, spawns go routines for the scheduler which will shutdown when ctx is done
 func (s *Scheduler) Run(ctx context.Context) {
 	slog.Debug("starting llm scheduler")
+	if ctx != nil {
+		s.lifecycleCtx = ctx
+	}
 	s.completedLoopActive.Store(true)
 	go mlxrunner.RunCacheCleanup(ctx, s.cachePruneCh)
 	go func() {
@@ -776,31 +781,7 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 			runner.refreshKVTelemetry(ctx)
 			runner.refMu.Lock()
 			if runner.refCount <= 0 && runner.inFlightPending == 0 {
-				if runner.sessionDuration <= 0 {
-					slog.Debug("runner with zero duration has gone idle, expiring to unload", "runner", runner)
-					if runner.expireTimer != nil {
-						runner.expireTimer.Stop()
-						runner.expireTimer = nil
-					}
-					s.expiredCh <- runner
-				} else if runner.expireTimer == nil {
-					slog.Debug("runner with non-zero duration has gone idle, adding timer", "runner", runner, "duration", runner.sessionDuration)
-					runner.expireTimer = time.AfterFunc(runner.sessionDuration, func() {
-						slog.Debug("timer expired, expiring to unload", "runner", runner)
-						runner.refMu.Lock()
-						defer runner.refMu.Unlock()
-						if runner.expireTimer != nil {
-							runner.expireTimer.Stop()
-							runner.expireTimer = nil
-						}
-						s.expiredCh <- runner
-					})
-					runner.expiresAt = time.Now().Add(runner.sessionDuration)
-				} else {
-					slog.Debug("runner with non-zero duration has gone idle, resetting timer", "runner", runner, "duration", runner.sessionDuration)
-					runner.expireTimer.Reset(runner.sessionDuration)
-					runner.expiresAt = time.Now().Add(runner.sessionDuration)
-				}
+				s.armIdleRunnerExpirationLocked(runner, 0)
 			}
 			slog.Debug("after processing request finished event", "runner", runner, "refCount", runner.refCount)
 			runner.refMu.Unlock()
@@ -1229,15 +1210,20 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			"overhead", format.HumanBytes2(envconfig.GpuOverhead()))
 	}
 
-	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
+	loadCtx, cancelLoad := s.sharedModelLoadContext(req)
+	gpuIDs, err := llama.Load(loadCtx, systemInfo, loadGpus, requireFull)
 	if err != nil {
+		cancelLoad()
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
 				s.activeLoading.Close()
 				s.activeLoading = nil
-				req.errCh <- err
+				select {
+				case req.errCh <- err:
+				default:
+				}
 				return false
 			}
 			return true
@@ -1273,7 +1259,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			return true
 		}
 
-		req.errCh <- err
+		select {
+		case req.errCh <- err:
+		default:
+		}
 		return false
 	}
 	logTemplateSelection(req.model)
@@ -1388,12 +1377,16 @@ iGPUScan:
 
 	req.assignedRunner = runner
 	go func() {
+		defer cancelLoad()
 		defer runner.refMu.Unlock()
-		if err = llama.WaitUntilRunning(req.ctx); err != nil {
+		if err = llama.WaitUntilRunning(loadCtx); err != nil {
 			runner.inFlightPending = 0
 			runner.loading = false
 			slog.Error("error loading llama server", "error", err)
-			req.errCh <- err
+			select {
+			case req.errCh <- err:
+			default:
+			}
 			slog.Debug("triggering expiration for failed load", "runner", runner)
 			s.expiredCh <- runner
 			return
@@ -1403,13 +1396,30 @@ iGPUScan:
 			runner.pid = llama.Pid()
 		}
 		runner.inFlightPending = 0
-		runner.refCount++
 		runner.loading = false
 		if provider, ok := llama.(llm.KVPagedStatsProvider); ok {
-			if st, valid := provider.FetchKVPagedStats(req.ctx); valid {
+			if st, valid := provider.FetchKVPagedStats(loadCtx); valid {
 				runner.applyKVPagedStatsLocked(st)
 			}
 		}
+		if req.ctx.Err() != nil {
+			select {
+			case req.errCh <- req.ctx.Err():
+			default:
+			}
+			grace := time.Duration(0)
+			loadedNumCtx := 0
+			if runner.Options != nil {
+				loadedNumCtx = runner.Options.NumCtx
+			}
+			if s.hasCompatibleLiveWaiterForLoad(runner.modelKey, loadedNumCtx, req) {
+				grace = 5 * time.Second
+			}
+			s.armIdleRunnerExpirationLocked(runner, grace)
+			s.notifySchedulerWake()
+			return
+		}
+		runner.refCount++
 		runner.reserveKVForRequestLocked(req)
 		go func() {
 			<-req.ctx.Done()

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -705,4 +706,248 @@ func TestPsPhysicalSize100PercentGPUAndRetryQueueSuperseding(t *testing.T) {
 	needEvict2 := sCo.load(reqBig, sysInfo, gpusAfter, true)
 	require.False(t, needEvict2, "Pass 2 after VMM partial weight park MUST load without evicting donor runner on 80%% check")
 }
+
+type blockingLoadLlm struct {
+	mockLlm
+	loadStarted chan struct{}
+	releaseLoad <-chan struct{}
+}
+
+func (b *blockingLoadLlm) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
+	select {
+	case b.loadStarted <- struct{}{}:
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return nil, fmt.Errorf("timed out waiting for llama-server to start: %w", ctx.Err())
+	case <-b.releaseLoad:
+	}
+	return b.mockLlm.Load(ctx, systemInfo, gpus, requireFull)
+}
+
+func (b *blockingLoadLlm) WaitUntilRunning(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func TestSharedModelLoadSurvivesHeadWaiterTimeout(t *testing.T) {
+	schedCtx, cancelSched := context.WithCancel(context.Background())
+	defer cancelSched()
+
+	ggufPath := writeExecutableLlamaGGUFForServerTest(t, 2, 128, 4, 256, 4096)
+	m := &Model{
+		Name:      "qwen3.8:27b-mtp-q8_0",
+		ShortName: "qwen3.8:27b-mtp-q8_0",
+		ModelPath: ggufPath,
+	}
+	gpuID := ml.DeviceID{ID: "0", Library: "ROCm"}
+	fakeGPUs := []ml.DeviceInfo{{
+		DeviceID:    gpuID,
+		Name:        "ROCm0",
+		TotalMemory: 32 * format.GibiByte,
+		FreeMemory:  31 * format.GibiByte,
+	}}
+	sysInfo := ml.SystemInfo{TotalMemory: 128 * format.GibiByte, FreeMemory: 96 * format.GibiByte}
+
+	// Case 1: When the ONLY client waiting for a model disconnects mid-load, load MUST still abort promptly.
+	sSole := InitScheduler(schedCtx)
+	soleStarted := make(chan struct{}, 1)
+	soleRelease := make(chan struct{})
+	defer close(soleRelease)
+	sSole.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo { return fakeGPUs }
+	sSole.getSystemInfoFn = func() ml.SystemInfo { return sysInfo }
+	sSole.newServerFn = func(ml.SystemInfo, []ml.DeviceInfo, string, *gguf.Model, []string, []string, api.Options, int, llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		return &blockingLoadLlm{
+			mockLlm:     mockLlm{modelPath: ggufPath, vramSize: 4 * format.GibiByte, totalSize: 4 * format.GibiByte},
+			loadStarted: soleStarted,
+			releaseLoad: soleRelease,
+		}, nil
+	}
+	sSole.Run(schedCtx)
+
+	soleCtx, cancelSole := context.WithCancel(schedCtx)
+	_, soleErrCh := sSole.getRunner(soleCtx, m, api.DefaultOptions(), &api.Duration{Duration: 5 * time.Minute}, true, true, nil)
+	<-soleStarted
+	cancelSole()
+	select {
+	case err := <-soleErrCh:
+		require.ErrorIs(t, err, context.Canceled, "sole waiter disconnect must abort load promptly")
+	case <-time.After(2 * time.Second):
+		t.Fatal("sole waiter disconnect did not abort model load")
+	}
+
+	// Case 2: Head waiter reqA (even with keep_alive == 0 and OLLAMA_NUM_PARALLEL == 1 on a 2-GPU host!)
+	// times out mid-load while live waiter reqB is queued for the same model:
+	// the in-progress load MUST NOT abort, newServerFn MUST only run ONCE (reusing idleBest rather than
+	// scaling out a redundant replica onto GPU 1), and reqB MUST receive the runner race-free!
+	t.Setenv("OLLAMA_NUM_PARALLEL", "1")
+	twoGPUs := []ml.DeviceInfo{
+		{
+			DeviceID:    gpuID,
+			Name:        "ROCm0",
+			TotalMemory: 32 * format.GibiByte,
+			FreeMemory:  31 * format.GibiByte,
+		},
+		{
+			DeviceID:    ml.DeviceID{ID: "1", Library: "ROCm"},
+			Name:        "ROCm1",
+			TotalMemory: 32 * format.GibiByte,
+			FreeMemory:  31 * format.GibiByte,
+		},
+	}
+	schedCtx2, cancelSched2 := context.WithCancel(context.Background())
+	defer cancelSched2()
+	sShared := InitScheduler(schedCtx2)
+	sharedStarted := make(chan struct{}, 4)
+	sharedRelease := make(chan struct{})
+	var spawnCount atomic.Int32
+	sShared.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo { return twoGPUs }
+	sShared.getSystemInfoFn = func() ml.SystemInfo { return sysInfo }
+	sShared.newServerFn = func(ml.SystemInfo, []ml.DeviceInfo, string, *gguf.Model, []string, []string, api.Options, int, llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		spawnCount.Add(1)
+		return &blockingLoadLlm{
+			mockLlm:     mockLlm{modelPath: ggufPath, vramSize: 4 * format.GibiByte, totalSize: 4 * format.GibiByte, contextLength: 4096},
+			loadStarted: sharedStarted,
+			releaseLoad: sharedRelease,
+		}, nil
+	}
+	sShared.Run(schedCtx2)
+
+	ctxA, cancelA := context.WithCancel(schedCtx2)
+	ctxB, cancelB := context.WithCancel(schedCtx2)
+	defer cancelB()
+
+	_, _ = sShared.getRunner(ctxA, m, api.DefaultOptions(), &api.Duration{Duration: 0}, true, true, nil)
+	<-sharedStarted
+	// Enqueue live waiter B while A's model load is mid-flight, then cancel A (simulating A's 2m HTTP timeout).
+	succB, errB := sShared.getRunner(ctxB, m, api.DefaultOptions(), &api.Duration{Duration: 5 * time.Minute}, true, true, nil)
+	cancelA()
+	time.Sleep(120 * time.Millisecond)
+
+	// Unblock the single in-progress load: B must receive the runner without spawning a second server!
+	close(sharedRelease)
+	select {
+	case runnerB := <-succB:
+		require.NotNil(t, runnerB)
+		require.Equal(t, int32(1), spawnCount.Load(), "in-flight load must survive head-waiter timeout when another live waiter wants the model")
+	case err := <-errB:
+		t.Fatalf("queued live waiter B unexpectedly failed: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for live waiter B to receive loaded runner")
+	}
+
+	cancelB()
+	require.Eventually(t, func() bool {
+		sShared.loadedMu.Lock()
+		list := sShared.loaded[schedulerModelKey(m)]
+		sShared.loadedMu.Unlock()
+		if len(list) != 1 {
+			return false
+		}
+		list[0].refMu.Lock()
+		defer list[0].refMu.Unlock()
+		return list[0].refCount == 0 && list[0].inFlightPending == 0
+	}, 2*time.Second, 10*time.Millisecond, "runner refCount must return cleanly to 0 after waiter B finishes")
+}
+
+func TestLiveVMMQ8KV256PadSlabBoundaryOnGPU(t *testing.T) {
+	buildLibDir, err := filepath.Abs(filepath.Join("..", "build", "lib", "ollama"))
+	require.NoError(t, err)
+	rocmDir := filepath.Join(buildLibDir, "rocm_v7_2")
+	if _, err := os.Stat(filepath.Join(buildLibDir, "llama-server")); err != nil {
+		t.Skip("compiled build/lib/ollama/llama-server not present")
+	}
+	if _, err := os.Stat(filepath.Join(rocmDir, "libggml-hip.so")); err != nil {
+		t.Skip("compiled build/lib/ollama/rocm_v7_2/libggml-hip.so not present")
+	}
+
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	repoRoot := filepath.Dir(filepath.Dir(filepath.Dir(buildLibDir)))
+	require.NoError(t, os.Chdir(repoRoot))
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	origLibPath := ml.LibOllamaPath
+	ml.LibOllamaPath = buildLibDir
+	t.Cleanup(func() { ml.LibOllamaPath = origLibPath })
+
+	t.Setenv("OLLAMA_LIBRARY_PATH", buildLibDir)
+	t.Setenv("GGML_BACKEND_PATH", filepath.Join(rocmDir, "libggml-hip.so"))
+	t.Setenv("LD_LIBRARY_PATH", strings.Join([]string{buildLibDir, rocmDir, "/opt/rocm/lib", "/opt/rocm/lib/rocm_sysdeps/lib"}, ":"))
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+	t.Setenv("OLLAMA_FLASH_ATTENTION", "true")
+	t.Setenv("OLLAMA_NUM_PARALLEL", "2")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	s := InitScheduler(ctx)
+	gpus := s.getGpuFn(ctx, nil)
+	if len(gpus) == 0 {
+		cancel()
+		t.Skip("no live GPU discovered for VMM Q8_0 KV slab boundary test")
+	}
+	defer s.unloadAllRunners()
+	defer cancel()
+	s.Run(ctx)
+
+	// n_embd=1024, n_head=4 -> head_dim=256, 1024 elements/row = 1,088 bytes/token in Q8_0 (matching Qwen3.8-27B).
+	// Two 2 MiB slabs = 4,194,304 bytes = 3,855.06 tokens.
+	// With ~3,848 distinct tokens active across 2 concurrent slots (1,924 each), used_max_p1*1088 = 4,186,624 <= 4 MiB,
+	// while n_kv = GGML_PAD(3848, 256) = 4,096 tokens * 1,088 = 4,456,448 bytes (> 4 MiB into Slab #3)!
+	pathQ8 := writeExecutableLlamaGGUFForServerTest(t, 2, 1024, 4, 1536, 16384)
+	modelQ8 := &Model{Name: "live-q8-boundary:latest", ShortName: "live-q8-boundary:latest", ModelPath: pathQ8}
+	keepAlive := &api.Duration{Duration: 2 * time.Minute}
+
+	buildDistinctPrompt := func(seedOffset int, nToks int) string {
+		var sb strings.Builder
+		for i := 0; i < nToks; i++ {
+			if i > 0 {
+				sb.WriteByte(' ')
+			}
+			fmt.Fprintf(&sb, "t%d", ((seedOffset+i)%55)+4)
+		}
+		return sb.String()
+	}
+	// Distinct non-sharing prefixes so total allocated KV pages across Slot 0 + Slot 1 land right in [7681..7710] (4 * 2 MiB)!
+	p0 := buildDistinctPrompt(0, 652)
+	p1 := buildDistinctPrompt(29, 652)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for idx, prompt := range []string{p0, p1} {
+		wg.Add(1)
+		go func(i int, pr string) {
+			defer wg.Done()
+			reqCtx, reqDone := context.WithCancel(ctx)
+			defer reqDone()
+			opts := api.DefaultOptions()
+			opts.NumCtx = 16384
+			opts.NumPredict = 12
+			opts.Temperature = 0
+			opts.Seed = 100 + i
+
+			rCh, errCh := s.getRunner(reqCtx, modelQ8, opts, keepAlive, false, true, nil)
+			select {
+			case r := <-rCh:
+				cErr := r.llama.Completion(reqCtx, llm.CompletionRequest{
+					Prompt:  pr,
+					Options: &opts,
+				}, func(llm.CompletionResponse) {})
+				if cErr != nil {
+					errs <- cErr
+				}
+			case rErr := <-errCh:
+				errs <- rErr
+			}
+		}(idx, prompt)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		require.NoError(t, e, "2-slot concurrent Q8_0 KV FlashAttention across 2 MiB VMM slab boundary must not page-fault")
+	}
+}
+
 
