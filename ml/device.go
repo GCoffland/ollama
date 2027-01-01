@@ -115,6 +115,9 @@ func (d DeviceInfo) MinimumMemory() uint64 {
 	if d.Library == "Metal" {
 		return 512 * format.MebiByte
 	}
+	if strings.EqualFold(d.Library, "ROCm") {
+		return 192 * format.MebiByte
+	}
 	return 457 * format.MebiByte
 }
 

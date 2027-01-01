@@ -2999,7 +2999,7 @@ func TestSchedGPUOnlyHybridQ8FitsAndCapsAutoParallelAndPagedPool(t *testing.T) {
 			{Name: "blk.0.attn.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
 			{Name: "output.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
 		})
-		require.NoError(t, os.Truncate(pText, 29_270_388_000))
+		require.NoError(t, os.Truncate(pText, 29_548_260_640))
 
 		fProj, err := os.CreateTemp(t.TempDir(), "mmproj*.gguf")
 		require.NoError(t, err)
@@ -3098,6 +3098,7 @@ func TestSchedGPUOnlyHybridQ8FitsAndCapsAutoParallelAndPagedPool(t *testing.T) {
 			31_520_000_000,
 			31_480_000_000, // crosses below reserve + 4096*bytesPerTok while 32768*bytesPerTok still fits raw capBytes
 			31_400_000_000,
+			31_120_000_000, // accounts for ROCm 192 MiB MinimumMemory reserve
 		}
 
 		prevTokens := 1 << 30
@@ -3147,8 +3148,8 @@ func TestSchedGPUOnlyHybridQ8FitsAndCapsAutoParallelAndPagedPool(t *testing.T) {
 		partialGPUs := []ml.DeviceInfo{{
 			DeviceID:    ml.DeviceID{ID: "0", Library: "ROCm"},
 			Name:        "ROCm0",
-			TotalMemory: 34_342_961_152, // placeTotal ~= 33.86 GB (allows ~78K pool after reserve)
-			FreeMemory:  32_800_000_000, // placeFree  ~= 32.32 GB (predictedForLoad from placeTotal <= placeFree, but > placeFree - reserve!)
+			TotalMemory: 34_065_088_512, // placeTotal ~= 33.86 GB after ROCm 192 MiB MinimumMemory (allows ~78K pool after reserve)
+			FreeMemory:  32_522_127_360, // placeFree  ~= 32.32 GB after ROCm 192 MiB MinimumMemory (predictedForLoad <= placeFree, > placeFree - reserve!)
 		}}
 		ctxP, cancelP := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancelP()

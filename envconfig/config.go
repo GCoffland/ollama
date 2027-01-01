@@ -251,6 +251,10 @@ var (
 	KvVRAMBudget = String("OLLAMA_KV_VRAM_BUDGET")
 	// SplitMode selects multi-GPU execution strategy ("auto", "tp", "layer").
 	SplitMode = String("OLLAMA_SPLIT_MODE")
+	// TensorSplit configures proportional per-GPU split weights (e.g. "2,1" for unequal GPUs).
+	TensorSplit = String("OLLAMA_TENSOR_SPLIT")
+	// TPThresholdGB overrides the automatic multi-GPU Tensor-Parallel model-size threshold in GiB.
+	TPThresholdGB = String("OLLAMA_TP_THRESHOLD_GB")
 	// HostKVCacheGB bounds the shared Host-RAM L2 KV-cache & recurrent-checkpoint offload store in GiB (0 disables).
 	HostKVCacheGB = String("OLLAMA_HOST_KV_CACHE_GB")
 	// ContextLength sets the default context length
@@ -423,6 +427,8 @@ type serverConfigData struct {
 	MaxReplicasPerModel *int     `json:"max_replicas_per_model,omitempty"`
 	KVVRAMBudget        *string  `json:"kv_vram_budget,omitempty"`
 	SplitMode           *string  `json:"split_mode,omitempty"`
+	TensorSplit         *string  `json:"tensor_split,omitempty"`
+	TPThresholdGB       *float64 `json:"tp_threshold_gb,omitempty"`
 	HostKVCacheGB       *float64 `json:"host_kv_cache_gb,omitempty"`
 }
 
@@ -484,6 +490,13 @@ func ServerRuntimeOverrides() (gpuOnly *bool, maxReplicas *int, kvBudget *string
 	loadServerConfig()
 	cfg := cachedServerConfig()
 	return cfg.GPUOnly, cfg.MaxReplicasPerModel, cfg.KVVRAMBudget, cfg.SplitMode, cfg.HostKVCacheGB
+}
+
+// ServerRuntimeOverridesExt returns optional tensor_split and tp_threshold_gb fields configured in ~/.ollama/server.json.
+func ServerRuntimeOverridesExt() (tensorSplit *string, tpThresholdGB *float64) {
+	loadServerConfig()
+	cfg := cachedServerConfig()
+	return cfg.TensorSplit, cfg.TPThresholdGB
 }
 
 // NoCloud returns true if Ollama cloud features are disabled,

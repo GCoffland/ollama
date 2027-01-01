@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
@@ -136,6 +137,8 @@ type RuntimeAdminConfig struct {
 	MaxReplicasPerModel *int     `json:"max_replicas_per_model,omitempty"`
 	KVVRAMBudget        *string  `json:"kv_vram_budget,omitempty"`
 	SplitMode           *string  `json:"split_mode,omitempty"`
+	TensorSplit         *string  `json:"tensor_split,omitempty"`
+	TPThresholdGB       *float64 `json:"tp_threshold_gb,omitempty"`
 	HostKVCacheGB       *float64 `json:"host_kv_cache_gb,omitempty"`
 	AgingDeadlineMS     *int     `json:"aging_deadline_ms,omitempty"`
 }
@@ -284,6 +287,34 @@ func (s *Scheduler) SplitMode() string {
 	return "auto"
 }
 
+func (s *Scheduler) TensorSplit() string {
+	s.cfgMu.RLock()
+	override := s.tensorSplitOverride
+	s.cfgMu.RUnlock()
+	if override != nil {
+		return *override
+	}
+	return strings.TrimSpace(envconfig.TensorSplit())
+}
+
+func (s *Scheduler) TPThresholdBytesOverride() (uint64, bool) {
+	s.cfgMu.RLock()
+	override := s.tpThresholdGBOverride
+	s.cfgMu.RUnlock()
+	if override != nil {
+		if *override <= 0 {
+			return 0, false
+		}
+		return uint64(*override * float64(format.GibiByte)), true
+	}
+	if raw := strings.TrimSpace(envconfig.TPThresholdGB()); raw != "" {
+		if b, err := llm.ParseHostKVCacheBytes(raw); err == nil && b > 0 {
+			return b, true
+		}
+	}
+	return 0, false
+}
+
 func (s *Scheduler) CurrentAdminConfig() RuntimeAdminConfig {
 	gpuOnly := s.gpuOnlyEnabled()
 	s.cfgMu.RLock()
@@ -296,6 +327,12 @@ func (s *Scheduler) CurrentAdminConfig() RuntimeAdminConfig {
 	s.cfgMu.RUnlock()
 	kvBudget := s.KVVRAMBudget()
 	splitMode := s.SplitMode()
+	tensorSplit := s.TensorSplit()
+	var tpThreshPtr *float64
+	if b, ok := s.TPThresholdBytesOverride(); ok {
+		gb := float64(b) / float64(format.GibiByte)
+		tpThreshPtr = &gb
+	}
 	hostBytes, _ := s.HostKVCacheBytes()
 	hostGB := float64(hostBytes) / float64(format.GibiByte)
 	agingMS := int(s.AgingDeadline() / time.Millisecond)
@@ -304,6 +341,8 @@ func (s *Scheduler) CurrentAdminConfig() RuntimeAdminConfig {
 		MaxReplicasPerModel: &maxRep,
 		KVVRAMBudget:        &kvBudget,
 		SplitMode:           &splitMode,
+		TensorSplit:         &tensorSplit,
+		TPThresholdGB:       tpThreshPtr,
 		HostKVCacheGB:       &hostGB,
 		AgingDeadlineMS:     &agingMS,
 	}
@@ -317,6 +356,24 @@ func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminCon
 			return RuntimeAdminConfig{}, err
 		}
 		validatedSplit = &mode
+	}
+	var validatedTensorSplit *string
+	if update.TensorSplit != nil {
+		rawTS := strings.TrimSpace(*update.TensorSplit)
+		if rawTS != "" {
+			if _, err := llm.ParseTensorSplitWeights(rawTS); err != nil {
+				return RuntimeAdminConfig{}, err
+			}
+		}
+		validatedTensorSplit = &rawTS
+	}
+	var validatedTPThresh *float64
+	if update.TPThresholdGB != nil {
+		gb := *update.TPThresholdGB
+		if math.IsNaN(gb) || math.IsInf(gb, 0) || gb < 0 {
+			return RuntimeAdminConfig{}, fmt.Errorf("tp_threshold_gb must be a non-negative number")
+		}
+		validatedTPThresh = &gb
 	}
 	if update.MaxReplicasPerModel != nil && *update.MaxReplicasPerModel < 0 {
 		return RuntimeAdminConfig{}, fmt.Errorf("max_replicas_per_model must be >= 0")
@@ -352,6 +409,14 @@ func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminCon
 		v := *validatedSplit
 		s.splitModeOverride = &v
 	}
+	if validatedTensorSplit != nil {
+		v := *validatedTensorSplit
+		s.tensorSplitOverride = &v
+	}
+	if validatedTPThresh != nil {
+		v := *validatedTPThresh
+		s.tpThresholdGBOverride = &v
+	}
 	if validatedHostBytes != nil {
 		v := *validatedHostBytes
 		s.hostKVCacheBytesOverride = &v
@@ -369,11 +434,14 @@ func (s *Scheduler) ApplyAdminConfig(update RuntimeAdminConfig) (RuntimeAdminCon
 func (s *Scheduler) ReloadFromServerConfig() {
 	envconfig.ReloadServerConfig()
 	gpuOnly, maxRep, kvBudget, splitMode, hostGB := envconfig.ServerRuntimeOverrides()
+	tensorSplit, tpThresh := envconfig.ServerRuntimeOverridesExt()
 	update := RuntimeAdminConfig{
 		GPUOnly:             gpuOnly,
 		MaxReplicasPerModel: maxRep,
 		KVVRAMBudget:        kvBudget,
 		SplitMode:           splitMode,
+		TensorSplit:         tensorSplit,
+		TPThresholdGB:       tpThresh,
 		HostKVCacheGB:       hostGB,
 	}
 	if _, err := s.ApplyAdminConfig(update); err != nil {
@@ -954,13 +1022,28 @@ func (runner *runnerRef) recordPrefixHashesLocked(hashes []uint64) {
 
 const (
 	DefaultPagedAutoParallelSlots = 16
+	MaxVMMAutoParallelSlots       = 256
 	baseAutoFitRuntimeScratch     = 576 * format.MebiByte
 	multimodalComputeReserve      = 256 * format.MebiByte
 	mtpSpeculativeComputeReserve  = 192 * format.MebiByte
 )
 
+// predictVMMBootVRAMWithFA estimates the actual physical GPU VRAM mapped at startup on a VMM-capable
+// discrete GPU (weights + initial 2048 KV tokens + 1 recurrent RS slot; lazy mmproj is deferred).
+func predictVMMBootVRAMWithFA(m *Model, f *gguf.Model, initialKVTokens int, flashAttn ml.FlashAttentionType) uint64 {
+	predicted := llm.PredictServerVRAMForParallelWithFA(m.ModelPath, f, initialKVTokens, 1, flashAttn)
+	if !envconfig.LazyMMProj() && len(m.ProjectorPaths) > 0 && m.ProjectorPaths[0] != m.ModelPath {
+		predicted += modelFileSize(m.ProjectorPaths...)
+	}
+	return predicted
+}
+
 func predictModelVRAM(m *Model, f *gguf.Model, predictedCtx int, numParallel int) uint64 {
-	predicted := llm.PredictServerVRAMForParallel(m.ModelPath, f, predictedCtx, numParallel)
+	return predictModelVRAMWithFA(m, f, predictedCtx, numParallel, ml.FlashAttentionEnabled)
+}
+
+func predictModelVRAMWithFA(m *Model, f *gguf.Model, predictedCtx int, numParallel int, flashAttn ml.FlashAttentionType) uint64 {
+	predicted := llm.PredictServerVRAMForParallelWithFA(m.ModelPath, f, predictedCtx, numParallel, flashAttn)
 	if len(m.ProjectorPaths) > 0 && m.ProjectorPaths[0] != m.ModelPath {
 		predicted += modelFileSize(m.ProjectorPaths...)
 	}
@@ -989,6 +1072,10 @@ func autoFitRuntimeReserve(m *Model, f *gguf.Model, batchMemory uint64) uint64 {
 // or starve runtime forward-pass compute scratch buffers.
 // Pure-attention transformers return currentParallel unchanged because unified paged KV is slot-invariant.
 func capAutoParallelSlotsForVRAM(m *Model, f *gguf.Model, predictedCtx int, batchMemory uint64, currentParallel int, capBytes uint64) int {
+	return capAutoParallelSlotsForVRAMWithFA(m, f, predictedCtx, batchMemory, currentParallel, capBytes, ml.FlashAttentionEnabled)
+}
+
+func capAutoParallelSlotsForVRAMWithFA(m *Model, f *gguf.Model, predictedCtx int, batchMemory uint64, currentParallel int, capBytes uint64, flashAttn ml.FlashAttentionType) int {
 	if currentParallel <= 1 || capBytes == 0 || f == nil {
 		return max(currentParallel, 1)
 	}
@@ -996,7 +1083,7 @@ func capAutoParallelSlotsForVRAM(m *Model, f *gguf.Model, predictedCtx int, batc
 	if perSlot == 0 {
 		return currentParallel
 	}
-	oneSlot := predictModelVRAM(m, f, predictedCtx, 1) + batchMemory
+	oneSlot := predictModelVRAMWithFA(m, f, predictedCtx, 1, flashAttn) + batchMemory
 	reserve := autoFitRuntimeReserve(m, f, batchMemory)
 	if capBytes <= oneSlot+reserve {
 		return 1
@@ -1013,6 +1100,10 @@ func capAutoParallelSlotsForVRAM(m *Model, f *gguf.Model, predictedCtx int, batc
 // after subtracting runtime forward-pass scratch reserves, non-KV model weights, projectors,
 // recurrent slots, and batch scratch buffers.
 func maxFittingPagedKVTokens(m *Model, f *gguf.Model, numParallel int, batchMemory uint64, capBytes uint64) int {
+	return maxFittingPagedKVTokensWithFA(m, f, numParallel, batchMemory, capBytes, ml.FlashAttentionEnabled)
+}
+
+func maxFittingPagedKVTokensWithFA(m *Model, f *gguf.Model, numParallel int, batchMemory uint64, capBytes uint64, flashAttn ml.FlashAttentionType) int {
 	if f == nil || capBytes == 0 {
 		return 0
 	}
@@ -1021,11 +1112,11 @@ func maxFittingPagedKVTokens(m *Model, f *gguf.Model, numParallel int, batchMemo
 		return 0
 	}
 	safeCap := capBytes - reserve
-	nonKV := predictModelVRAM(m, f, 0, numParallel) + batchMemory
+	nonKV := predictModelVRAMWithFA(m, f, 0, numParallel, flashAttn) + batchMemory
 	if safeCap <= nonKV {
 		return 0
 	}
-	bytesPerTok := llm.ComputeKVBytesPerToken(f, envconfig.KvCacheType())
+	bytesPerTok := llm.ComputeKVBytesPerToken(f, llm.EffectiveKVCacheType(f, flashAttn))
 	if bytesPerTok == 0 {
 		return 0
 	}
@@ -1045,22 +1136,168 @@ func maxFittingPagedKVTokens(m *Model, f *gguf.Model, numParallel int, batchMemo
 }
 
 func (s *Scheduler) resolvePagedKVPoolTokens(numCtx int, f *gguf.Model, gpus []ml.DeviceInfo, kvParallelScale int, completion bool) int {
+	return s.resolvePagedKVPoolTokensDynamic(numCtx, f, gpus, kvParallelScale, completion, false)
+}
+
+func (s *Scheduler) resolvePagedKVPoolTokensDynamic(numCtx int, f *gguf.Model, gpus []ml.DeviceInfo, kvParallelScale int, completion bool, vmmAutoExpand bool) int {
 	if !completion {
 		return effectiveLlamaServerContext(numCtx, f, max(kvParallelScale, 1))
 	}
 	singleCtx := effectiveModelContext(numCtx, f)
 	scaledCtx := effectiveLlamaServerContext(numCtx, f, max(kvParallelScale, 1))
-	// Unified block-paged KV (--kv-unified + Host-RAM L2) dynamically shares one pool across all slots;
-	// scale small per-slot contexts up to at most 64K rather than multiplying 64K * N into 256K+ VRAM bloat.
-	base := llm.AlignPagedKVTokens(min(scaledCtx, max(singleCtx, 65536)))
+	var base int
+	if vmmAutoExpand {
+		base = llm.AlignPagedKVTokens(singleCtx)
+	} else {
+		// Unified block-paged KV (--kv-unified + Host-RAM L2) dynamically shares one pool across all slots;
+		// scale small per-slot contexts up to at most 64K rather than multiplying 64K * N into 256K+ VRAM bloat.
+		base = llm.AlignPagedKVTokens(min(scaledCtx, max(singleCtx, 65536)))
+	}
 	if budget := s.KVVRAMBudget(); budget != "" && f != nil {
 		if budgetBytes, ok := llm.ParseKVVRAMBudgetBytes(budget, gpus); ok && budgetBytes > 0 {
-			if budgeted := llm.ComputePagedKVTokensFromBudget(f, envconfig.KvCacheType(), budgetBytes, singleCtx); budgeted > 0 {
+			kvType := llm.EffectiveKVCacheType(f, llm.LlamaServerFlashAttention(gpus))
+			if budgeted := llm.ComputePagedKVTokensFromBudget(f, kvType, budgetBytes, singleCtx); budgeted > 0 {
 				return budgeted
 			}
 		}
 	}
 	return base
+}
+
+func (s *Scheduler) effectiveSplitWeightsForGPUs(gpus []ml.DeviceInfo) []float64 {
+	if len(gpus) <= 1 {
+		return nil
+	}
+	if raw := s.TensorSplit(); raw != "" {
+		if parsed, err := llm.ParseTensorSplitWeights(raw); err == nil && len(parsed) == len(gpus) {
+			return parsed
+		}
+	}
+	// Check whether GPUs have heterogeneous total VRAM (>10% difference); if so, weight proportionally.
+	var minMem, maxMem uint64
+	for _, g := range gpus {
+		usable := g.TotalMemory
+		if minM := g.MinimumMemory(); usable > minM {
+			usable -= minM
+		}
+		if usable == 0 {
+			continue
+		}
+		if minMem == 0 || usable < minMem {
+			minMem = usable
+		}
+		if usable > maxMem {
+			maxMem = usable
+		}
+	}
+	if minMem > 0 && maxMem > minMem*11/10 {
+		weights := make([]float64, len(gpus))
+		for i, g := range gpus {
+			usable := g.TotalMemory
+			if minM := g.MinimumMemory(); usable > minM {
+				usable -= minM
+			}
+			weights[i] = math.Max(1.0, math.Round(float64(usable)/float64(format.GibiByte)*10)/10)
+		}
+		return weights
+	}
+	return nil
+}
+
+// autoMultiGPUSplitThresholdBytes computes model weight threshold X above which multi-GPU
+// Tensor Parallelism beats single-GPU placement on both single-stream latency and per-card KV headroom.
+func (s *Scheduler) autoMultiGPUSplitThresholdBytes(f *gguf.Model, group []ml.DeviceInfo) uint64 {
+	if override, ok := s.TPThresholdBytesOverride(); ok && override > 0 {
+		return override
+	}
+	nLayers := uint64(32)
+	if f != nil && f.KV().BlockCount() > 0 {
+		nLayers = f.KV().BlockCount()
+	}
+	// 2 AllReduces per layer at ~15us PCIe sync latency, ~1.05 MiB/us HBM2 sustained bandwidth,
+	// requiring >= 1.35x speedup: W >= 4.15 * (2 * L * 15) * 1.05 MiB.
+	latencyCrossover := uint64(float64(2*nLayers*15) * 4.15 * 1.05 * float64(format.MebiByte))
+	var minCardTotal uint64
+	for _, g := range group {
+		if g.TotalMemory > 0 && (minCardTotal == 0 || g.TotalMemory < minCardTotal) {
+			minCardTotal = g.TotalMemory
+		}
+	}
+	// Preserve multi-request 2.0x data-parallel throughput on models that comfortably leave >= 60% of a single card free.
+	capacityFloor := minCardTotal * 40 / 100
+	return max(latencyCrossover, capacityFloor)
+}
+
+func (s *Scheduler) selectDynamicModelPlacement(
+	systemInfo ml.SystemInfo,
+	gpus []ml.DeviceInfo,
+	f *gguf.Model,
+	modelWeightsBytes uint64,
+	minBootBytes uint64,
+	opts api.Options,
+	completion bool,
+) ([]ml.DeviceInfo, api.Options) {
+	if len(gpus) <= 1 || opts.NumGPU == 0 || opts.MainGPU != nil {
+		return selectLlamaServerPlacement(systemInfo, gpus, minBootBytes, opts)
+	}
+	if envconfig.SchedSpread() {
+		return selectLlamaServerPlacement(systemInfo, gpus, minBootBytes, opts)
+	}
+	splitCfg := s.SplitMode()
+	groups := ml.ByLibrary(gpus)
+	if len(groups) == 0 {
+		return gpus, opts
+	}
+	bestGroup := bestGPUGroupByAvailableMemory(systemInfo, groups)
+	if len(bestGroup) <= 1 {
+		return selectLlamaServerPlacement(systemInfo, gpus, minBootBytes, opts)
+	}
+
+	// Explicit split_mode="tp" or "layer" (or heavy completion model >= X) distributes across GPUs;
+	// small / embedding models (< X) that fit on 1 GPU pick the single GPU with highest free VRAM!
+	thresholdX := s.autoMultiGPUSplitThresholdBytes(f, bestGroup)
+	wantMultiGPU := (completion && (splitCfg == "tp" || splitCfg == "layer")) ||
+		(completion && thresholdX > 0 && modelWeightsBytes >= thresholdX)
+
+	if !wantMultiGPU {
+		if gpu, _, ok := bestSingleGPUFit(systemInfo, groups, minBootBytes); ok {
+			return singleLlamaServerGPUPlacement(gpu, opts)
+		}
+		// Does not currently fit in free space on a single GPU; check if any single GPU's TOTAL capacity can hold it
+		// (so Tier 1-4 reclamation on that GPU can make room without unnecessarily paying multi-GPU ROCm context tax).
+		for _, grp := range groups {
+			for _, g := range grp {
+				usableTotal := g.TotalMemory
+				if minM := g.MinimumMemory(); usableTotal > minM {
+					usableTotal -= minM
+				}
+				if !g.Integrated && minBootBytes <= usableTotal {
+					return singleLlamaServerGPUPlacement(g, opts)
+				}
+			}
+		}
+	}
+
+	// Multi-GPU placement: pick minimum subset of GPUs (2, 4, ..., len(bestGroup)) where per-card weight shard <= 50% of card VRAM (or all GPUs if needed).
+	if raw := s.TensorSplit(); raw != "" {
+		if parsed, err := llm.ParseTensorSplitWeights(raw); err == nil && len(parsed) == len(bestGroup) {
+			return bestGroup, opts
+		}
+	}
+	sorted := slices.Clone(bestGroup)
+	slices.SortFunc(sorted, func(a, b ml.DeviceInfo) int {
+		availA := availableMemoryForGPU(systemInfo, a)
+		availB := availableMemoryForGPU(systemInfo, b)
+		return cmp.Compare(availB, availA)
+	})
+	for k := 2; k < len(sorted); k *= 2 {
+		cand := sorted[:k]
+		_, subTotal, _ := usableGPUVRAM(systemInfo, cand)
+		if minBootBytes <= subTotal && modelWeightsBytes <= subTotal/2 {
+			return cand, opts
+		}
+	}
+	return bestGroup, opts
 }
 
 func (runner *runnerRef) applyKVPagedStatsLocked(st llm.KVPagedStats) {
@@ -1208,7 +1445,7 @@ func (s *Scheduler) canSpawnSingleGPUReplica(req *LlmRequest, systemInfo ml.Syst
 		minSlots = 1
 	}
 	predictedCtx := s.resolvePagedKVPoolTokens(req.opts.NumCtx, f, freeGPUs, 1, completion)
-	predicted := predictModelVRAM(req.model, f, predictedCtx, minSlots)
+	predicted := predictModelVRAMWithFA(req.model, f, predictedCtx, minSlots, llm.LlamaServerFlashAttention(freeGPUs))
 	gpuOnly := s.gpuOnlyEnabled()
 
 	unusedFree := filterUnusedGPUsForReplica(freeGPUs, occupied)

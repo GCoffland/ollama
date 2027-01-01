@@ -950,4 +950,502 @@ func TestLiveVMMQ8KV256PadSlabBoundaryOnGPU(t *testing.T) {
 	}
 }
 
+func writeTypedLlamaGGUFForServerTest(t *testing.T, weightType gguf.TensorType, nLayer, nEmbd, nHead, nHeadKV, nFF, nCtxTrain int) string {
+	t.Helper()
+	qTensor := func(name string, tt gguf.TensorType, dims ...uint64) *gguftest.Tensor {
+		elems := uint64(1)
+		shape := make([]uint64, len(dims))
+		for i, d := range dims {
+			shape[i] = d
+			elems *= d
+		}
+		var nbytes uint64
+		switch tt {
+		case gguf.TensorTypeQ8_0:
+			nbytes = (elems / 32) * 34
+		case gguf.TensorTypeF16, gguf.TensorTypeBF16:
+			nbytes = elems * 2
+		default:
+			nbytes = elems * 4
+		}
+		return &gguftest.Tensor{
+			Name:     name,
+			Type:     tt,
+			Shape:    shape,
+			WriterTo: strings.NewReader(string(make([]byte, nbytes))),
+		}
+	}
+	tensors := []*gguftest.Tensor{
+		qTensor("token_embd.weight", gguf.TensorTypeF16, uint64(nEmbd), 256),
+		qTensor("output_norm.weight", gguf.TensorTypeF32, uint64(nEmbd)),
+		qTensor("output.weight", weightType, uint64(nEmbd), 256),
+	}
+	kvDim := uint64((nEmbd / nHead) * nHeadKV)
+	for l := range nLayer {
+		pfx := fmt.Sprintf("blk.%d.", l)
+		tensors = append(tensors,
+			qTensor(pfx+"attn_norm.weight", gguf.TensorTypeF32, uint64(nEmbd)),
+			qTensor(pfx+"attn_q.weight", weightType, uint64(nEmbd), uint64(nEmbd)),
+			qTensor(pfx+"attn_k.weight", weightType, uint64(nEmbd), kvDim),
+			qTensor(pfx+"attn_v.weight", weightType, uint64(nEmbd), kvDim),
+			qTensor(pfx+"attn_output.weight", weightType, uint64(nEmbd), uint64(nEmbd)),
+			qTensor(pfx+"ffn_norm.weight", gguf.TensorTypeF32, uint64(nEmbd)),
+			qTensor(pfx+"ffn_gate.weight", weightType, uint64(nEmbd), uint64(nFF)),
+			qTensor(pfx+"ffn_up.weight", weightType, uint64(nEmbd), uint64(nFF)),
+			qTensor(pfx+"ffn_down.weight", weightType, uint64(nFF), uint64(nEmbd)),
+		)
+	}
+	path, _ := createBinFile(t, gguftest.KV{
+		"general.architecture":                   "llama",
+		"llama.context_length":                   uint32(nCtxTrain),
+		"llama.embedding_length":                 uint32(nEmbd),
+		"llama.feed_forward_length":              uint32(nFF),
+		"llama.block_count":                      uint32(nLayer),
+		"llama.attention.head_count":             uint32(nHead),
+		"llama.attention.head_count_kv":          uint32(nHeadKV),
+		"llama.attention.layer_norm_rms_epsilon": float32(1e-5),
+		"tokenizer.ggml.model":                   "llama",
+		"tokenizer.ggml.tokens":                  []string{"<unk>", "<s>", "</s>"},
+		"tokenizer.ggml.scores":                  []float32{0, 0, 0},
+		"tokenizer.ggml.token_type":              []int32{2, 3, 3},
+	}, tensors)
+	return path
+}
+
+func TestDynamicRuntimeDefaultsAndPlacementV26(t *testing.T) {
+	// 1. ROCm MinimumMemory() == 192 MiB while CUDA (457 MiB) and Metal (512 MiB) stay untouched.
+	rocmDev := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, TotalMemory: 32 * format.GibiByte, FreeMemory: 32 * format.GibiByte}
+	cudaDev := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, TotalMemory: 24 * format.GibiByte, FreeMemory: 24 * format.GibiByte}
+	metalDev := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "0", Library: "Metal"}, TotalMemory: 32 * format.GibiByte, FreeMemory: 32 * format.GibiByte}
+	require.Equal(t, uint64(192*format.MebiByte), rocmDev.MinimumMemory(), "ROCm MinimumMemory must match measured 192 MiB context")
+	require.Equal(t, uint64(457*format.MebiByte), cudaDev.MinimumMemory(), "CUDA MinimumMemory must remain 457 MiB")
+	require.Equal(t, uint64(512*format.MebiByte), metalDev.MinimumMemory(), "Metal MinimumMemory must remain 512 MiB")
+
+	// 2. Model-precision-matched automatic KV cache type when OLLAMA_KV_CACHE_TYPE is unset,
+	// including head-dimension compatibility checks (head_dim=64 -> q8_0; head_dim=80 or 32 -> f16 fallback!).
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "")
+	f16Path := writeTypedLlamaGGUFForServerTest(t, gguf.TensorTypeF16, 2, 256, 4, 4, 512, 131072)
+	q8Path := writeTypedLlamaGGUFForServerTest(t, gguf.TensorTypeQ8_0, 2, 256, 4, 4, 512, 131072)         // head_dim = 64
+	q8Phi80Path := writeTypedLlamaGGUFForServerTest(t, gguf.TensorTypeQ8_0, 2, 320, 4, 4, 512, 16384)     // head_dim = 80 (not % 32)
+	q8Tiny32Path := writeTypedLlamaGGUFForServerTest(t, gguf.TensorTypeQ8_0, 2, 128, 4, 4, 256, 16384)    // head_dim = 32 (unsupported GPU FA)
+	f16Model, err := llm.LoadModel(f16Path, 1024)
+	require.NoError(t, err)
+	q8Model, err := llm.LoadModel(q8Path, 1024)
+	require.NoError(t, err)
+	q8Phi80Model, err := llm.LoadModel(q8Phi80Path, 1024)
+	require.NoError(t, err)
+	q8Tiny32Model, err := llm.LoadModel(q8Tiny32Path, 1024)
+	require.NoError(t, err)
+
+	require.Equal(t, "f16", llm.EffectiveKVCacheType(f16Model, ml.FlashAttentionEnabled), "16-bit model must preserve f16 KV precision")
+	require.Equal(t, "q8_0", llm.EffectiveKVCacheType(q8Model, ml.FlashAttentionEnabled), "<=8-bit quantized model with head_dim=64 must auto-select q8_0 KV with FA")
+	require.Equal(t, "f16", llm.EffectiveKVCacheType(q8Phi80Model, ml.FlashAttentionEnabled), "head_dim=80 (non-multiple-of-32) must fall back to f16 KV")
+	require.Equal(t, "f16", llm.EffectiveKVCacheType(q8Tiny32Model, ml.FlashAttentionEnabled), "head_dim=32 (unsupported GPU FA dim) must fall back to f16 KV")
+	require.Equal(t, "f16", llm.EffectiveKVCacheType(q8Model, ml.FlashAttentionDisabled), "non-FA fallback must use f16 KV")
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "q4_0")
+	require.Equal(t, "q4_0", llm.EffectiveKVCacheType(f16Model, ml.FlashAttentionEnabled), "explicit OLLAMA_KV_CACHE_TYPE override must win")
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "")
+
+	// 3. Zero-config dynamic VMM n_ctx (up to n_ctx_train without 32K tier cap), uncapped virtual slots (up to 256),
+	// and co-resident boot-VRAM fit without shrinking virtual n_ctx when another model occupies 1.5 GiB!
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "")
+	t.Setenv("OLLAMA_NUM_PARALLEL", "")
+	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "")
+	t.Setenv("OLLAMA_GPU_ONLY", "true")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := InitScheduler(ctx)
+	sysInfo := ml.SystemInfo{TotalMemory: 128 * format.GibiByte, FreeMemory: 96 * format.GibiByte}
+
+	var capturedNumParallel int
+	var capturedConfig llm.LlamaServerConfig
+	s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, modelPath string, _ *gguf.Model, _, _ []string, _ api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		capturedNumParallel = numParallel
+		capturedConfig = config
+		return &mockLlm{modelPath: modelPath, vramSize: 2 * format.GibiByte, totalSize: 2 * format.GibiByte, contextLength: config.KVPoolTokens}, nil
+	}
+
+	mSmallQ8 := &Model{
+		Name:      "q8-128k:latest",
+		ShortName: "q8-128k:latest",
+		ModelPath: q8Path,
+	}
+	optsAuto := api.DefaultOptions()
+	optsAuto.NumCtx = 32768 // Simulates legacy routes.go 32K tier default on 32 GiB GPU
+	reqAuto := &LlmRequest{
+		ctx:          ctx,
+		model:        mSmallQ8,
+		opts:         optsAuto,
+		numCtxAuto:   true,
+		numBatchAuto: true,
+		successCh:    make(chan *runnerRef, 1),
+		errCh:        make(chan error, 1),
+	}
+	needEvict := s.load(reqAuto, sysInfo, []ml.DeviceInfo{rocmDev}, true)
+	require.False(t, needEvict)
+	require.Equal(t, 131072, capturedConfig.KVPoolTokens, "VMM auto context must expand up to n_ctx_train (131072) without 32K/64K cap")
+	require.Equal(t, 256, capturedNumParallel, "VMM pure-attention auto parallel slots must scale up to 256 (LLAMA_MAX_SEQ)")
+
+	// 4. Multi-GPU Decision Tree 2: small model (< X) picks single freest GPU; heavy model (>= X) picks TP across GPUs;
+	// manual OLLAMA_TENSOR_SPLIT="2,1" falls back to proportional layer split when 4 KV heads don't divide 2:1,
+	// while OLLAMA_TENSOR_SPLIT="3,1" uses TP!
+	gpuA := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, Name: "ROCm0", TotalMemory: 32 * format.GibiByte, FreeMemory: 18 * format.GibiByte}
+	gpuB := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "1", Library: "ROCm"}, Name: "ROCm1", TotalMemory: 32 * format.GibiByte, FreeMemory: 31 * format.GibiByte}
+
+	selSmall, optsSmall := s.selectDynamicModelPlacement(sysInfo, []ml.DeviceInfo{gpuA, gpuB}, q8Model, 512*format.MebiByte, 1*format.GibiByte, api.DefaultOptions(), true)
+	require.Len(t, gpusForPlacement(selSmall, optsSmall), 1, "small model (< X) must stay on 1 GPU to avoid PCIe sync & extra ROCm context")
+	require.Equal(t, "1", gpusForPlacement(selSmall, optsSmall)[0].ID, "small model must land on the GPU with highest free VRAM")
+
+	heavyPath := writeTypedLlamaGGUFForServerTest(t, gguf.TensorTypeQ8_0, 2, 128, 16, 4, 256, 65536)
+	require.NoError(t, os.Truncate(heavyPath, int64(20*format.GibiByte)))
+	heavyGGUF, err := llm.LoadModel(heavyPath, 1024)
+	require.NoError(t, err)
+	selHeavy, optsHeavy := s.selectDynamicModelPlacement(sysInfo, []ml.DeviceInfo{gpuA, gpuB}, heavyGGUF, 20*format.GibiByte, 22*format.GibiByte, api.DefaultOptions(), true)
+	require.Len(t, gpusForPlacement(selHeavy, optsHeavy), 2, "heavy model (>= X) must distribute across GPUs")
+
+	mode21 := llm.ResolveMultiGPUSplitModeWithWeights("auto", "llama", false, heavyGGUF, []ml.DeviceInfo{gpuA, gpuB}, []float64{2, 1}, false, true)
+	require.Equal(t, "layer", mode21, "4 KV heads cannot divide 2:1 -> must fall back cleanly to proportional layer split")
+	mode31 := llm.ResolveMultiGPUSplitModeWithWeights("auto", "llama", false, heavyGGUF, []ml.DeviceInfo{gpuA, gpuB}, []float64{3, 1}, false, true)
+	require.Equal(t, "tp", mode31, "4 KV heads divide 3:1 (3 heads + 1 head) -> must use asymmetric Tensor Parallelism")
+
+	// 5. Mid-inference low-VRAM pressure broker: trims/parks idle co-resident donor when active VMM runner is running low on free HBM2.
+	sPress := InitScheduler(ctx)
+	donorLlm := &mockVirtualLlm{
+		mockLlm: mockLlm{vramSize: 1536 * format.MebiByte, totalSize: 1536 * format.MebiByte, vramByGPU: map[ml.DeviceID]uint64{rocmDev.DeviceID: 1536 * format.MebiByte}},
+		status: llm.VRAMStatus{
+			VMMSupported:        true,
+			WeightsVMM:          true,
+			WeightsVirtualBytes: 1200 * format.MebiByte,
+			WeightsMappedBytes:  1200 * format.MebiByte,
+			KVVMM:               true,
+			KVVirtualBytes:      256 * format.MebiByte,
+			KVMappedBytes:       256 * format.MebiByte,
+			KVPinnedBytes:       0,
+			KVReclaimableBytes:  128 * format.MebiByte,
+		},
+	}
+	donorRef := &runnerRef{
+		modelKey:          "idle-embed",
+		modelPath:         "idle-embed",
+		llama:             donorLlm,
+		gpus:              []ml.DeviceID{rocmDev.DeviceID},
+		vramSize:          1536 * format.MebiByte,
+		totalSize:         1536 * format.MebiByte,
+		vramLiveTelemetry: true,
+	}
+	activeVirt := &mockVirtualLlm{
+		mockLlm: mockLlm{vramSize: 30 * format.GibiByte, totalSize: 30 * format.GibiByte, vramByGPU: map[ml.DeviceID]uint64{rocmDev.DeviceID: 30 * format.GibiByte}},
+		status: llm.VRAMStatus{
+			VMMSupported:       true,
+			KVVMM:              true,
+			KVVirtualBytes:     1024 * format.MebiByte,
+			KVMappedBytes:      512 * format.MebiByte,
+			KVReclaimableBytes: 256 * format.MebiByte,
+		},
+	}
+	activeRef := &runnerRef{
+		modelKey:          "active-27b",
+		modelPath:         "active-27b",
+		llama:             activeVirt,
+		gpus:              []ml.DeviceID{rocmDev.DeviceID},
+		refCount:          1,
+		vramLiveTelemetry: true,
+	}
+	otherCardDonor := &mockVirtualLlm{
+		mockLlm: mockLlm{vramSize: 2 * format.GibiByte, totalSize: 2 * format.GibiByte, vramByGPU: map[ml.DeviceID]uint64{gpuB.DeviceID: 2 * format.GibiByte}},
+		status: llm.VRAMStatus{
+			VMMSupported:        true,
+			WeightsVMM:          true,
+			WeightsVirtualBytes: 1800 * format.MebiByte,
+			WeightsMappedBytes:  1800 * format.MebiByte,
+			KVVMM:               true,
+			KVVirtualBytes:      200 * format.MebiByte,
+			KVMappedBytes:       200 * format.MebiByte,
+			KVReclaimableBytes:  160 * format.MebiByte,
+		},
+	}
+	otherCardRef := &runnerRef{
+		modelKey:          "idle-other-gpu",
+		modelPath:         "idle-other-gpu",
+		llama:             otherCardDonor,
+		gpus:              []ml.DeviceID{gpuB.DeviceID},
+		vramSize:          2 * format.GibiByte,
+		totalSize:         2 * format.GibiByte,
+		vramLiveTelemetry: true,
+		expiresAt:         time.Now().Add(-time.Minute), // Earlier expiration, but on unpressured GPU 1!
+	}
+	sPress.loadedMu.Lock()
+	sPress.addLoadedRunnerLocked(otherCardRef)
+	sPress.addLoadedRunnerLocked(donorRef)
+	sPress.addLoadedRunnerLocked(activeRef)
+	sPress.loadedMu.Unlock()
+
+	lowFreeGPU := rocmDev
+	lowFreeGPU.FreeMemory = 180 * format.MebiByte // < 384 MiB active pressure watermark on GPU 0
+	reclaimed := sPress.reclaimForActiveVRAMHeadroom(ctx, []ml.DeviceInfo{lowFreeGPU, gpuB})
+	require.GreaterOrEqual(t, reclaimed, uint64(256*format.MebiByte), "mid-inference low-VRAM broker must trim/park idle co-resident donor on pressured GPU")
+	require.Equal(t, uint64(256*format.MebiByte), activeVirt.status.KVReclaimableBytes, "mid-inference low-VRAM broker must NOT trim active runner's warm Radix KV cache")
+	require.Equal(t, uint64(0), otherCardDonor.status.WeightsParkedBytes, "idle donor on unpressured GPU 1 must remain untouched")
+	require.Equal(t, uint64(160*format.MebiByte), otherCardDonor.status.KVReclaimableBytes, "idle donor KV on unpressured GPU 1 must remain untouched")
+
+	// 6. FlashAttentionDisabled KV prediction accuracy: when OLLAMA_KV_CACHE_TYPE is unset and FA is disabled,
+	// PredictServerVRAMForParallelWithFA must size f16 KV (~2x larger than q8_0 FA KV).
+	predFAOn := llm.PredictServerVRAMForParallelWithFA(q8Path, q8Model, 32768, 1, ml.FlashAttentionEnabled)
+	predFAOff := llm.PredictServerVRAMForParallelWithFA(q8Path, q8Model, 32768, 1, ml.FlashAttentionDisabled)
+	require.Greater(t, predFAOff, predFAOn, "FA-disabled VRAM prediction must account for f16 KV fallback")
+
+	// 7. Multi-GPU single-card crossover under huge n_ctx_train (1M tokens): a <X (4 GiB) model must stay on 1 GPU
+	// rather than widening across all GPUs due to uncapped n_ctx_train KV before fitToCap runs!
+	// Use compact 128-dim tensor payloads + sparse 4 GiB file size + 1M context_length (1M * ~100 KiB/tok = ~100 GiB full 1M KV > 32 GiB card!).
+	longTrainPath := writeTypedLlamaGGUFForServerTest(t, gguf.TensorTypeQ8_0, 12, 256, 4, 4, 512, 1048576)
+	require.NoError(t, os.Truncate(longTrainPath, int64(4*format.GibiByte)))
+	mLongSmall := &Model{Name: "small-1m:latest", ShortName: "small-1m:latest", ModelPath: longTrainPath}
+	var assignedSingleCount int
+	var assignedSinglePool int
+	sMulti := InitScheduler(ctx)
+	sMulti.newServerFn = func(_ ml.SystemInfo, assigned []ml.DeviceInfo, modelPath string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		assignedSingleCount = len(assigned)
+		assignedSinglePool = config.KVPoolTokens
+		return &mockLlm{modelPath: modelPath, vramSize: 6 * format.GibiByte, totalSize: 6 * format.GibiByte, contextLength: config.KVPoolTokens}, nil
+	}
+	optsLong := api.DefaultOptions()
+	optsLong.NumCtx = 32768
+	reqLong := &LlmRequest{
+		ctx:          ctx,
+		model:        mLongSmall,
+		opts:         optsLong,
+		numCtxAuto:   true,
+		numBatchAuto: true,
+		successCh:    make(chan *runnerRef, 1),
+		errCh:        make(chan error, 1),
+	}
+	require.False(t, sMulti.load(reqLong, sysInfo, []ml.DeviceInfo{gpuA, gpuB}, false))
+	require.Equal(t, 1, assignedSingleCount, "small <X model with 1M n_ctx_train must stay on 1 GPU and right-size context to that GPU")
+	require.Greater(t, assignedSinglePool, 32768)
+
+	// 8. Two-pass co-resident VMM reclamation: Pass 1 parks an idle VMM donor, and Pass 2 (vmmReclaimAttempted=true)
+	// loads the incoming 29 GiB VMM model alongside the parked donor WITHOUT Tier-4 evicting the donor or shrinking virtual n_ctx!
+	sCo := InitScheduler(ctx)
+	sCo.waitForRecovery = 5 * time.Millisecond
+	donor2Path := writeTypedLlamaGGUFForServerTest(t, gguf.TensorTypeQ8_0, 2, 256, 4, 4, 512, 8192)
+	require.NoError(t, os.Truncate(donor2Path, int64(3200*format.MebiByte)))
+	mDonor2 := &Model{Name: "vmm-donor:latest", ShortName: "vmm-donor:latest", ModelPath: donor2Path}
+
+	big29Path := writeTypedLlamaGGUFForServerTest(t, gguf.TensorTypeQ8_0, 4, 256, 4, 4, 512, 131072)
+	require.NoError(t, os.Truncate(big29Path, int64(29*format.GibiByte)))
+	mBig29 := &Model{Name: "vmm-29g:latest", ShortName: "vmm-29g:latest", ModelPath: big29Path}
+
+	sCo.getSystemInfoFn = func() ml.SystemInfo { return sysInfo }
+	sCo.getGpuFn = func(_ context.Context, _ []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+		return []ml.DeviceInfo{rocmDev}
+	}
+	var gotBig29Pool int
+	var donorVirt *mockVirtualLlm
+	sCo.newServerFn = func(_ ml.SystemInfo, assigned []ml.DeviceInfo, modelPath string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		devID := assigned[0].DeviceID
+		if modelPath == donor2Path {
+			donorVirt = &mockVirtualLlm{
+				mockLlm: mockLlm{modelPath: modelPath, vramSize: 3400 * format.MebiByte, totalSize: 3400 * format.MebiByte, vramByGPU: map[ml.DeviceID]uint64{devID: 3400 * format.MebiByte}, contextLength: config.KVPoolTokens},
+				status: llm.VRAMStatus{
+					VMMSupported:        true,
+					WeightsVMM:          true,
+					WeightsVirtualBytes: 3100 * format.MebiByte,
+					WeightsMappedBytes:  3100 * format.MebiByte,
+					KVVMM:               true,
+					KVVirtualBytes:      300 * format.MebiByte,
+					KVMappedBytes:       300 * format.MebiByte,
+					KVReclaimableBytes:  256 * format.MebiByte,
+				},
+			}
+			return donorVirt, nil
+		}
+		gotBig29Pool = config.KVPoolTokens
+		return &mockVirtualLlm{
+			mockLlm: mockLlm{modelPath: modelPath, vramSize: 29200 * format.MebiByte, totalSize: 29200 * format.MebiByte, vramByGPU: map[ml.DeviceID]uint64{devID: 29200 * format.MebiByte}, contextLength: config.KVPoolTokens},
+			status:  llm.VRAMStatus{VMMSupported: true, WeightsVMM: true, KVVMM: true},
+		}, nil
+	}
+	sCo.Run(ctx)
+	keepCo := &api.Duration{Duration: 2 * time.Minute}
+	cD, doneD := context.WithCancel(ctx)
+	rChD, errChD := sCo.getRunner(cD, mDonor2, api.DefaultOptions(), keepCo, true, true, nil)
+	select {
+	case <-rChD:
+	case e := <-errChD:
+		require.NoError(t, e)
+	}
+	doneD()
+	require.Eventually(t, func() bool {
+		sCo.loadedMu.Lock()
+		defer sCo.loadedMu.Unlock()
+		for _, r := range sCo.allLoadedRunnersLocked() {
+			r.refMu.Lock()
+			idle := r.isIdleLocked()
+			r.refMu.Unlock()
+			return idle
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cB, doneB := context.WithCancel(ctx)
+	defer doneB()
+	optsB := api.DefaultOptions()
+	optsB.NumCtx = 32768
+	rChB, errChB := sCo.getRunner(cB, mBig29, optsB, keepCo, true, true, nil)
+	select {
+	case <-rChB:
+	case e := <-errChB:
+		require.NoError(t, e)
+	}
+	require.Equal(t, 1, sCo.LoadedReplicaCount(schedulerModelKey(mDonor2)), "Pass 2 after VMM weight parking must NOT Tier-4 evict the parked donor")
+	require.Greater(t, donorVirt.status.WeightsParkedBytes, uint64(0), "Pass 1 must have actually parked VMM donor tail weight slabs")
+	require.Equal(t, 131072, gotBig29Pool, "Pass 2 VMM co-resident load must preserve full placeTotal-bounded virtual n_ctx")
+}
+
+func TestLiveDynamicZeroConfigAndVMML2RestoreOnGPU(t *testing.T) {
+	buildLibDir, err := filepath.Abs("../build/lib/ollama")
+	require.NoError(t, err)
+	rocmDir := filepath.Join(buildLibDir, "rocm_v7_2")
+	if _, err := os.Stat(filepath.Join(buildLibDir, "llama-server")); err != nil {
+		t.Skip("compiled build/lib/ollama/llama-server not present")
+	}
+	if _, err := os.Stat(filepath.Join(rocmDir, "libggml-hip.so")); err != nil {
+		t.Skip("compiled build/lib/ollama/rocm_v7_2/libggml-hip.so not present")
+	}
+
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	repoRoot := filepath.Dir(filepath.Dir(filepath.Dir(buildLibDir)))
+	require.NoError(t, os.Chdir(repoRoot))
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	origLibPath := ml.LibOllamaPath
+	ml.LibOllamaPath = buildLibDir
+	t.Cleanup(func() { ml.LibOllamaPath = origLibPath })
+
+	l2Dir := t.TempDir()
+	t.Setenv("OLLAMA_LIBRARY_PATH", buildLibDir)
+	t.Setenv("GGML_BACKEND_PATH", filepath.Join(rocmDir, "libggml-hip.so"))
+	t.Setenv("LD_LIBRARY_PATH", strings.Join([]string{buildLibDir, rocmDir, "/opt/rocm/lib", "/opt/rocm/lib/rocm_sysdeps/lib"}, ":"))
+	// Leave capacity knobs UNSET to verify zero-config dynamic defaults on live MI100!
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "")
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "")
+	t.Setenv("OLLAMA_NUM_PARALLEL", "")
+	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "")
+	t.Setenv("OLLAMA_FLASH_ATTENTION", "true")
+	t.Setenv("OLLAMA_GPU_ONLY", "true")
+	t.Setenv("OLLAMA_HOST_KV_CACHE_GB", "1")
+	t.Setenv("OLLAMA_HOST_KV_CACHE_DIR", l2Dir)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	s := InitScheduler(ctx)
+	gpus := s.getGpuFn(ctx, nil)
+	if len(gpus) == 0 {
+		cancel()
+		t.Skip("no live GPU discovered for zero-config VMM test")
+	}
+	defer s.unloadAllRunners()
+	defer cancel()
+	s.Run(ctx)
+
+	path128k := writeExecutableLlamaGGUFForServerTest(t, 2, 1024, 4, 1536, 131072)
+	model128k := &Model{Name: "live-zeroconf-128k:latest", ShortName: "live-zeroconf-128k:latest", ModelPath: path128k}
+	keepAlive := &api.Duration{Duration: 2 * time.Minute}
+
+	var longPrefix strings.Builder
+	for i := range 900 {
+		if i > 0 {
+			longPrefix.WriteByte(' ')
+		}
+		fmt.Fprintf(&longPrefix, "t%d", (i%55)+4)
+	}
+	prefixStr := longPrefix.String() // ~2,700 tokens (> 2,048 initial VMM mapped slab!)
+
+	// Turn 1: auto-NumCtx request (simulating routes.go automatic 32K default with numCtxAuto=true)
+	reqCtx1, done1 := context.WithCancel(ctx)
+	opts1 := api.DefaultOptions()
+	opts1.NumCtx = 32768
+	opts1.NumPredict = 4
+	opts1.Temperature = 0
+	opts1.Seed = 42
+	rCh1, errCh1 := s.getRunner(reqCtx1, model128k, opts1, keepAlive, true, true, nil)
+	var runner *runnerRef
+	select {
+	case runner = <-rCh1:
+		require.NotNil(t, runner)
+	case rErr := <-errCh1:
+		done1()
+		require.NoError(t, rErr)
+	}
+	require.Equal(t, 131072, runner.llama.ContextLength(), "live MI100 runner must auto-expand virtual n_ctx to n_ctx_train (131072)")
+	require.Equal(t, 256, runner.numParallel, "live MI100 pure-attention runner must auto-scale virtual slots to 256")
+
+	virt, ok := runner.llama.(llm.VRAMVirtualizer)
+	require.True(t, ok)
+	stBoot, okSt := virt.FetchVRAMStatus(ctx)
+	require.True(t, okSt)
+	require.True(t, stBoot.KVVMM, "HIP VMM demand-paged KV must be active on MI100")
+	require.Less(t, stBoot.KVMappedBytes*4, stBoot.KVVirtualBytes, "only initial 2048-token slab must be mapped at boot out of 131072 virtual tokens")
+
+	err = runner.llama.Completion(reqCtx1, llm.CompletionRequest{
+		Prompt:  prefixStr + " t10",
+		Options: &opts1,
+	}, func(llm.CompletionResponse) {})
+	require.NoError(t, err)
+	done1()
+
+	// Wait for runner to become idle, then run a completely different short prompt on all warm state + trim VMM KV
+	// so the >2048-token prefix is evicted from GPU Radix and must be DMA-restored from Host-RAM L2 into unmapped VMM slabs!
+	require.Eventually(t, func() bool {
+		runner.refMu.Lock()
+		defer runner.refMu.Unlock()
+		return runner.isIdleLocked()
+	}, 5*time.Second, 20*time.Millisecond)
+
+	_, err = virt.TrimVRAM(ctx, llm.VRAMTrimRequest{KV: true, RS: true})
+	require.NoError(t, err)
+
+	reqCtx2, done2 := context.WithCancel(ctx)
+	defer done2()
+	opts2 := opts1
+	rCh2, errCh2 := s.getRunner(reqCtx2, model128k, opts2, keepAlive, true, true, nil)
+	select {
+	case r2 := <-rCh2:
+		require.Same(t, runner, r2, "follow-up auto-ctx request must reuse 128K VMM runner without reload")
+	case rErr := <-errCh2:
+		require.NoError(t, rErr)
+	}
+	err = runner.llama.Completion(reqCtx2, llm.CompletionRequest{
+		Prompt:  prefixStr + " t11",
+		Options: &opts2,
+	}, func(llm.CompletionResponse) {})
+	require.NoError(t, err, "Host-RAM L2 restore above 2048 VMM tokens must demand-map slabs cleanly without page fault")
+	done2()
+
+	// Also verify explicit small NumBatch (< 256, e.g. 64) with auto-parallel slots on live MI100
+	// clamps n_parallel <= NumBatch and never triggers GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max).
+	pathSmallBatch := writeExecutableLlamaGGUFForServerTest(t, 2, 1024, 4, 1536, 8192)
+	modelSmallBatch := &Model{Name: "live-smallbatch64:latest", ShortName: "live-smallbatch64:latest", ModelPath: pathSmallBatch}
+	reqCtx3, done3 := context.WithCancel(ctx)
+	defer done3()
+	opts3 := api.DefaultOptions()
+	opts3.NumCtx = 4096
+	opts3.NumBatch = 64
+	opts3.NumPredict = 4
+	opts3.Temperature = 0
+	rCh3, errCh3 := s.getRunner(reqCtx3, modelSmallBatch, opts3, keepAlive, false, false, nil)
+	select {
+	case r3 := <-rCh3:
+		require.LessOrEqual(t, r3.numParallel, 64, "auto-parallel slots must not exceed explicit NumBatch=64")
+		cErr := r3.llama.Completion(reqCtx3, llm.CompletionRequest{
+			Prompt:  "t4 t5 t6 t7",
+			Options: &opts3,
+		}, func(llm.CompletionResponse) {})
+		require.NoError(t, cErr)
+	case rErr := <-errCh3:
+		require.NoError(t, rErr)
+	}
+}
+
 

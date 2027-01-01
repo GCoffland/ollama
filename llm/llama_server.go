@@ -206,6 +206,7 @@ type llamaServerRunner struct {
 type llamaServerLaunchConfig struct {
 	modelPath            string
 	modelArch            string
+	metadata             *gguf.Model
 	draftType            string
 	projectors           []string
 	mmprojMemory         uint64
@@ -1533,8 +1534,240 @@ func AreGPUsTensorParallelCapable(gpus []ml.DeviceInfo, requireP2P bool) bool {
 	return true
 }
 
+func supportsAutoQ8KVCache(f *gguf.Model) bool {
+	if f == nil {
+		return false
+	}
+	arch := strings.ToLower(strings.TrimSpace(f.KV().Architecture()))
+	if arch == "grok" {
+		return false
+	}
+	embd := f.KV().EmbeddingLength()
+	maxHead := f.KV().HeadCountMax()
+	var baseHeadDim uint64
+	if maxHead > 0 {
+		baseHeadDim = embd / maxHead
+	}
+	scalarKeyLen := f.KV().Uint("attention.key_length")
+	scalarValLen := f.KV().Uint("attention.value_length")
+	hcArr := f.KV().KeyValue("attention.head_count").Uints()
+	kArr := f.KV().KeyValue("attention.key_length").Uints()
+	vArr := f.KV().KeyValue("attention.value_length").Uints()
+	isRecr := classifyModelRecurrentLayers(f)
+
+	isSupportedSymHeadDim := func(dk, dv uint64) bool {
+		if dk == 0 || dk != dv {
+			return false
+		}
+		switch dk {
+		case 64, 96, 128, 256:
+			return true
+		default:
+			return false
+		}
+	}
+
+	layers := int(f.KV().BlockCount())
+	if layers <= 0 {
+		dk := scalarKeyLen
+		if dk == 0 {
+			dk = baseHeadDim
+		}
+		dv := scalarValLen
+		if dv == 0 {
+			dv = dk
+		}
+		return isSupportedSymHeadDim(dk, dv)
+	}
+
+	checkedKVLayer := false
+	for i := range layers {
+		if i < len(isRecr) && isRecr[i] {
+			continue
+		}
+		layerHeadDim := baseHeadDim
+		if i < len(hcArr) {
+			if hcArr[i] == 0 {
+				continue
+			}
+			layerHeadDim = embd / hcArr[i]
+		}
+		dk := scalarKeyLen
+		if i < len(kArr) && kArr[i] > 0 {
+			dk = kArr[i]
+		}
+		if dk == 0 {
+			dk = layerHeadDim
+		}
+		dv := scalarValLen
+		if i < len(vArr) && vArr[i] > 0 {
+			dv = vArr[i]
+		}
+		if dv == 0 {
+			dv = dk
+		}
+		if !isSupportedSymHeadDim(dk, dv) {
+			return false
+		}
+		checkedKVLayer = true
+	}
+	if swaK := f.KV().Uint("attention.key_length_swa"); swaK > 0 {
+		swaV := f.KV().Uint("attention.value_length_swa")
+		if swaV == 0 {
+			swaV = swaK
+		}
+		if !isSupportedSymHeadDim(swaK, swaV) {
+			return false
+		}
+	}
+	return checkedKVLayer
+}
+
+// EffectiveKVCacheType resolves the KV cache quantization type:
+//   - Explicit OLLAMA_KV_CACHE_TYPE override if configured.
+//   - "f16" when FlashAttention is disabled, metadata is absent, or head dimensions/architecture
+//     are incompatible with GPU quantized FlashAttention.
+//   - Automatic GGUF weight-precision match: "f16" when 2D+ block weight matrices are
+//     predominantly floating-point (F32/F16/BF16/F64), and "q8_0" when predominantly <=8-bit quantized.
+func EffectiveKVCacheType(f *gguf.Model, flashAttn ml.FlashAttentionType) string {
+	if raw := strings.ToLower(strings.TrimSpace(envconfig.KvCacheType())); raw != "" {
+		return raw
+	}
+	if flashAttn == ml.FlashAttentionDisabled || f == nil || !supportsAutoQ8KVCache(f) {
+		return "f16"
+	}
+	isFloatTensor := func(tt gguf.TensorType) bool {
+		switch tt {
+		case gguf.TensorTypeF32, gguf.TensorTypeF16, gguf.TensorTypeBF16, gguf.TensorTypeF64:
+			return true
+		default:
+			return false
+		}
+	}
+	var blkFloatBytes, blkQuantBytes int64
+	var anyFloatBytes, anyQuantBytes int64
+	for _, ti := range f.Tensors().Items() {
+		if ti.Name == "" || len(ti.Shape) < 2 {
+			continue
+		}
+		nb := ti.NumBytes()
+		if nb <= 0 {
+			continue
+		}
+		isFloat := isFloatTensor(ti.Type)
+		if isFloat {
+			anyFloatBytes += nb
+		} else {
+			anyQuantBytes += nb
+		}
+		if strings.HasPrefix(ti.Name, "blk.") {
+			if isFloat {
+				blkFloatBytes += nb
+			} else {
+				blkQuantBytes += nb
+			}
+		}
+	}
+	floatTotal, quantTotal := blkFloatBytes, blkQuantBytes
+	if floatTotal == 0 && quantTotal == 0 {
+		floatTotal, quantTotal = anyFloatBytes, anyQuantBytes
+	}
+	if quantTotal > floatTotal {
+		return "q8_0"
+	}
+	return "f16"
+}
+
+// ParseTensorSplitWeights parses a comma-separated positive weight list (e.g. "2,1").
+func ParseTensorSplitWeights(raw string) ([]float64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	weights := make([]float64, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return nil, fmt.Errorf("invalid tensor_split %q: empty weight entry", raw)
+		}
+		w, err := strconv.ParseFloat(p, 64)
+		if err != nil || math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 {
+			return nil, fmt.Errorf("invalid tensor_split weight %q: must be a positive number", p)
+		}
+		weights = append(weights, w)
+	}
+	return weights, nil
+}
+
+func FormatTensorSplitWeights(weights []float64) string {
+	if len(weights) == 0 {
+		return ""
+	}
+	parts := make([]string, len(weights))
+	for i, w := range weights {
+		parts[i] = strconv.FormatFloat(w, 'f', -1, 64)
+	}
+	return strings.Join(parts, ",")
+}
+
+func modelHeadCountsCleanlyDivideWeights(f *gguf.Model, weights []float64, nDevs int) bool {
+	if nDevs <= 1 {
+		return true
+	}
+	if len(weights) == 0 {
+		if f == nil {
+			return true
+		}
+		nHead := f.KV().HeadCountMax()
+		nHeadKV := f.KV().HeadCountKVMin()
+		if nHeadKV > 0 && int(nHeadKV)%nDevs != 0 {
+			return false
+		}
+		if nHead > 0 && int(nHead)%nDevs != 0 {
+			return false
+		}
+		return true
+	}
+	if len(weights) != nDevs {
+		return false
+	}
+	var sum float64
+	for _, w := range weights {
+		if w <= 0 {
+			return false
+		}
+		sum += w
+	}
+	if sum <= 0 || f == nil {
+		return sum > 0
+	}
+	checkHeads := func(heads uint64) bool {
+		if heads == 0 {
+			return true
+		}
+		allocated := 0
+		for _, w := range weights {
+			exact := (float64(heads) * w) / sum
+			rounded := math.Round(exact)
+			if rounded < 1 || math.Abs(exact-rounded) > 1e-4 {
+				return false
+			}
+			allocated += int(rounded)
+		}
+		return allocated == int(heads)
+	}
+	return checkHeads(f.KV().HeadCountKVMin()) && checkHeads(f.KV().HeadCountMax())
+}
+
 // ResolveMultiGPUSplitMode selects "cpu", "single", "tp" (--split-mode tensor), or "layer" (--split-mode layer).
 func ResolveMultiGPUSplitMode(configuredMode, modelArch string, hasHadamard bool, gpus []ml.DeviceInfo, embedding, fullOffload bool) string {
+	return ResolveMultiGPUSplitModeWithWeights(configuredMode, modelArch, hasHadamard, nil, gpus, nil, embedding, fullOffload)
+}
+
+// ResolveMultiGPUSplitModeWithWeights selects "cpu", "single", "tp", or "layer" accounting for
+// optional asymmetric --tensor-split weights and attention KV-head divisibility.
+func ResolveMultiGPUSplitModeWithWeights(configuredMode, modelArch string, hasHadamard bool, f *gguf.Model, gpus []ml.DeviceInfo, splitWeights []float64, embedding, fullOffload bool) string {
 	devs := nonCPUGPUs(gpus)
 	if len(devs) == 0 {
 		return "cpu"
@@ -1546,6 +1779,10 @@ func ResolveMultiGPUSplitMode(configuredMode, modelArch string, hasHadamard bool
 	if !fullOffload || embedding || !SupportsTensorParallelArch(modelArch, hasHadamard) || LlamaServerFlashAttention(devs) == ml.FlashAttentionDisabled {
 		return "layer"
 	}
+	if !modelHeadCountsCleanlyDivideWeights(f, splitWeights, len(devs)) {
+		return "layer"
+	}
+	hasExplicitWeights := len(splitWeights) == len(devs)
 	switch mode {
 	case "layer":
 		return "layer"
@@ -1555,6 +1792,17 @@ func ResolveMultiGPUSplitMode(configuredMode, modelArch string, hasHadamard bool
 		}
 		return "layer"
 	default: // "auto" or ""
+		if hasExplicitWeights {
+			for _, g := range devs {
+				if g.Integrated || (g.P2PCapable != nil && !*g.P2PCapable) {
+					return "layer"
+				}
+			}
+			if AreGPUsTensorParallelCapable(devs, false) {
+				return "tp"
+			}
+			return "layer"
+		}
 		if AreGPUsTensorParallelCapable(devs, true) {
 			return "tp"
 		}
@@ -1578,8 +1826,14 @@ func appendSplitModeArgs(params []string, launch llamaServerLaunchConfig) []stri
 	if launch.opts.NumGPU == 0 {
 		return params
 	}
+	var splitWeights []float64
+	if ts := strings.TrimSpace(launch.config.TensorSplit); ts != "" {
+		if parsed, err := ParseTensorSplitWeights(ts); err == nil {
+			splitWeights = parsed
+		}
+	}
 	fullOffload := launch.config.GPUOnly || launch.opts.NumGPU < 0 || (launch.modelLayers > 0 && uint64(launch.opts.NumGPU) >= launch.modelLayers)
-	resolved := ResolveMultiGPUSplitMode(launch.config.SplitMode, launch.modelArch, launch.hasHadamard, launch.gpus, launch.embedding, fullOffload)
+	resolved := ResolveMultiGPUSplitModeWithWeights(launch.config.SplitMode, launch.modelArch, launch.hasHadamard, launch.metadata, launch.gpus, splitWeights, launch.embedding, fullOffload)
 	switch resolved {
 	case "tp":
 		params = ensureCLIArgValue(params, "-fa", "on")
@@ -1587,12 +1841,16 @@ func appendSplitModeArgs(params []string, launch llamaServerLaunchConfig) []stri
 			params = append(params, "-ngl", "all")
 		}
 		params = ensureCLIArgValue(params, "--fit", "off")
-		return append(params, "--split-mode", "tensor")
+		params = append(params, "--split-mode", "tensor")
 	case "layer":
-		return append(params, "--split-mode", "layer")
+		params = append(params, "--split-mode", "layer")
 	default:
 		return params
 	}
+	if len(splitWeights) == len(nonCPUGPUs(launch.gpus)) && len(splitWeights) > 1 {
+		params = ensureCLIArgValue(params, "--tensor-split", FormatTensorSplitWeights(splitWeights))
+	}
+	return params
 }
 
 func appendMMProjArgs(params []string, launch llamaServerLaunchConfig) []string {
@@ -1940,6 +2198,7 @@ func NewLlamaServerRunner(
 	launch := llamaServerLaunchConfig{
 		modelPath:    splitModel.modelPath,
 		modelArch:    arch,
+		metadata:     f,
 		draftType:    draftType,
 		projectors:   slices.Clone(splitModel.projectors),
 		mmprojMemory: mmprojMemory,
@@ -3912,6 +4171,10 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
 	return PredictServerVRAMForParallel(modelPath, f, numCtx, 1)
 }
 
+func PredictServerVRAMWithFA(modelPath string, f *gguf.Model, numCtx int, flashAttn ml.FlashAttentionType) uint64 {
+	return PredictServerVRAMForParallelWithFA(modelPath, f, numCtx, 1, flashAttn)
+}
+
 // cpuResidentInputWeightBytes returns the byte size of input embedding tensors that
 // llama.cpp permanently pins to CPU RAM (llama-model.cpp: pimpl->dev_input = { cpu_dev, ... })
 // and does not duplicate onto GPU dev_output (i.e., when a dedicated output.weight or cls.weight exists).
@@ -3931,6 +4194,10 @@ func cpuResidentInputWeightBytes(f *gguf.Model) uint64 {
 // and numParallel concurrent sequence slots (accounting for per-slot FP32 recurrent state buffers
 // on hybrid/SSM/DeltaNet architectures while keeping pure-attention unified KV slot-invariant).
 func PredictServerVRAMForParallel(modelPath string, f *gguf.Model, numCtx int, numParallel int) uint64 {
+	return PredictServerVRAMForParallelWithFA(modelPath, f, numCtx, numParallel, ml.FlashAttentionEnabled)
+}
+
+func PredictServerVRAMForParallelWithFA(modelPath string, f *gguf.Model, numCtx int, numParallel int, flashAttn ml.FlashAttentionType) uint64 {
 	weights := modelFileSize(modelPath, f)
 	if f == nil {
 		return weights
@@ -3940,7 +4207,7 @@ func PredictServerVRAMForParallel(modelPath string, f *gguf.Model, numCtx int, n
 	}
 	var kvCache uint64
 	if numCtx > 0 {
-		kvCache = ComputeKVBytesPerToken(f, envconfig.KvCacheType()) * uint64(numCtx)
+		kvCache = ComputeKVBytesPerToken(f, EffectiveKVCacheType(f, flashAttn)) * uint64(numCtx)
 	}
 	slots := uint64(max(numParallel, 1))
 	recurrent := ComputeRecurrentBytesPerSlot(f) * slots

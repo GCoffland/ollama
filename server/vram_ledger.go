@@ -220,7 +220,25 @@ func (s *Scheduler) recordWakeLatency(runner *runnerRef, wakeDur time.Duration) 
 //   - Tier 2 (Idle Auxiliaries: lazy mmproj & unused RS slots): trimmed via POST /internal/vram/trim.
 //   - Tier 3 (Partial Tail Weight Slabs of IDLE other-model runners): unmaps exact remaining byte deficit
 //     (0 B PCIe write) while keeping the idle llama-server process warm in memory.
+func (s *Scheduler) hasVMMManagedLoadedRunnerLocked() bool {
+	for _, replicas := range s.loaded {
+		for _, r := range replicas {
+			if r == nil || r.llama == nil {
+				continue
+			}
+			if _, ok := r.llama.(llm.VRAMVirtualizer); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Scheduler) reclaimVRAMForLoad(ctx context.Context, targetModelKey string, neededBytes uint64) uint64 {
+	return s.reclaimVRAMForLoadOpts(ctx, targetModelKey, neededBytes, false, nil)
+}
+
+func (s *Scheduler) reclaimVRAMForLoadOpts(ctx context.Context, targetModelKey string, neededBytes uint64, idleOnly bool, onlyGPUs map[ml.DeviceID]bool) uint64 {
 	if neededBytes == 0 {
 		return 0
 	}
@@ -241,6 +259,18 @@ func (s *Scheduler) reclaimVRAMForLoad(ctx context.Context, targetModelKey strin
 		if r == nil || r.llama == nil {
 			continue
 		}
+		if len(onlyGPUs) > 0 {
+			onTargetGPU := false
+			for _, devID := range r.gpus {
+				if onlyGPUs[devID] {
+					onTargetGPU = true
+					break
+				}
+			}
+			if !onTargetGPU {
+				continue
+			}
+		}
 		virt, ok := r.llama.(llm.VRAMVirtualizer)
 		if !ok {
 			continue
@@ -252,7 +282,7 @@ func (s *Scheduler) reclaimVRAMForLoad(ctx context.Context, targetModelKey strin
 		exp := r.expiresAt
 		mKey := r.modelKey
 		r.refMu.Unlock()
-		if unloaded {
+		if unloaded || (idleOnly && !idle) {
 			continue
 		}
 		cands = append(cands, candidate{
@@ -404,6 +434,112 @@ func (s *Scheduler) wakeParkedRunnerIfNeeded(ctx context.Context, runner *runner
 
 // preFlightFitState encapsulates coarse Go pre-flight placement and slot/KV bounding
 // before spawning llama-server (where C++ --fit gpu-only + VMM demand paging take over).
+const (
+	activeVRAMLowWatermark   = 384 * format.MebiByte
+	activeVRAMTargetHeadroom = 640 * format.MebiByte
+)
+
+// reclaimForActiveVRAMHeadroom implements mid-inference cross-runner Tier 1-3 reclamation:
+// whenever a GPU has at least one actively executing runner (refCount > 0 || inFlightPending > 0)
+// and free physical VRAM drops below activeVRAMLowWatermark while an idle co-resident runner
+// holds reclaimable VMM slabs, trim/park the idle donor before active KV expansion hits OOM.
+func (s *Scheduler) reclaimForActiveVRAMHeadroom(ctx context.Context, gpus []ml.DeviceInfo) uint64 {
+	if len(gpus) == 0 {
+		return 0
+	}
+	s.loadedMu.Lock()
+	runners := s.allLoadedRunnersLocked()
+	s.loadedMu.Unlock()
+	if len(runners) < 2 {
+		return 0
+	}
+
+	var totalReclaimed uint64
+	for _, g := range gpus {
+		if g.Integrated || g.FreeMemory >= uint64(activeVRAMLowWatermark) {
+			continue
+		}
+		hasActive := false
+		hasIdleVMM := false
+		for _, r := range runners {
+			if r == nil || r.llama == nil || !slices.Contains(r.gpus, g.DeviceID) {
+				continue
+			}
+			r.refMu.Lock()
+			unloaded := r.unloaded
+			idle := r.isIdleLocked()
+			_, isVirt := r.llama.(llm.VRAMVirtualizer)
+			r.refMu.Unlock()
+			if unloaded {
+				continue
+			}
+			if idle {
+				if isVirt {
+					hasIdleVMM = true
+				}
+			} else {
+				hasActive = true
+			}
+		}
+		if hasActive && hasIdleVMM {
+			deficit := uint64(activeVRAMTargetHeadroom) - g.FreeMemory
+			onlyGPU := map[ml.DeviceID]bool{g.DeviceID: true}
+			totalReclaimed += s.reclaimVRAMForLoadOpts(ctx, "", deficit, true, onlyGPU)
+		}
+	}
+	return totalReclaimed
+}
+
+func (s *Scheduler) monitorActiveVRAMPressure(ctx context.Context) {
+	ticker := time.NewTicker(1500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.loadedMu.Lock()
+			runners := s.allLoadedRunnersLocked()
+			s.loadedMu.Unlock()
+			if len(runners) < 2 {
+				continue
+			}
+			hasActive := false
+			hasIdleVMM := false
+			runnersSnap := make([]ml.FilteredRunnerDiscovery, 0, len(runners))
+			for _, r := range runners {
+				if r == nil || r.llama == nil {
+					continue
+				}
+				r.refMu.Lock()
+				unloaded := r.unloaded
+				idle := r.isIdleLocked()
+				_, isVirt := r.llama.(llm.VRAMVirtualizer)
+				r.refMu.Unlock()
+				if unloaded {
+					continue
+				}
+				runnersSnap = append(runnersSnap, r)
+				if idle && isVirt {
+					hasIdleVMM = true
+				} else if !idle {
+					hasActive = true
+				}
+			}
+			if !hasActive || !hasIdleVMM || s.getGpuFn == nil {
+				continue
+			}
+			s.refreshAllVRAMTelemetry(ctx)
+			gpus := slices.Clone(s.getGpuFn(ctx, runnersSnap))
+			s.updateFreeSpace(gpus)
+			if freed := s.reclaimForActiveVRAMHeadroom(ctx, gpus); freed > 0 {
+				slog.Info("proactively reclaimed VRAM from idle co-resident runner for active inference headroom",
+					"freed", format.HumanBytes2(freed))
+			}
+		}
+	}
+}
+
 type preFlightFitState struct {
 	sched                   *Scheduler
 	req                     *LlmRequest
@@ -413,6 +549,7 @@ type preFlightFitState struct {
 	availableForBatch       uint64
 	flashAttention          ml.FlashAttentionType
 	completion              bool
+	vmmDynamic              bool
 	autoParallel            bool
 	canShrinkRecurrentSlots bool
 	canShrinkCtx            bool
@@ -426,13 +563,13 @@ type preFlightFitState struct {
 }
 
 func (pf *preFlightFitState) recompute() {
-	pf.predicted = predictModelVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.numParallel)
-	batchPredVRAM := predictModelVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.placementSlots)
+	pf.predicted = predictModelVRAMWithFA(pf.req.model, pf.f, pf.predictedCtx, pf.numParallel, pf.flashAttention)
+	batchPredVRAM := predictModelVRAMWithFA(pf.req.model, pf.f, pf.predictedCtx, pf.placementSlots, pf.flashAttention)
 	// On discrete CUDA/ROCm GPUs with Flash Attention enabled, VMM demand-maps only 2048 KV tokens
 	// and 1 recurrent cell at boot (and lazy mmproj is deferred). Avoid artificially throttling -b 2048
 	// down to 512 on the legacy 60% ratio whenever >= 2.25 GiB of physical headroom remains at startup.
 	if pf.flashAttention != ml.FlashAttentionDisabled && hasVMMCapableDiscreteGPU(pf.loadGpus) {
-		initVMM := llm.PredictServerVRAMForParallel(pf.req.model.ModelPath, pf.f, min(pf.predictedCtx, 2048), 1)
+		initVMM := llm.PredictServerVRAMForParallelWithFA(pf.req.model.ModelPath, pf.f, min(pf.predictedCtx, 2048), 1, pf.flashAttention)
 		if pf.availableForBatch > initVMM+uint64(2304*format.MebiByte) {
 			sixtyPctCap := pf.availableForBatch * 60 / 100
 			batchPredVRAM = min(batchPredVRAM, sixtyPctCap)
@@ -448,7 +585,13 @@ func (pf *preFlightFitState) recompute() {
 	)
 	pf.launchOpts.NumBatch = pf.req.opts.NumBatch
 	pf.launchOpts.NumBatch, pf.batchMemory = llm.LlamaServerBatch(pf.f, *pf.launchOpts, pf.completion)
-	pf.predicted = predictModelVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.numParallel)
+	if pf.autoParallel && pf.launchOpts.NumBatch > 0 && pf.predictedCtx > 0 {
+		maxBatchSeqs := max(1, min(pf.predictedCtx, pf.launchOpts.NumBatch))
+		if pf.numParallel > maxBatchSeqs {
+			pf.numParallel = maxBatchSeqs
+		}
+	}
+	pf.predicted = predictModelVRAMWithFA(pf.req.model, pf.f, pf.predictedCtx, pf.numParallel, pf.flashAttention)
 	pf.predictedForLoad = pf.predicted + pf.batchMemory
 }
 
@@ -486,7 +629,7 @@ func (pf *preFlightFitState) fitToCap(placementGpus []ml.DeviceInfo, capBytes ui
 		return
 	}
 	if pf.autoParallel {
-		if capped := capAutoParallelSlotsForVRAM(pf.req.model, pf.f, pf.predictedCtx, pf.batchMemory, pf.numParallel, capBytes); capped != pf.numParallel {
+		if capped := capAutoParallelSlotsForVRAMWithFA(pf.req.model, pf.f, pf.predictedCtx, pf.batchMemory, pf.numParallel, capBytes, pf.flashAttention); capped != pf.numParallel {
 			pf.numParallel = capped
 			pf.recompute()
 		}
@@ -495,7 +638,7 @@ func (pf *preFlightFitState) fitToCap(placementGpus []ml.DeviceInfo, capBytes ui
 	if noExplicitKVBudget && pf.exceedsSafeCap(capBytes) {
 		minSingleCtx := llm.AlignPagedKVTokens(effectiveModelContext(pf.req.opts.NumCtx, pf.f))
 		if pf.predictedCtx > minSingleCtx {
-			targetPool := max(maxFittingPagedKVTokens(pf.req.model, pf.f, pf.numParallel, pf.batchMemory, capBytes), minSingleCtx)
+			targetPool := max(maxFittingPagedKVTokensWithFA(pf.req.model, pf.f, pf.numParallel, pf.batchMemory, capBytes, pf.flashAttention), minSingleCtx)
 			if targetPool < pf.predictedCtx {
 				pf.predictedCtx = targetPool
 				pf.recompute()
@@ -514,11 +657,11 @@ func (pf *preFlightFitState) fitToCap(placementGpus []ml.DeviceInfo, capBytes ui
 			pf.recompute()
 		}
 		if pf.exceedsSafeCap(capBytes) {
-			targetAutoCtx := max(maxFittingPagedKVTokens(pf.req.model, pf.f, pf.numParallel, pf.batchMemory, capBytes), 4096)
+			targetAutoCtx := max(maxFittingPagedKVTokensWithFA(pf.req.model, pf.f, pf.numParallel, pf.batchMemory, capBytes, pf.flashAttention), 4096)
 			if targetAutoCtx < pf.req.opts.NumCtx {
 				pf.req.opts.NumCtx = targetAutoCtx
 				pf.launchOpts.NumCtx = targetAutoCtx
-				pf.predictedCtx = min(pf.sched.resolvePagedKVPoolTokens(pf.req.opts.NumCtx, pf.f, placementGpus, pf.kvParallelScale, pf.completion), targetAutoCtx)
+				pf.predictedCtx = min(pf.sched.resolvePagedKVPoolTokensDynamic(pf.req.opts.NumCtx, pf.f, placementGpus, pf.kvParallelScale, pf.completion, pf.vmmDynamic && pf.req.numCtxAuto), targetAutoCtx)
 				pf.recompute()
 			}
 		}
@@ -530,7 +673,7 @@ func (pf *preFlightFitState) fitToCap(placementGpus []ml.DeviceInfo, capBytes ui
 		}
 		pf.req.opts.NumCtx = nextCtx
 		pf.launchOpts.NumCtx = nextCtx
-		pf.predictedCtx = pf.sched.resolvePagedKVPoolTokens(pf.req.opts.NumCtx, pf.f, placementGpus, pf.kvParallelScale, pf.completion)
+		pf.predictedCtx = pf.sched.resolvePagedKVPoolTokensDynamic(pf.req.opts.NumCtx, pf.f, placementGpus, pf.kvParallelScale, pf.completion, pf.vmmDynamic && pf.req.numCtxAuto)
 		pf.recompute()
 	}
 }
