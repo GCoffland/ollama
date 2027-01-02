@@ -1,0 +1,186 @@
+Package: ollama-rocm-blas
+Architecture: amd64
+Version: 0.40.28-1
+Priority: optional
+Section: libs
+Maintainer: GCoffland <GCoffland@users.noreply.github.com>
+Installed-Size: 185632
+Depends: ollama (= 0.40.28-1), libc6 (>= 2.27), libstdc++6 (>= 12), libgcc-s1
+Filename: ./ollama-rocm-blas_0.40.28-1_amd64.deb
+Size: 19635724
+MD5sum: d65838591cd4e869721c75e11143f5a4
+SHA1: 51ab13d6dde9dba0d19244b9b9f4d797c4b84053
+SHA256: 1652794ee9732d06b9d4ecf15769786b54e2440206a6969b9b2c3c88e5688c16
+SHA512: 8a009da9a825ddd0495574c1d5f321db3be4c9f3eac0404579a4754ad60dad02e7bebb46df65b529bde60f46fb45debfb66ce722165178b7b7be0d5f9910be1c
+Description: Bundled AMD rocBLAS runtime library for Ollama
+ Self-contained librocblas runtime library for Ollama ROCm GPU inference.
+
+Package: ollama-rocm-blas
+Architecture: amd64
+Version: 0.40.29-1
+Priority: optional
+Section: libs
+Maintainer: GCoffland <GCoffland@users.noreply.github.com>
+Installed-Size: 185632
+Depends: ollama (= 0.40.29-1), libc6 (>= 2.27), libstdc++6 (>= 12), libgcc-s1
+Filename: ./ollama-rocm-blas_0.40.29-1_amd64.deb
+Size: 19635724
+MD5sum: f7c94e49c4f8fd846d74bdcca1a2157c
+SHA1: b0e6b33440a6e67fe628536e161127d278c7002e
+SHA256: b964d98904cf6e03477c676143e860a7ff16f31928b526af44169fa88a875463
+SHA512: f2c3f6254714276be5f40a95370e220fe941001e47975005cd9be1c0aa3790460718034c410c7a520d6a1322b4b660e12eab43c488ef7f889115dcccdbaed418
+Description: Bundled AMD rocBLAS runtime library for Ollama
+ Self-contained librocblas runtime library for Ollama ROCm GPU inference.
+
+Package: ollama-rocm-comgr
+Architecture: amd64
+Version: 0.40.28-1
+Priority: optional
+Section: libs
+Maintainer: GCoffland <GCoffland@users.noreply.github.com>
+Installed-Size: 165348
+Depends: ollama (= 0.40.28-1), libc6 (>= 2.27), libstdc++6 (>= 12), libgcc-s1, zlib1g
+Filename: ./ollama-rocm-comgr_0.40.28-1_amd64.deb
+Size: 46196040
+MD5sum: 64db20a69c2770a719b3c9cd1d0a8099
+SHA1: 5670b3637100d26113f9a69764c8bc780df21b3a
+SHA256: 15364c86fde453316ecf14703cf8560d7666d89065c4d9c6ba374b935a5775a7
+SHA512: 43292c3de65a9f85054c380b8d186fb57e7e4f043e6197642472ddf9b9c8cb904895937f053469bc909c142fc8fe65ae45e9597a176d40fd4a2ed983e17a1635
+Description: Bundled AMD ROCm Code Object Manager runtime for Ollama
+ Self-contained libamd_comgr runtime library for Ollama ROCm GPU inference.
+
+Package: ollama-rocm-comgr
+Architecture: amd64
+Version: 0.40.29-1
+Priority: optional
+Section: libs
+Maintainer: GCoffland <GCoffland@users.noreply.github.com>
+Installed-Size: 165348
+Depends: ollama (= 0.40.29-1), libc6 (>= 2.27), libstdc++6 (>= 12), libgcc-s1, zlib1g
+Filename: ./ollama-rocm-comgr_0.40.29-1_amd64.deb
+Size: 46196040
+MD5sum: 17ee1ff6a11b6ae4d7e0b86137a6f62b
+SHA1: 324d0ce69dea6bd3e0dbef47c606dddd8316e6b2
+SHA256: 519cc1a5da749ee2717270e3524059e26d622039a0da990d4fa8d205d32a1d0d
+SHA512: f3c7cc45a419bcc3120bafedcfad6d6eff4c2d1ac4f8e80e57532f362390e96ed747b5c2c0900b78d72c015eed050b515651feaf9c2885dc162be812d284bdb4
+Description: Bundled AMD ROCm Code Object Manager runtime for Ollama
+ Self-contained libamd_comgr runtime library for Ollama ROCm GPU inference.
+
+Package: ollama-rocm-hip
+Architecture: amd64
+Version: 0.40.28-1
+Priority: optional
+Section: science
+Maintainer: GCoffland <GCoffland@users.noreply.github.com>
+Installed-Size: 194892
+Depends: ollama (= 0.40.28-1), ollama-rocm-comgr (= 0.40.28-1), ollama-rocm-blas (= 0.40.28-1), ollama-rocm-rccl (= 0.40.28-1), libc6 (>= 2.34), libstdc++6 (>= 12), libgcc-s1, zlib1g
+Filename: ./ollama-rocm-hip_0.40.28-1_amd64.deb
+Size: 31646692
+MD5sum: 77ebaa14d9d7357ec933080e3ae05483
+SHA1: 1882359054f5ff0b7526dfe8beca4f1dc4fa58ee
+SHA256: 03598a17a0a7183120b35a2aeaf5a1faffd9f4af51911898c28ac758be8f3eea
+SHA512: ffe681b39a2f763f7ed5d9cc2035c1d48ece1371cc36b885a78626c678ff5bd13fe2f4205481dd676ad91ad7b5e6e03d1f925e8591bb3263667364c7d6d4030b
+Description: AMD ROCm HIP (gfx908) GPU backend and Tensile kernels for Ollama
+ Native ggml-hip backend, HIP/HSA runtime libraries, and Tensile GEMM kernels
+ (gfx908) for Ollama GPU inference.
+
+Package: ollama-rocm-hip
+Architecture: amd64
+Version: 0.40.29-1
+Priority: optional
+Section: science
+Maintainer: GCoffland <GCoffland@users.noreply.github.com>
+Installed-Size: 194892
+Depends: ollama (= 0.40.29-1), ollama-rocm-comgr (= 0.40.29-1), ollama-rocm-blas (= 0.40.29-1), ollama-rocm-rccl (= 0.40.29-1), libc6 (>= 2.34), libstdc++6 (>= 12), libgcc-s1, zlib1g
+Filename: ./ollama-rocm-hip_0.40.29-1_amd64.deb
+Size: 31646700
+MD5sum: f29f275f89a50f77ae48dedd4089074a
+SHA1: 82ff1afb545fea473aaca02fbdefefe2625288d8
+SHA256: 2687b1b25a7f2b0bb58d7e44fafe4aaba2cc9729859302920ba97c23af59c2b7
+SHA512: 8e6abe5f4ff1707db0d62d41b5269148a64904be1b86a043164120757cb2f08b946ce816821d4e2e6f86cee3524de4b6268e552b545b76def632541b0d23b4e1
+Description: AMD ROCm HIP (gfx908) GPU backend and Tensile kernels for Ollama
+ Native ggml-hip backend, HIP/HSA runtime libraries, and Tensile GEMM kernels
+ (gfx908) for Ollama GPU inference.
+
+Package: ollama-rocm-rccl
+Architecture: amd64
+Version: 0.40.28-1
+Priority: optional
+Section: libs
+Maintainer: GCoffland <GCoffland@users.noreply.github.com>
+Installed-Size: 23748
+Depends: ollama (= 0.40.28-1), libc6 (>= 2.27), libstdc++6 (>= 12), libgcc-s1
+Filename: ./ollama-rocm-rccl_0.40.28-1_amd64.deb
+Size: 17571708
+MD5sum: 6247fe563a748065b992014625bb6b95
+SHA1: a6a115fdf4086a2c6ab3a879c06342fc1a5cb920
+SHA256: 97669023bd948b57e245ef661f9b93677455910bcd9a7952e615ef37c35a9e93
+SHA512: 1faae350fc02b22dceb408d28e8c4cb1f84f2065a1812f2db5ac29d42968d2b931c24cc6038fcafdb1818ef6fd3f07d08c38c9d0e5733a8680ecebab9d933a48
+Description: Bundled AMD RCCL multi-GPU Tensor Parallel collectives for Ollama
+ Self-contained librccl runtime library for Ollama multi-GPU Tensor Parallelism.
+
+Package: ollama-rocm-rccl
+Architecture: amd64
+Version: 0.40.29-1
+Priority: optional
+Section: libs
+Maintainer: GCoffland <GCoffland@users.noreply.github.com>
+Installed-Size: 23748
+Depends: ollama (= 0.40.29-1), libc6 (>= 2.27), libstdc++6 (>= 12), libgcc-s1
+Filename: ./ollama-rocm-rccl_0.40.29-1_amd64.deb
+Size: 17571704
+MD5sum: a61a54be3b21689443a9ef11ee77e2d4
+SHA1: fd86575281e2296d96844f25e2fb6cd2494c56d4
+SHA256: 1ddfca9e0f1506f41c54318aca830c8f1b44003d97f8a215f1e3a33db28bb901
+SHA512: 8ce47e53abdcbda7dad607f6a66c0e8196722889524fb1fc0d8ce7eca753cc1338eec16f556b27cc9045069d0756f6a7dca87d4f9e43f430e18b5d62747188e4
+Description: Bundled AMD RCCL multi-GPU Tensor Parallel collectives for Ollama
+ Self-contained librccl runtime library for Ollama multi-GPU Tensor Parallelism.
+
+Package: ollama
+Architecture: amd64
+Version: 0.40.28-1
+Priority: optional
+Section: science
+Maintainer: GCoffland <GCoffland@users.noreply.github.com>
+Installed-Size: 81564
+Provides: ollama
+Depends: libc6 (>= 2.34), libstdc++6 (>= 12), libgcc-s1, ca-certificates, adduser
+Recommends: ollama-rocm-hip (= 0.40.28-1)
+Conflicts: ollama-gfx908
+Replaces: ollama, ollama-gfx908
+Filename: ./ollama_0.40.28-1_amd64.deb
+Size: 23145220
+MD5sum: 169b401a6ebdfa825a5094dad5689490
+SHA1: ed2787ee39e4c59100dd0646cd437c3c7c74e2fa
+SHA256: a3732eea8bc1fdceeeec9a7100deba7a3ff7d5f6ed23ba9feeee79be17732d99
+SHA512: 44d2d3bf821cfa878b0299faef7cca8de3cddb54ce7c600ee9e93a94da75f21de66124459a68f8eb4149666d779249ddca8c27c60557c42bcbb1cbe550238459
+Description: High-performance Ollama LLM server with Paged/Radix KV & Multi-GPU TP
+ Self-contained Ollama CLI and daemon featuring 16-token block-paged KV pools,
+ zero-copy LRU RadixAttention, hybrid Gated DeltaNet / SSM + MTP checkpointing,
+ elastic multi-GPU replica scheduling, Tensor Parallelism, and Host-RAM L2 KV
+ cache offloading. Includes multi-ISA x86_64 CPU llama-server runtime.
+
+Package: ollama
+Architecture: amd64
+Version: 0.40.29-1
+Priority: optional
+Section: science
+Maintainer: GCoffland <GCoffland@users.noreply.github.com>
+Installed-Size: 81588
+Provides: ollama
+Depends: libc6 (>= 2.34), libstdc++6 (>= 12), libgcc-s1, ca-certificates, adduser
+Recommends: ollama-rocm-hip (= 0.40.29-1)
+Conflicts: ollama-gfx908
+Replaces: ollama, ollama-gfx908
+Filename: ./ollama_0.40.29-1_amd64.deb
+Size: 23154520
+MD5sum: 573867a9c3412e22706d104f5e51096b
+SHA1: 2a35596dcd1d0bed2d2705f2148019a751ca8265
+SHA256: a2fd49b2f1ba2be78b1b69595c4190d8b0a23130a71b8d7180ca00eee373928c
+SHA512: 5cfac132945dcf0561afe2fdf05087ec1a8e248fcf635f0eb7ff4bef85e2b8df465bbefe3e298f1e4f7223cbacc13a6dec76de3d0e294b40e5ad4b4d2258f509
+Description: High-performance Ollama LLM server with Paged/Radix KV & Multi-GPU TP
+ Self-contained Ollama CLI and daemon featuring 16-token block-paged KV pools,
+ zero-copy LRU RadixAttention, hybrid Gated DeltaNet / SSM + MTP checkpointing,
+ elastic multi-GPU replica scheduling, Tensor Parallelism, and Host-RAM L2 KV
+ cache offloading. Includes multi-ISA x86_64 CPU llama-server runtime.
+

@@ -1,0 +1,32 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64 all
+Codename: stable
+Date: Sat, 02 Jan 2027 08:43:16 +0000
+Label: GCoffland/ollama
+Origin: GCoffland/ollama
+Suite: stable
+MD5Sum:
+ dec8672aa17c35b987658a982fdee7d4             8688 Packages
+ aa223397a40f1955dfb76f3c8826fe37             2789 Packages.gz
+ 26808ff87a3fe3d7690ac752b6647660              143 Release
+SHA1:
+ b0250577ef663abae35ece842030bdf61b718588             8688 Packages
+ d466c02bdf76e282f4f9bd861821236cb9820521             2789 Packages.gz
+ 1f174f8cc2aa574c9a022a3b52f407dd8c2ccd04              143 Release
+SHA256:
+ e3535a7bc21386de3a491c52a9cd6c46332795d6e4d2a915ea16871f682f7f12             8688 Packages
+ 4d20f0a1fb4593f15ba5f002a6d83e91ef3cb41d1738d39285de3b77add40baf             2789 Packages.gz
+ ac2f48aaf6dcc2fdbdf9d948038ecddac3cd77df658016c11e226e26be44c412              143 Release
+SHA512:
+ 2f05cd1f7be66e280e00a3c063def26161637a739befa8551fecf3c7ed6c4ad7e27b8699090373ce39e7a401706d5bce20cf17a5990e1c0c5e32fbe2686cb512             8688 Packages
+ c52db976cdbe1cbaf88751a605b02e9c1438988726f90e8e4b8b82c37528eac0752302ebbd43e1318b7411ac55321e26985cd849b90e1b12be72e47c32a35a32             2789 Packages.gz
+ 86a3922c871afb06619aed75fcfa283a5f31efa65bee5143cf60943063a0b6ac0aed48e3cc2b0bbe4cc0c1783f0e4578d8d7a4bef3a0c76d4e955feb2742b9b2              143 Release
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQRS4FkwnGEx2rTDxK3JA+2QscpJKgUCazi4pAAKCRDJA+2QscpJ
+Kh8fAQC5/PY4wBbYRmv4xrnXw9vY8HVyILcPgjE6c5jmpxvkJgD/RBGcULza019N
+6ml7B9hD51zcKgnHZBBlsrDirBaZjw0=
+=oXV6
+-----END PGP SIGNATURE-----
