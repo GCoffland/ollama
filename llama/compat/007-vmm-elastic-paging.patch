@@ -1172,7 +1172,7 @@ index 7a8be90d0..b38d328e6 100644
              }
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 666a67a5a..36615054d 100644
+index 666a67a5a..ac832e3b7 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -549,9 +549,10 @@ llama_context::llama_context(
@@ -1291,7 +1291,340 @@ index 666a67a5a..36615054d 100644
      kv->get_page_pool()->get_stats(*stats);
      if (const llama_kv_l2_store * l2 = kv->get_l2_store()) {
          stats->l2_enabled      = l2->is_enabled();
-@@ -5399,6 +5415,7 @@ uint32_t llama_kv_radix_match_and_attach_ext(
+@@ -5103,7 +5119,7 @@ bool llama_kv_cache_get_paged_stats(const llama_context * ctx, llama_kv_paged_st
+     return true;
+ }
+ 
+-uint32_t llama_kv_radix_commit_seq_v2(
++uint32_t llama_kv_radix_commit_seq_v3(
+         llama_context * ctx,
+         llama_seq_id seq_id,
+         const llama_token * tokens,
+@@ -5112,7 +5128,8 @@ uint32_t llama_kv_radix_commit_seq_v2(
+         bool save_partial_checkpoint,
+         const uint8_t * aux_ckpt_data,
+         size_t aux_ckpt_size,
+-        bool flush_l2) {
++        bool flush_l2,
++        bool must_persist_l2) {
+     if (!ctx || !tokens || n_tokens < LLAMA_KV_PAGE_SIZE) {
+         return 0;
+     }
+@@ -5169,82 +5186,202 @@ uint32_t llama_kv_radix_commit_seq_v2(
+         std::move(partial_ckpt),
+         ckpt_aligned,
+         std::move(aux_ckpt),
+-        do_l2 ? &l2_commits : nullptr);
++        do_l2 ? &l2_commits : nullptr,
++        /* force_recheck_l2 = */ must_persist_l2);
+ 
+     if (do_l2 && !l2_commits.empty()) {
+-        ctx->synchronize();
+-        const uint32_t tp_world        = kv->get_l2_tp_world_size();
+-        const std::string & model_dig  = kv->get_l2_model_digest();
+-        const std::string & quant_type = kv->get_l2_kv_quant_type();
++        constexpr size_t L2_MAX_STAGING_BYTES = 16ULL * 1024ULL * 1024ULL;
++        const uint32_t tp_world = kv->get_l2_tp_world_size();
++        if (tp_world > 0) {
++            const std::string & model_dig  = kv->get_l2_model_digest();
++            const std::string & quant_type = kv->get_l2_kv_quant_type();
++
++            std::vector<size_t> rank_nbytes(tp_world, 0);
++            size_t sum_rank_bytes = 0;
++            for (uint32_t r = 0; r < tp_world; ++r) {
++                rank_nbytes[r] = kv->get_page_rank_nbytes(r);
++                sum_rank_bytes += rank_nbytes[r];
++            }
+ 
+-        for (uint32_t r = 0; r < tp_world; ++r) {
+-            const size_t rank_bytes = kv->get_page_rank_nbytes(r);
+-            std::vector<size_t>                              pending_idx;
+-            std::vector<uint32_t>                            batch_pages;
+-            std::vector<llama_kv_l2_store::pinned_buf_ptr>   batch_bufs;
+-            std::vector<void *>                              batch_ptrs;
+-            pending_idx.reserve(l2_commits.size());
+-            batch_pages.reserve(l2_commits.size());
+-            batch_bufs.reserve(l2_commits.size());
+-            batch_ptrs.reserve(l2_commits.size());
+-
+-            for (size_t i = 0; i < l2_commits.size(); ++i) {
++            uint64_t avail_opportunistic_bytes = UINT64_MAX;
++            const size_t max_accept_blocks = must_persist_l2
++                ? SIZE_MAX
++                : l2->available_opportunistic_blocks(tp_world, sum_rank_bytes, &avail_opportunistic_bytes);
++
++            const size_t n_cand = l2_commits.size();
++            std::vector<uint8_t>  block_selected(n_cand, 0);
++            std::vector<uint32_t> ranks_satisfied(n_cand, 0);
++            std::vector<uint8_t>  rank_already_present(n_cand * (size_t) tp_world, 0);
++            std::vector<uint8_t>  final_has_partial(n_cand, 0);
++            std::vector<uint8_t>  final_has_aux(n_cand, 0);
++
++            size_t   accepted_new_blocks = 0;
++            uint64_t accum_new_bytes     = 0;
++            bool     stop_accepting_new  = false;
++            bool     any_needs_dma       = false;
++
++            for (size_t i = 0; i < n_cand; ++i) {
+                 const auto & desc = l2_commits[i];
+                 if (desc.page_id < 0) {
+                     continue;
+                 }
+-                const bool has_p = (r == 0) && (desc.partial_ckpt && !desc.partial_ckpt->empty());
+-                const bool has_a = (r == 0) && !desc.aux_ckpt.empty();
+-                if (l2->already_queued_or_written(model_dig, quant_type, r, tp_world, desc.prefix_hash, has_p, has_a)) {
++                const bool desc_has_p = (desc.partial_ckpt && !desc.partial_ckpt->empty());
++                const bool desc_has_a = !desc.aux_ckpt.empty();
++                const bool check_disk = must_persist_l2 || desc.was_l2_published;
++
++                bool all_present     = true;
++                bool r0_disk_p       = desc_has_p;
++                bool r0_disk_a       = desc_has_a;
++                uint64_t block_new_bytes = 0;
++
++                for (uint32_t r = 0; r < tp_world; ++r) {
++                    const bool r_has_p = (r == 0) && desc_has_p;
++                    const bool r_has_a = (r == 0) && desc_has_a;
++                    bool out_p = r_has_p;
++                    bool out_a = r_has_a;
++                    const bool present = l2->already_queued_or_written(
++                        model_dig, quant_type, r, tp_world, desc.prefix_hash,
++                        r_has_p, r_has_a, check_disk,
++                        r == 0 ? &out_p : nullptr,
++                        r == 0 ? &out_a : nullptr);
++                    if (present) {
++                        rank_already_present[i * (size_t) tp_world + r] = 1;
++                        if (r == 0) {
++                            r0_disk_p = out_p;
++                            r0_disk_a = out_a;
++                        }
++                    } else {
++                        all_present = false;
++                        block_new_bytes += (uint64_t) rank_nbytes[r];
++                        if (r == 0) {
++                            block_new_bytes += (uint64_t) (desc_has_p ? desc.partial_ckpt->size() : 0) +
++                                               (uint64_t) desc.aux_ckpt.size();
++                        }
++                    }
++                }
++
++                if (desc.was_l2_published && !all_present) {
++                    kv->get_page_pool()->clear_node_l2_published(desc.node_id, desc.prefix_hash);
++                }
++
++                const bool r0_was_present = rank_already_present[i * (size_t) tp_world + 0] != 0;
++                final_has_partial[i] = (r0_was_present ? r0_disk_p : desc_has_p) ? 1 : 0;
++                final_has_aux[i]     = (r0_was_present ? r0_disk_a : desc_has_a) ? 1 : 0;
++
++                if (all_present) {
++                    kv->get_page_pool()->mark_node_l2_published(
++                        desc.node_id, desc.prefix_hash,
++                        final_has_partial[i] != 0, final_has_aux[i] != 0,
++                        /* overwrite_ckpt_flags = */ must_persist_l2);
+                     continue;
+                 }
+-                auto pbuf = l2->acquire_pinned_buffer(rank_bytes);
+-                batch_ptrs.push_back(pbuf->ptr);
+-                batch_bufs.push_back(std::move(pbuf));
+-                batch_pages.push_back((uint32_t) desc.page_id);
+-                pending_idx.push_back(i);
+-            }
+ 
+-            if (pending_idx.empty()) {
+-                continue;
++                if (!must_persist_l2) {
++                    if (stop_accepting_new || accepted_new_blocks >= max_accept_blocks) {
++                        stop_accepting_new = true;
++                        continue;
++                    }
++                    const bool allow_single_empty_oversize =
++                        (tp_world == 1 && accepted_new_blocks == 0 && avail_opportunistic_bytes >= llama_kv_l2_store::MAX_OPPORTUNISTIC_QUEUED_BYTES);
++                    if (!allow_single_empty_oversize && accum_new_bytes + block_new_bytes > avail_opportunistic_bytes) {
++                        stop_accepting_new = true;
++                        continue;
++                    }
++                }
++
++                block_selected[i] = 1;
++                accepted_new_blocks++;
++                accum_new_bytes += block_new_bytes;
++                any_needs_dma = true;
+             }
+ 
+-            const size_t max_layer_chunk = kv->get_max_layer_page_rank_nbytes(r);
+-            const size_t staging_bytes   = std::max<size_t>(4ULL * 1024ULL * 1024ULL, max_layer_chunk * pending_idx.size());
+-            auto staging_buf = l2->acquire_pinned_buffer(staging_bytes);
+-            const bool dma_ok = kv->dma_read_pages_rank(
+-                batch_pages.data(), batch_pages.size(), r,
+-                batch_ptrs.data(), rank_bytes,
+-                staging_buf->ptr, staging_buf->capacity);
+-            l2->release_pinned_buffer(std::move(staging_buf));
+-
+-            if (!dma_ok) {
+-                for (auto & pb : batch_bufs) {
+-                    l2->release_pinned_buffer(std::move(pb));
++            if (any_needs_dma) {
++                ctx->synchronize();
++
++                for (uint32_t r = 0; r < tp_world; ++r) {
++                    const size_t rank_bytes = rank_nbytes[r];
++
++                    std::vector<size_t>                          pending_idx;
++                    std::vector<uint32_t>                        batch_pages;
++                    std::vector<llama_kv_l2_store::host_buf_ptr> batch_bufs;
++                    std::vector<void *>                          batch_ptrs;
++                    pending_idx.reserve(accepted_new_blocks);
++                    batch_pages.reserve(accepted_new_blocks);
++                    batch_bufs.reserve(accepted_new_blocks);
++                    batch_ptrs.reserve(accepted_new_blocks);
++
++                    for (size_t i = 0; i < n_cand; ++i) {
++                        if (!block_selected[i] || ranks_satisfied[i] != r) {
++                            continue;
++                        }
++                        if (rank_already_present[i * (size_t) tp_world + r]) {
++                            ranks_satisfied[i]++;
++                            continue;
++                        }
++                        const auto & desc = l2_commits[i];
++                        auto hbuf = l2->acquire_host_buffer(rank_bytes);
++                        batch_ptrs.push_back(hbuf->data());
++                        batch_bufs.push_back(std::move(hbuf));
++                        batch_pages.push_back((uint32_t) desc.page_id);
++                        pending_idx.push_back(i);
++                    }
++
++                    if (pending_idx.empty()) {
++                        continue;
++                    }
++
++                    const size_t max_layer_chunk = kv->get_max_layer_page_rank_nbytes(r);
++                    const size_t desired_staging = std::max<size_t>(4ULL * 1024ULL * 1024ULL, max_layer_chunk * pending_idx.size());
++                    const size_t staging_bytes   = std::max<size_t>(max_layer_chunk, std::min<size_t>(L2_MAX_STAGING_BYTES, desired_staging));
++                    auto staging_buf = l2->acquire_pinned_buffer(staging_bytes);
++                    const bool dma_ok = kv->dma_read_pages_rank(
++                        batch_pages.data(), batch_pages.size(), r,
++                        batch_ptrs.data(), rank_bytes,
++                        staging_buf->ptr, staging_buf->capacity);
++                    l2->release_pinned_buffer(std::move(staging_buf));
++
++                    if (!dma_ok) {
++                        for (auto & hb : batch_bufs) {
++                            l2->release_host_buffer(std::move(hb));
++                        }
++                        continue;
++                    }
++
++                    for (size_t k = 0; k < pending_idx.size(); ++k) {
++                        const size_t i = pending_idx[k];
++                        const auto & desc = l2_commits[i];
++                        llama_kv_l2_store::write_job job;
++                        job.model_digest      = model_dig;
++                        job.kv_quant_type     = quant_type;
++                        job.tp_rank           = r;
++                        job.tp_world_size     = tp_world;
++                        job.prefix_block_hash = desc.prefix_hash;
++                        job.lora_hash         = desc.lora_hash;
++                        job.depth             = desc.depth;
++                        job.tokens            = desc.tokens;
++                        job.saved_pos         = desc.saved_pos;
++                        job.saved_ext         = desc.saved_ext;
++                        job.kv_host_buf       = std::move(batch_bufs[k]);
++                        job.kv_bytes          = rank_bytes;
++                        if (r == 0) {
++                            job.partial_ckpt = desc.partial_ckpt;
++                            job.aux_ckpt     = desc.aux_ckpt;
++                        }
++                        if (l2->enqueue_write(std::move(job), must_persist_l2)) {
++                            ranks_satisfied[i]++;
++                        }
++                    }
+                 }
+-                continue;
+-            }
+ 
+-            for (size_t k = 0; k < pending_idx.size(); ++k) {
+-                const auto & desc = l2_commits[pending_idx[k]];
+-                llama_kv_l2_store::write_job job;
+-                job.model_digest      = model_dig;
+-                job.kv_quant_type     = quant_type;
+-                job.tp_rank           = r;
+-                job.tp_world_size     = tp_world;
+-                job.prefix_block_hash = desc.prefix_hash;
+-                job.lora_hash         = desc.lora_hash;
+-                job.depth             = desc.depth;
+-                job.tokens            = desc.tokens;
+-                job.saved_pos         = desc.saved_pos;
+-                job.saved_ext         = desc.saved_ext;
+-                job.kv_buf            = std::move(batch_bufs[k]);
+-                job.kv_bytes          = rank_bytes;
+-                if (r == 0) {
+-                    job.partial_ckpt = desc.partial_ckpt;
+-                    job.aux_ckpt     = desc.aux_ckpt;
++                for (size_t i = 0; i < n_cand; ++i) {
++                    if (block_selected[i] && ranks_satisfied[i] == tp_world) {
++                        const auto & desc = l2_commits[i];
++                        kv->get_page_pool()->mark_node_l2_published(
++                            desc.node_id, desc.prefix_hash,
++                            final_has_partial[i] != 0, final_has_aux[i] != 0,
++                            /* overwrite_ckpt_flags = */ must_persist_l2);
++                    }
+                 }
+-                l2->enqueue_write(std::move(job));
+             }
+         }
+     }
+@@ -5252,6 +5389,37 @@ uint32_t llama_kv_radix_commit_seq_v2(
+     return committed;
+ }
+ 
++uint32_t llama_kv_radix_commit_seq_v2(
++        llama_context * ctx,
++        llama_seq_id seq_id,
++        const llama_token * tokens,
++        size_t n_tokens,
++        uint64_t lora_hash,
++        bool save_partial_checkpoint,
++        const uint8_t * aux_ckpt_data,
++        size_t aux_ckpt_size,
++        bool flush_l2) {
++    return llama_kv_radix_commit_seq_v3(
++        ctx, seq_id, tokens, n_tokens, lora_hash, save_partial_checkpoint, aux_ckpt_data, aux_ckpt_size, flush_l2, false);
++}
++
++void llama_kv_l2_flush_pending(llama_context * ctx) {
++    if (!ctx) {
++        return;
++    }
++    llama_memory_t mem = llama_get_memory(ctx);
++    if (!mem) {
++        return;
++    }
++    llama_kv_cache * kv = mem->get_paged_kv_cache();
++    if (!kv) {
++        return;
++    }
++    if (llama_kv_l2_store * l2 = kv->get_l2_store()) {
++        l2->flush_pending();
++    }
++}
++
+ uint32_t llama_kv_radix_commit_seq_ext(
+         llama_context * ctx,
+         llama_seq_id seq_id,
+@@ -5382,8 +5550,10 @@ uint32_t llama_kv_radix_match_and_attach_ext(
+                     break;
+                 }
+ 
++                constexpr size_t L2_MAX_STAGING_BYTES = 16ULL * 1024ULL * 1024ULL;
+                 const size_t max_layer_chunk = kv->get_max_layer_page_rank_nbytes(r);
+-                const size_t staging_bytes   = std::max<size_t>(4ULL * 1024ULL * 1024ULL, max_layer_chunk * n_ok);
++                const size_t desired_staging = std::max<size_t>(4ULL * 1024ULL * 1024ULL, max_layer_chunk * n_ok);
++                const size_t staging_bytes   = std::max<size_t>(max_layer_chunk, std::min<size_t>(L2_MAX_STAGING_BYTES, desired_staging));
+                 auto staging_buf = l2->acquire_pinned_buffer(staging_bytes);
+                 const bool dma_ok = kv->dma_write_pages_rank(
+                     dst_pages.data(), n_ok, r,
+@@ -5399,6 +5569,7 @@ uint32_t llama_kv_radix_match_and_attach_ext(
      }
  
      uint32_t l2_restored_tokens = 0;
@@ -1299,7 +1632,7 @@ index 666a67a5a..36615054d 100644
      const uint32_t matched = kv->get_page_pool()->radix_match_and_attach(
          kv->get_cells_mut(seq_id),
          seq_id,
-@@ -5740,6 +5757,37 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -5740,6 +5911,37 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
      return ctx->memory_breakdown();
  }
  
@@ -1338,10 +1671,10 @@ index 666a67a5a..36615054d 100644
      return ctx->get_cparams().ctx_other;
  }
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index d9cd4f936..927fee4ab 100644
+index d9cd4f936..5e409fc1d 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -179,3 +179,35 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
+@@ -179,3 +179,49 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
  
  // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
  LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
@@ -1377,8 +1710,22 @@ index d9cd4f936..927fee4ab 100644
 +
 +LLAMA_API llama_vram_context_stats llama_context_vram_get_stats   (const struct llama_context * ctx);
 +LLAMA_API void                     llama_context_vram_trim        (      struct llama_context * ctx, bool trim_kv, bool trim_rs, size_t * out_freed_kv, size_t * out_freed_rs);
++
++LLAMA_API uint32_t llama_kv_radix_commit_seq_v3(
++        struct llama_context * ctx,
++                llama_seq_id   seq_id,
++           const llama_token * tokens,
++                      size_t   n_tokens,
++                    uint64_t   lora_hash,
++                        bool   save_partial_checkpoint,
++               const uint8_t * aux_ckpt_data,
++                      size_t   aux_ckpt_size,
++                        bool   flush_l2,
++                        bool   must_persist_l2);
++
++LLAMA_API void llama_kv_l2_flush_pending(struct llama_context * ctx);
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index f8c6afc5b..e1a7b5c44 100644
+index f8c6afc5b..314e95dd9 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -227,6 +227,12 @@ llama_kv_cache::llama_kv_cache(
@@ -1442,6 +1789,24 @@ index f8c6afc5b..e1a7b5c44 100644
  
      const uint8_t * cur = reinterpret_cast<const uint8_t *>(pinned_src);
      const size_t cell_start = (size_t) page_id * LLAMA_KV_PAGE_SIZE;
+@@ -1655,7 +1681,7 @@ bool llama_kv_cache::dma_read_pages_rank(
+         return false;
+     }
+     const size_t max_layer_chunk = get_max_layer_page_rank_nbytes(tp_rank);
+-    if (v_trans || n_batch == 1 || !pinned_staging || max_layer_chunk == 0 || staging_cap < max_layer_chunk) {
++    if (v_trans || !pinned_staging || max_layer_chunk == 0 || staging_cap < max_layer_chunk) {
+         for (size_t i = 0; i < n_batch; ++i) {
+             if (!dma_read_page_rank(page_ids[i], tp_rank, page_dsts[i], page_cap)) {
+                 return false;
+@@ -1743,7 +1769,7 @@ bool llama_kv_cache::dma_write_pages_rank(
+         return false;
+     }
+     const size_t max_layer_chunk = get_max_layer_page_rank_nbytes(tp_rank);
+-    if (v_trans || n_batch == 1 || !pinned_staging || max_layer_chunk == 0 || staging_cap < max_layer_chunk) {
++    if (v_trans || !pinned_staging || max_layer_chunk == 0 || staging_cap < max_layer_chunk) {
+         for (size_t i = 0; i < n_batch; ++i) {
+             if (!dma_write_page_rank(page_ids[i], tp_rank, page_srcs[i], page_len)) {
+                 return false;
 @@ -1753,10 +1779,15 @@ bool llama_kv_cache::dma_write_pages_rank(
      }
  
@@ -1714,11 +2079,908 @@ index 4b6e26310..346378990 100644
  };
  
  class llama_kv_cache_context : public llama_memory_context_i {
+diff --git a/src/llama-kv-l2-store.h b/src/llama-kv-l2-store.h
+index acfb8ddc9..ef42514d6 100644
+--- a/src/llama-kv-l2-store.h
++++ b/src/llama-kv-l2-store.h
+@@ -8,6 +8,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cerrno>
++#include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstdio>
+@@ -18,11 +19,13 @@
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <system_error>
+ #include <thread>
+ #include <unordered_set>
+ #include <vector>
+ 
+ #if !defined(_WIN32)
++#include <dirent.h>
+ #include <fcntl.h>
+ #include <signal.h>
+ #include <sys/file.h>
+@@ -89,6 +92,10 @@ public:
+     };
+ 
+     using pinned_buf_ptr = std::unique_ptr<pinned_dma_buffer>;
++    using host_buf_ptr   = std::unique_ptr<std::vector<uint8_t>>;
++
++    static constexpr size_t   MAX_QUEUE_JOBS                 = 4096;
++    static constexpr uint64_t MAX_OPPORTUNISTIC_QUEUED_BYTES = 512ULL * 1024ULL * 1024ULL;
+ 
+     struct write_job {
+         std::string          model_digest;
+@@ -98,9 +105,13 @@ public:
+         uint64_t             prefix_block_hash = 0;
+         uint64_t             lora_hash         = 0;
+         uint32_t             depth             = 0;
++        uint64_t             key_hash          = 0;
++        uint64_t             dedup_sig         = 0;
++        uint64_t             ram_bytes         = 0;
+         std::array<llama_token,       LLAMA_KV_PAGE_SIZE> tokens    = {};
+         std::array<llama_pos,         LLAMA_KV_PAGE_SIZE> saved_pos = {};
+         std::array<llama_kv_cell_ext, LLAMA_KV_PAGE_SIZE> saved_ext = {};
++        host_buf_ptr         kv_host_buf;
+         pinned_buf_ptr       kv_buf;
+         size_t               kv_bytes = 0;
+         std::shared_ptr<const std::vector<uint8_t>> partial_ckpt;
+@@ -135,10 +146,15 @@ public:
+                 stop_worker = true;
+             }
+             cv_work.notify_all();
++            cv_space.notify_all();
+             if (worker.joinable()) {
+                 worker.join();
+             }
+         }
++        {
++            std::lock_guard<std::mutex> hlock(host_pool_mu);
++            host_pool.clear();
++        }
+         std::lock_guard<std::mutex> plock(pool_mu);
+         pinned_pool.clear();
+     }
+@@ -153,6 +169,102 @@ public:
+         hit_tokens.fetch_add(n, std::memory_order_relaxed);
+     }
+ 
++    // Acquire a pageable Host-RAM buffer for queued async L2 writes (zero GPU driver hipHostMalloc churn).
++    host_buf_ptr acquire_host_buffer(size_t nbytes) {
++        const size_t req = std::max<size_t>(nbytes, 1);
++        host_buf_ptr res;
++        {
++            std::lock_guard<std::mutex> hlock(host_pool_mu);
++            for (auto it = host_pool.begin(); it != host_pool.end(); ++it) {
++                if ((*it)->capacity() >= req) {
++                    res = std::move(*it);
++                    host_pool.erase(it);
++                    break;
++                }
++            }
++            if (!res && !host_pool.empty()) {
++                res = std::move(host_pool.back());
++                host_pool.pop_back();
++            }
++        }
++        if (res) {
++            res->resize(req);
++            return res;
++        }
++        return std::make_unique<std::vector<uint8_t>>(req);
++    }
++
++    void release_host_buffer(host_buf_ptr buf) {
++        if (!buf) {
++            return;
++        }
++        {
++            std::lock_guard<std::mutex> hlock(host_pool_mu);
++            if (host_pool.size() < 256) {
++                host_pool.push_back(std::move(buf));
++                return;
++            }
++        }
++        buf.reset();
++    }
++
++    size_t available_opportunistic_blocks(
++            uint32_t tp_world_size,
++            size_t per_block_all_ranks_bytes,
++            uint64_t * out_byte_budget = nullptr) const {
++        if (out_byte_budget) {
++            *out_byte_budget = 0;
++        }
++        if (!enabled || tp_world_size == 0) {
++            return 0;
++        }
++        std::lock_guard<std::mutex> lock(mu);
++        if (stop_worker || queue.size() + (size_t) tp_world_size > MAX_QUEUE_JOBS) {
++            return 0;
++        }
++        const size_t count_rem = (MAX_QUEUE_JOBS - queue.size()) / (size_t) tp_world_size;
++        if (per_block_all_ranks_bytes == 0) {
++            if (out_byte_budget) {
++                *out_byte_budget = (queued_bytes < MAX_OPPORTUNISTIC_QUEUED_BYTES)
++                    ? (MAX_OPPORTUNISTIC_QUEUED_BYTES - queued_bytes)
++                    : 0;
++            }
++            return count_rem;
++        }
++        if (queued_bytes == 0) {
++            if ((uint64_t) per_block_all_ranks_bytes > MAX_OPPORTUNISTIC_QUEUED_BYTES) {
++                if (tp_world_size == 1) {
++                    if (out_byte_budget) {
++                        *out_byte_budget = (uint64_t) per_block_all_ranks_bytes;
++                    }
++                    return std::min<size_t>(count_rem, 1);
++                }
++                return 0;
++            }
++            if (out_byte_budget) {
++                *out_byte_budget = MAX_OPPORTUNISTIC_QUEUED_BYTES;
++            }
++            const size_t byte_blocks = (size_t) (MAX_OPPORTUNISTIC_QUEUED_BYTES / (uint64_t) per_block_all_ranks_bytes);
++            return std::min(count_rem, byte_blocks);
++        }
++        if (queued_bytes >= MAX_OPPORTUNISTIC_QUEUED_BYTES) {
++            return 0;
++        }
++        const uint64_t byte_rem = MAX_OPPORTUNISTIC_QUEUED_BYTES - queued_bytes;
++        if (byte_rem < (uint64_t) per_block_all_ranks_bytes) {
++            return 0;
++        }
++        if (out_byte_budget) {
++            *out_byte_budget = byte_rem;
++        }
++        const size_t byte_blocks = (size_t) (byte_rem / (uint64_t) per_block_all_ranks_bytes);
++        return std::min(count_rem, byte_blocks);
++    }
++
++    size_t available_opportunistic_slots(size_t per_job_bytes) const {
++        return available_opportunistic_blocks(1, per_job_bytes);
++    }
++
+     // Acquire a page-locked pinned Host-RAM buffer of at least `min_bytes` for PCIe DMA.
+     pinned_buf_ptr acquire_pinned_buffer(size_t min_bytes) {
+         if (min_bytes == 0) {
+@@ -202,54 +314,241 @@ public:
+             uint32_t tp_world_size,
+             uint64_t prefix_block_hash,
+             bool has_partial_ckpt,
+-            bool has_aux_ckpt) const {
++            bool has_aux_ckpt,
++            bool check_disk_fallback = false,
++            bool * out_has_partial_ckpt = nullptr,
++            bool * out_has_aux_ckpt = nullptr) {
++        if (out_has_partial_ckpt) {
++            *out_has_partial_ckpt = has_partial_ckpt;
++        }
++        if (out_has_aux_ckpt) {
++            *out_has_aux_ckpt = has_aux_ckpt;
++        }
+         if (!enabled) {
+             return true;
+         }
+-        const uint64_t sig = compute_dedup_sig(
+-            model_digest, kv_quant_type, tp_rank, tp_world_size, prefix_block_hash, has_partial_ckpt, has_aux_ckpt);
+-        std::lock_guard<std::mutex> lock(mu);
+-        return dedup_sigs.find(sig) != dedup_sigs.end();
++        const uint64_t kh = compute_key_hash(
++            model_digest, kv_quant_type, tp_rank, tp_world_size, prefix_block_hash);
++        const uint8_t req_flags = (uint8_t) ((has_partial_ckpt ? 1 : 0) | (has_aux_ckpt ? 2 : 0));
++
++        bool    found_written         = false;
++        uint8_t matched_written_flags = 0;
++        {
++            std::lock_guard<std::mutex> lock(mu);
++            for (uint8_t f = 0; f < 4; ++f) {
++                if ((f & req_flags) != req_flags) {
++                    continue;
++                }
++                const uint64_t f_sig = fnv1a_mix(&f, sizeof(f), kh);
++                if (pending_sigs.find(f_sig) != pending_sigs.end()) {
++                    if (out_has_partial_ckpt) {
++                        *out_has_partial_ckpt = (f & 1) != 0;
++                    }
++                    if (out_has_aux_ckpt) {
++                        *out_has_aux_ckpt = (f & 2) != 0;
++                    }
++                    return true;
++                }
++                if (written_sigs.find(f_sig) != written_sigs.end()) {
++                    found_written = true;
++                    matched_written_flags |= f;
++                }
++            }
++        }
++
++        if (!found_written && !check_disk_fallback) {
++            return false;
++        }
++
++        const std::string path = make_block_filepath(
++            model_digest, kv_quant_type, tp_rank, tp_world_size, prefix_block_hash);
++        if (found_written) {
++            if (file_exists_fast(path)) {
++                if (out_has_partial_ckpt) {
++                    *out_has_partial_ckpt = (matched_written_flags & 1) != 0;
++                }
++                if (out_has_aux_ckpt) {
++                    *out_has_aux_ckpt = (matched_written_flags & 2) != 0;
++                }
++                return true;
++            }
++            std::lock_guard<std::mutex> lock(mu);
++            for (uint8_t f = 0; f < 4; ++f) {
++                const uint64_t f_sig = fnv1a_mix(&f, sizeof(f), kh);
++                if (pending_sigs.find(f_sig) == pending_sigs.end()) {
++                    written_sigs.erase(f_sig);
++                }
++            }
++            return false;
++        }
++
++        FILE * fp = std::fopen(path.c_str(), "rb");
++        if (!fp) {
++            return false;
++        }
++        block_file_header hdr = {};
++        const size_t nread = std::fread(&hdr, 1, sizeof(hdr), fp);
++        std::fclose(fp);
++        if (nread != sizeof(hdr) ||
++            hdr.magic != L2_MAGIC ||
++            hdr.version != L2_VERSION ||
++            hdr.page_size != LLAMA_KV_PAGE_SIZE ||
++            hdr.prefix_block_hash != prefix_block_hash ||
++            hdr.tp_rank != tp_rank ||
++            hdr.tp_world_size != tp_world_size) {
++            return false;
++        }
++        char exp_md[64] = {};
++        char exp_qt[32] = {};
++        std::strncpy(exp_md, model_digest.c_str(), sizeof(exp_md) - 1);
++        std::strncpy(exp_qt, kv_quant_type.c_str(), sizeof(exp_qt) - 1);
++        if (std::memcmp(hdr.model_digest, exp_md, sizeof(exp_md)) != 0 ||
++            std::memcmp(hdr.kv_quant_type, exp_qt, sizeof(exp_qt)) != 0) {
++            return false;
++        }
++        std::error_code sz_ec;
++        const auto fsz = std::filesystem::file_size(path, sz_ec);
++        const uint64_t exp_total = sizeof(hdr) + hdr.kv_payload_bytes + hdr.partial_ckpt_bytes + hdr.aux_ckpt_bytes;
++        if (sz_ec || (uint64_t) fsz != exp_total) {
++            return false;
++        }
++        const bool disk_p = (hdr.partial_ckpt_bytes > 0);
++        const bool disk_a = (hdr.aux_ckpt_bytes > 0);
++        if ((has_partial_ckpt && !disk_p) || (has_aux_ckpt && !disk_a)) {
++            return false;
++        }
++        if (out_has_partial_ckpt) {
++            *out_has_partial_ckpt = disk_p;
++        }
++        if (out_has_aux_ckpt) {
++            *out_has_aux_ckpt = disk_a;
++        }
++        const uint8_t disk_flags = (uint8_t) ((disk_p ? 1 : 0) | (disk_a ? 2 : 0));
++        const uint64_t disk_sig = fnv1a_mix(&disk_flags, sizeof(disk_flags), kh);
++        {
++            std::lock_guard<std::mutex> lock(mu);
++            for (uint8_t f = 0; f < 4; ++f) {
++                const uint64_t f_sig = fnv1a_mix(&f, sizeof(f), kh);
++                if (pending_sigs.find(f_sig) == pending_sigs.end()) {
++                    written_sigs.erase(f_sig);
++                }
++            }
++            if (written_sigs.size() <= 131072) {
++                written_sigs.insert(disk_sig);
++            }
++        }
++        return true;
+     }
+ 
+-    void enqueue_write(write_job && job) {
++    bool enqueue_write(write_job && job, bool must_persist = false) {
++        auto release_job_bufs = [this](write_job & j) {
++            if (j.kv_host_buf) {
++                release_host_buffer(std::move(j.kv_host_buf));
++            }
++            if (j.kv_buf) {
++                release_pinned_buffer(std::move(j.kv_buf));
++            }
++        };
++
+         if (!enabled) {
+-            release_pinned_buffer(std::move(job.kv_buf));
+-            return;
++            release_job_bufs(job);
++            return false;
+         }
+         const size_t p_bytes = (job.partial_ckpt && !job.partial_ckpt->empty()) ? job.partial_ckpt->size() : 0;
+         const size_t total_entry_bytes = sizeof(block_file_header) + job.kv_bytes + p_bytes + job.aux_ckpt.size();
+         if (total_entry_bytes > max_bytes) {
+-            release_pinned_buffer(std::move(job.kv_buf));
+-            return;
++            release_job_bufs(job);
++            return false;
+         }
+ 
+-        const uint64_t sig = compute_dedup_sig(
+-            job.model_digest, job.kv_quant_type, job.tp_rank, job.tp_world_size,
+-            job.prefix_block_hash, p_bytes > 0, !job.aux_ckpt.empty());
++        const uint64_t kh = compute_key_hash(
++            job.model_digest, job.kv_quant_type, job.tp_rank, job.tp_world_size, job.prefix_block_hash);
++        const uint8_t req_flags = (uint8_t) (((p_bytes > 0) ? 1 : 0) | (!job.aux_ckpt.empty() ? 2 : 0));
++        const uint64_t sig = fnv1a_mix(&req_flags, sizeof(req_flags), kh);
++        const uint64_t job_ram_bytes = (uint64_t) job.kv_bytes + (uint64_t) p_bytes + (uint64_t) job.aux_ckpt.size();
+ 
+         {
+             std::unique_lock<std::mutex> lock(mu);
+-            if (dedup_sigs.find(sig) != dedup_sigs.end()) {
++            auto has_superset_pending = [&]() -> bool {
++                for (uint8_t f = 0; f < 4; ++f) {
++                    if ((f & req_flags) == req_flags &&
++                        pending_sigs.find(fnv1a_mix(&f, sizeof(f), kh)) != pending_sigs.end()) {
++                        return true;
++                    }
++                }
++                return false;
++            };
++            auto has_superset_written = [&]() -> bool {
++                for (uint8_t f = 0; f < 4; ++f) {
++                    if ((f & req_flags) == req_flags &&
++                        written_sigs.find(fnv1a_mix(&f, sizeof(f), kh)) != written_sigs.end()) {
++                        return true;
++                    }
++                }
++                return false;
++            };
++
++            if (has_superset_pending()) {
+                 lock.unlock();
+-                release_pinned_buffer(std::move(job.kv_buf));
+-                return;
+-            }
+-            while (queue.size() >= 4096 && !stop_worker) {
+-                cv_space.wait(lock);
++                release_job_bufs(job);
++                return true;
+             }
+-            if (stop_worker) {
++            if (has_superset_written()) {
+                 lock.unlock();
+-                release_pinned_buffer(std::move(job.kv_buf));
+-                return;
++                const std::string path = make_block_filepath(
++                    job.model_digest, job.kv_quant_type, job.tp_rank, job.tp_world_size, job.prefix_block_hash);
++                if (file_exists_fast(path)) {
++                    release_job_bufs(job);
++                    return true;
++                }
++                lock.lock();
++                if (has_superset_pending()) {
++                    lock.unlock();
++                    release_job_bufs(job);
++                    return true;
++                }
++                for (uint8_t f = 0; f < 4; ++f) {
++                    const uint64_t f_sig = fnv1a_mix(&f, sizeof(f), kh);
++                    if (pending_sigs.find(f_sig) == pending_sigs.end()) {
++                        written_sigs.erase(f_sig);
++                    }
++                }
+             }
+-            if (dedup_sigs.size() > 65536) {
+-                dedup_sigs.clear();
++
++            if (!must_persist) {
++                if (stop_worker || queue.size() >= MAX_QUEUE_JOBS ||
++                    (queued_bytes > 0 && queued_bytes + job_ram_bytes > MAX_OPPORTUNISTIC_QUEUED_BYTES)) {
++                    lock.unlock();
++                    release_job_bufs(job);
++                    return false;
++                }
++            } else {
++                bool waited = false;
++                while (queue.size() >= MAX_QUEUE_JOBS * 2 && !stop_worker) {
++                    waited = true;
++                    cv_space.wait(lock);
++                }
++                if (stop_worker) {
++                    lock.unlock();
++                    release_job_bufs(job);
++                    return false;
++                }
++                if (waited && has_superset_pending()) {
++                    lock.unlock();
++                    release_job_bufs(job);
++                    return true;
++                }
+             }
+-            dedup_sigs.insert(sig);
++
++            job.key_hash  = kh;
++            job.dedup_sig = sig;
++            job.ram_bytes = job_ram_bytes;
++            pending_sigs.insert(sig);
++            queued_bytes += job_ram_bytes;
+             queue.push_back(std::move(job));
+         }
+         cv_work.notify_one();
++        return true;
+     }
+ 
+     // Wait for all currently enqueued async writes in this process to land in Host RAM.
+@@ -673,6 +972,45 @@ private:
+         return std::memcmp(hdr.tokens, expected_tokens_16, LLAMA_KV_PAGE_SIZE * sizeof(llama_token)) == 0;
+     }
+ 
++    static int64_t now_steady_ms() {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(
++            std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++
++    static bool file_exists_fast(const std::string & path) {
++#if !defined(_WIN32)
++        return ::access(path.c_str(), F_OK) == 0;
++#else
++        return ::_access(path.c_str(), 0) == 0;
++#endif
++    }
++
++    static bool parse_blk_key_hash(const char * fname, uint64_t & out_kh) {
++        if (!fname || std::strncmp(fname, "blk_", 4) != 0) {
++            return false;
++        }
++        uint64_t val = 0;
++        for (int i = 0; i < 16; ++i) {
++            const char c = fname[4 + i];
++            uint64_t nib = 0;
++            if (c >= '0' && c <= '9') {
++                nib = (uint64_t) (c - '0');
++            } else if (c >= 'a' && c <= 'f') {
++                nib = (uint64_t) (c - 'a' + 10);
++            } else if (c >= 'A' && c <= 'F') {
++                nib = (uint64_t) (c - 'A' + 10);
++            } else {
++                return false;
++            }
++            val = (val << 4) | nib;
++        }
++        if (fname[20] != '_') {
++            return false;
++        }
++        out_kh = val;
++        return true;
++    }
++
+     void worker_loop() {
+         for (;;) {
+             write_job job;
+@@ -686,22 +1024,38 @@ private:
+                 queue.pop_front();
+                 writer_busy = true;
+             }
+-            cv_space.notify_one();
+ 
+-            persist_job(job);
+-            release_pinned_buffer(std::move(job.kv_buf));
++            const bool wrote_ok = persist_job(job);
++            if (job.kv_host_buf) {
++                release_host_buffer(std::move(job.kv_host_buf));
++            }
++            if (job.kv_buf) {
++                release_pinned_buffer(std::move(job.kv_buf));
++            }
+ 
+             {
+                 std::lock_guard<std::mutex> lock(mu);
++                pending_sigs.erase(job.dedup_sig);
++                if (wrote_ok) {
++                    if (written_sigs.size() > 131072) {
++                        written_sigs.clear();
++                    }
++                    for (uint8_t f = 0; f < 4; ++f) {
++                        written_sigs.erase(fnv1a_mix(&f, sizeof(f), job.key_hash));
++                    }
++                    written_sigs.insert(job.dedup_sig);
++                }
++                queued_bytes = (queued_bytes >= job.ram_bytes) ? (queued_bytes - job.ram_bytes) : 0;
+                 writer_busy = false;
+                 if (queue.empty()) {
+                     cv_idle.notify_all();
+                 }
+             }
++            cv_space.notify_all();
+         }
+     }
+ 
+-    void persist_job(const write_job & job) {
++    bool persist_job(const write_job & job) {
+         block_file_header hdr = {};
+         hdr.magic              = L2_MAGIC;
+         hdr.version            = L2_VERSION;
+@@ -738,13 +1092,19 @@ private:
+                       (unsigned long long) seq);
+         const std::string tmp_path = (std::filesystem::path(store_dir) / tmp_name).string();
+ 
++        const void * kv_src = job.kv_host_buf
++            ? static_cast<const void *>(job.kv_host_buf->data())
++            : (job.kv_buf ? job.kv_buf->ptr : nullptr);
++
++        bool hit_enospc = false;
+         bool ok = false;
+ #if !defined(_WIN32)
++        errno = 0;
+         const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+         if (fd >= 0) {
+             ok = write_full(fd, &hdr, sizeof(hdr));
+             if (ok && job.kv_bytes > 0) {
+-                ok = write_full(fd, job.kv_buf->ptr, job.kv_bytes);
++                ok = (kv_src != nullptr) && write_full(fd, kv_src, job.kv_bytes);
+             }
+             if (ok && p_bytes > 0) {
+                 ok = write_full(fd, job.partial_ckpt->data(), p_bytes);
+@@ -752,14 +1112,26 @@ private:
+             if (ok && !job.aux_ckpt.empty()) {
+                 ok = write_full(fd, job.aux_ckpt.data(), job.aux_ckpt.size());
+             }
+-            ::close(fd);
++            const int write_errno = ok ? 0 : errno;
++            if (::close(fd) != 0) {
++                if (errno == ENOSPC) {
++                    hit_enospc = true;
++                }
++                ok = false;
++            }
++            if (write_errno == ENOSPC) {
++                hit_enospc = true;
++            }
++        } else if (errno == ENOSPC) {
++            hit_enospc = true;
+         }
+ #else
++        errno = 0;
+         FILE * fp = std::fopen(tmp_path.c_str(), "wb");
+         if (fp) {
+             ok = std::fwrite(&hdr, 1, sizeof(hdr), fp) == sizeof(hdr);
+             if (ok && job.kv_bytes > 0) {
+-                ok = std::fwrite(job.kv_buf->ptr, 1, job.kv_bytes, fp) == job.kv_bytes;
++                ok = (kv_src != nullptr) && std::fwrite(kv_src, 1, job.kv_bytes, fp) == job.kv_bytes;
+             }
+             if (ok && p_bytes > 0) {
+                 ok = std::fwrite(job.partial_ckpt->data(), 1, p_bytes, fp) == p_bytes;
+@@ -767,27 +1139,76 @@ private:
+             if (ok && !job.aux_ckpt.empty()) {
+                 ok = std::fwrite(job.aux_ckpt.data(), 1, job.aux_ckpt.size(), fp) == job.aux_ckpt.size();
+             }
+-            std::fclose(fp);
++            const int write_errno = ok ? 0 : errno;
++            if (std::fclose(fp) != 0) {
++                if (errno == ENOSPC) {
++                    hit_enospc = true;
++                }
++                ok = false;
++            }
++            if (write_errno == ENOSPC) {
++                hit_enospc = true;
++            }
++        } else if (errno == ENOSPC) {
++            hit_enospc = true;
+         }
+ #endif
+         std::error_code ec;
+         if (!ok) {
+             std::filesystem::remove(tmp_path, ec);
+-            return;
++            if (hit_enospc) {
++                enforce_lru_budget();
++            }
++            return false;
++        }
++
++        uint64_t prev_bytes = 0;
++#if !defined(_WIN32)
++        struct stat prev_st = {};
++        if (::stat(final_path.c_str(), &prev_st) == 0 && S_ISREG(prev_st.st_mode)) {
++            prev_bytes = (uint64_t) prev_st.st_size;
++        }
++#else
++        const auto prev_sz = std::filesystem::file_size(final_path, ec);
++        if (!ec) {
++            prev_bytes = (uint64_t) prev_sz;
+         }
++        ec.clear();
++#endif
+ 
+         std::filesystem::rename(tmp_path, final_path, ec);
+         if (ec) {
+-            std::filesystem::remove(tmp_path, ec);
+-            return;
++            const bool rename_enospc = (ec == std::errc::no_space_on_device || ec.value() == ENOSPC);
++            std::error_code rm_ec;
++            std::filesystem::remove(tmp_path, rm_ec);
++            if (rename_enospc) {
++                enforce_lru_budget();
++            }
++            return false;
+         }
+ 
+         const uint64_t entry_bytes = sizeof(hdr) + job.kv_bytes + p_bytes + job.aux_ckpt.size();
+-        const uint64_t approx_total = cached_bytes.fetch_add(entry_bytes, std::memory_order_relaxed) + entry_bytes;
++        uint64_t approx_total = 0;
++        if (entry_bytes >= prev_bytes) {
++            const uint64_t delta = entry_bytes - prev_bytes;
++            approx_total = cached_bytes.fetch_add(delta, std::memory_order_relaxed) + delta;
++        } else {
++            const uint64_t delta = prev_bytes - entry_bytes;
++            uint64_t cur = cached_bytes.load(std::memory_order_relaxed);
++            uint64_t next = 0;
++            do {
++                next = (cur > delta) ? (cur - delta) : 0;
++            } while (!cached_bytes.compare_exchange_weak(cur, next, std::memory_order_relaxed));
++            approx_total = next;
++        }
++
+         const uint64_t n_wr = write_blocks.fetch_add(1, std::memory_order_relaxed) + 1;
+-        if (approx_total > (max_bytes * 90ULL) / 100ULL || (n_wr % 64ULL) == 0ULL) {
++        const bool periodic_reconcile = (n_wr % 8192ULL) == 0ULL &&
++            (now_steady_ms() - last_budget_scan_ms.load(std::memory_order_relaxed)) >= 60000;
++        if (approx_total > max_bytes || periodic_reconcile) {
+             enforce_lru_budget();
+         }
++        return true;
+     }
+ 
+     void refresh_cached_bytes() {
+@@ -799,21 +1220,99 @@ private:
+             return;
+         }
+ 
++        std::vector<uint64_t> evicted_khs;
++        uint64_t total = 0;
++
+ #if !defined(_WIN32)
+         const std::string lock_path = (std::filesystem::path(store_dir) / ".l2.lock").string();
+         const int lock_fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0600);
+         if (lock_fd >= 0) {
+             (void) ::flock(lock_fd, LOCK_EX);
+         }
++
++        struct file_entry {
++            std::string name;
++            uint64_t    bytes;
++            int64_t     mtime_ns;
++        };
++        std::vector<file_entry> entries;
++
++        DIR * dir = ::opendir(store_dir.c_str());
++        if (dir != nullptr) {
++            const int dir_fd = ::dirfd(dir);
++            const long self_pid = (long) ::getpid();
++            while (const struct dirent * ent = ::readdir(dir)) {
++                const char * name = ent->d_name;
++                if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
++                    continue;
++                }
++                if (std::strcmp(name, ".l2.lock") == 0) {
++                    continue;
++                }
++                if (std::strncmp(name, ".tmp.", 5) == 0) {
++                    long owner_pid = 0;
++                    if (std::sscanf(name, ".tmp.%ld.", &owner_pid) == 1 && owner_pid > 0 && owner_pid != self_pid) {
++                        if (::kill((pid_t) owner_pid, 0) != 0 && errno == ESRCH) {
++                            (void) ::unlinkat(dir_fd, name, 0);
++                        }
++                    }
++                    continue;
++                }
++                const size_t nlen = std::strlen(name);
++                if (nlen < 5 || std::memcmp(name + nlen - 5, ".l2kv", 5) != 0) {
++                    continue;
++                }
++                struct stat st = {};
++                if (::fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
++                    const uint64_t sz = (uint64_t) st.st_size;
++#if defined(__APPLE__)
++                    const int64_t mt  = (int64_t) st.st_mtimespec.tv_sec * 1000000000LL + (int64_t) st.st_mtimespec.tv_nsec;
++#else
++                    const int64_t mt  = (int64_t) st.st_mtim.tv_sec * 1000000000LL + (int64_t) st.st_mtim.tv_nsec;
+ #endif
++                    entries.push_back({ std::string(name, nlen), sz, mt });
++                    total += sz;
++                }
++            }
++
++            if (total > max_bytes && !entries.empty()) {
++                std::sort(entries.begin(), entries.end(), [](const file_entry & a, const file_entry & b) {
++                    return a.mtime_ns < b.mtime_ns;
++                });
++                // Evict down to 80% of max_bytes (20% hysteresis headroom) so subsequent block writes
++                // never thrash directory scans on every block near capacity.
++                const uint64_t target_bytes = (max_bytes * 80ULL) / 100ULL;
++                for (const auto & e : entries) {
++                    if (total <= target_bytes) {
++                        break;
++                    }
++                    if (::unlinkat(dir_fd, e.name.c_str(), 0) == 0 || errno == ENOENT) {
++                        total = (total >= e.bytes) ? (total - e.bytes) : 0;
++                        uint64_t kh = 0;
++                        if (parse_blk_key_hash(e.name.c_str(), kh)) {
++                            evicted_khs.push_back(kh);
++                        }
++                    }
++                }
++            }
++            ::closedir(dir);
++        }
++
++        cached_bytes.store(total, std::memory_order_relaxed);
++        last_budget_scan_ms.store(now_steady_ms(), std::memory_order_relaxed);
+ 
++        if (lock_fd >= 0) {
++            (void) ::flock(lock_fd, LOCK_UN);
++            ::close(lock_fd);
++        }
++#else
+         struct file_entry {
+             std::string path;
++            std::string name;
+             uint64_t    bytes;
+             int64_t     mtime_ns;
+         };
+         std::vector<file_entry> entries;
+-        uint64_t total = 0;
+ 
+         std::error_code ec;
+         for (const auto & de : std::filesystem::directory_iterator(store_dir, ec)) {
+@@ -821,53 +1320,26 @@ private:
+                 break;
+             }
+             const std::string fname = de.path().filename().string();
+-            if (fname == ".l2.lock") {
+-                continue;
+-            }
+-            if (fname.rfind(".tmp.", 0) == 0) {
+-#if !defined(_WIN32)
+-                // Reap orphaned temporary files left behind if a previous runner exited via SIGKILL.
+-                long owner_pid = 0;
+-                if (std::sscanf(fname.c_str(), ".tmp.%ld.", &owner_pid) == 1 && owner_pid > 0 && owner_pid != (long) ::getpid()) {
+-                    if (::kill((pid_t) owner_pid, 0) != 0 && errno == ESRCH) {
+-                        std::filesystem::remove(de.path(), ec);
+-                    }
+-                }
+-#endif
++            if (fname == ".l2.lock" || fname.rfind(".tmp.", 0) == 0) {
+                 continue;
+             }
+             if (fname.size() < 5 || fname.compare(fname.size() - 5, 5, ".l2kv") != 0) {
+                 continue;
+             }
+-
+-#if !defined(_WIN32)
+-            struct stat st = {};
+-            if (::stat(de.path().c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+-                const uint64_t sz = (uint64_t) st.st_size;
+-#if defined(__APPLE__)
+-                const int64_t mt  = (int64_t) st.st_mtimespec.tv_sec * 1000000000LL + (int64_t) st.st_mtimespec.tv_nsec;
+-#else
+-                const int64_t mt  = (int64_t) st.st_mtim.tv_sec * 1000000000LL + (int64_t) st.st_mtim.tv_nsec;
+-#endif
+-                entries.push_back({ de.path().string(), sz, mt });
+-                total += sz;
+-            }
+-#else
+             const auto sz = de.file_size(ec);
+             if (!ec) {
+                 const auto wt = de.last_write_time(ec);
+                 const int64_t mt = ec ? 0 : (int64_t) wt.time_since_epoch().count();
+-                entries.push_back({ de.path().string(), (uint64_t) sz, mt });
++                entries.push_back({ de.path().string(), fname, (uint64_t) sz, mt });
+                 total += (uint64_t) sz;
+             }
+-#endif
+         }
+ 
+         if (total > max_bytes && !entries.empty()) {
+             std::sort(entries.begin(), entries.end(), [](const file_entry & a, const file_entry & b) {
+                 return a.mtime_ns < b.mtime_ns;
+             });
+-            const uint64_t target_bytes = (max_bytes * 95ULL) / 100ULL;
++            const uint64_t target_bytes = (max_bytes * 80ULL) / 100ULL;
+             for (const auto & e : entries) {
+                 if (total <= target_bytes) {
+                     break;
+@@ -875,18 +1347,26 @@ private:
+                 std::error_code rm_ec;
+                 if (std::filesystem::remove(e.path, rm_ec) || !std::filesystem::exists(e.path, rm_ec)) {
+                     total = (total >= e.bytes) ? (total - e.bytes) : 0;
++                    uint64_t kh = 0;
++                    if (parse_blk_key_hash(e.name.c_str(), kh)) {
++                        evicted_khs.push_back(kh);
++                    }
+                 }
+             }
+         }
+ 
+         cached_bytes.store(total, std::memory_order_relaxed);
++        last_budget_scan_ms.store(now_steady_ms(), std::memory_order_relaxed);
++#endif
+ 
+-#if !defined(_WIN32)
+-        if (lock_fd >= 0) {
+-            (void) ::flock(lock_fd, LOCK_UN);
+-            ::close(lock_fd);
++        if (!evicted_khs.empty()) {
++            std::lock_guard<std::mutex> lock(mu);
++            for (uint64_t kh : evicted_khs) {
++                for (uint8_t f = 0; f < 4; ++f) {
++                    written_sigs.erase(fnv1a_mix(&f, sizeof(f), kh));
++                }
++            }
+         }
+-#endif
+     }
+ 
+     bool        enabled   = false;
+@@ -898,18 +1378,24 @@ private:
+     std::mutex                  pool_mu;
+     std::vector<pinned_buf_ptr> pinned_pool;
+ 
++    std::mutex                  host_pool_mu;
++    std::vector<host_buf_ptr>   host_pool;
++
+     mutable std::mutex         mu;
+     std::condition_variable    cv_work;
+     std::condition_variable    cv_space;
+     std::condition_variable    cv_idle;
+     std::deque<write_job>      queue;
+-    std::unordered_set<uint64_t> dedup_sigs;
++    uint64_t                   queued_bytes = 0;
++    std::unordered_set<uint64_t> pending_sigs;
++    std::unordered_set<uint64_t> written_sigs;
+     bool                       stop_worker = false;
+     bool                       writer_busy = false;
+     std::thread                worker;
+ 
+-    std::atomic<uint64_t> tmp_seq      { 0 };
+-    std::atomic<uint64_t> hit_tokens   { 0 };
+-    std::atomic<uint64_t> write_blocks { 0 };
+-    std::atomic<uint64_t> cached_bytes { 0 };
++    std::atomic<uint64_t> tmp_seq             { 0 };
++    std::atomic<uint64_t> hit_tokens          { 0 };
++    std::atomic<uint64_t> write_blocks        { 0 };
++    std::atomic<uint64_t> cached_bytes        { 0 };
++    std::atomic<int64_t>  last_budget_scan_ms { 0 };
+ };
 diff --git a/src/llama-kv-page-pool.h b/src/llama-kv-page-pool.h
-index e61d28e1a..f107ee58b 100644
+index e61d28e1a..0b3067c6d 100644
 --- a/src/llama-kv-page-pool.h
 +++ b/src/llama-kv-page-pool.h
-@@ -141,6 +141,15 @@ public:
+@@ -75,11 +75,12 @@ public:
+     };
+ 
+     struct l2_commit_desc {
+-        int32_t  node_id     = -1;
+-        int32_t  page_id     = -1;
+-        uint32_t depth       = 0;
+-        uint64_t prefix_hash = 0;
+-        uint64_t lora_hash   = 0;
++        int32_t  node_id          = -1;
++        int32_t  page_id          = -1;
++        uint32_t depth            = 0;
++        uint64_t prefix_hash      = 0;
++        uint64_t lora_hash        = 0;
++        bool     was_l2_published = false;
+         std::array<llama_token,       LLAMA_KV_PAGE_SIZE> tokens    = {};
+         std::array<llama_pos,         LLAMA_KV_PAGE_SIZE> saved_pos = {};
+         std::array<llama_kv_cell_ext, LLAMA_KV_PAGE_SIZE> saved_ext = {};
+@@ -141,6 +142,15 @@ public:
      uint32_t get_page_size()   const { return LLAMA_KV_PAGE_SIZE; }
      uint32_t get_total_pages() const { return n_pages; }
  
@@ -1734,7 +2996,17 @@ index e61d28e1a..f107ee58b 100644
      void reset() {
          std::lock_guard<std::mutex> lock(mu);
  
-@@ -449,7 +458,7 @@ public:
+@@ -368,7 +378,8 @@ public:
+             std::vector<uint8_t> && partial_ckpt,
+             bool partial_ckpt_aligned,
+             std::vector<uint8_t> && aux_ckpt = {},
+-            std::vector<l2_commit_desc> * out_l2_commits = nullptr) {
++            std::vector<l2_commit_desc> * out_l2_commits = nullptr,
++            bool force_recheck_l2 = false) {
+         std::lock_guard<std::mutex> lock(mu);
+ 
+         if (out_l2_commits) {
+@@ -449,7 +460,7 @@ public:
                      }
                      if (dup_pg.active_seq_refs == 0 && !dup_pg.in_radix) {
                          dup_pg = kv_phys_page{};
@@ -1743,7 +3015,89 @@ index e61d28e1a..f107ee58b 100644
                      }
                  }
  
-@@ -714,14 +723,25 @@ public:
+@@ -514,22 +525,19 @@ public:
+                 }
+                 const bool has_p = (nd.partial_ckpt && !nd.partial_ckpt->empty());
+                 const bool has_a = !nd.aux_ckpt.empty();
+-                if (!nd.l2_published || (has_p && !nd.l2_has_partial_ckpt) || (has_a && !nd.l2_has_aux_ckpt)) {
++                if (force_recheck_l2 || !nd.l2_published || (has_p && !nd.l2_has_partial_ckpt) || (has_a && !nd.l2_has_aux_ckpt)) {
+                     l2_commit_desc desc;
+-                    desc.node_id      = nid;
+-                    desc.page_id      = nd.page_id;
+-                    desc.depth        = nd.depth;
+-                    desc.prefix_hash  = nd.prefix_hash;
+-                    desc.lora_hash    = nd.lora_hash;
+-                    desc.tokens       = nd.tokens;
+-                    desc.saved_pos    = pages[nd.page_id].saved_pos;
+-                    desc.saved_ext    = pages[nd.page_id].saved_ext;
+-                    desc.partial_ckpt = nd.partial_ckpt;
+-                    desc.aux_ckpt     = nd.aux_ckpt;
+-
+-                    nd.l2_published        = true;
+-                    nd.l2_has_partial_ckpt = nd.l2_has_partial_ckpt || has_p;
+-                    nd.l2_has_aux_ckpt     = nd.l2_has_aux_ckpt     || has_a;
++                    desc.node_id          = nid;
++                    desc.page_id          = nd.page_id;
++                    desc.depth            = nd.depth;
++                    desc.prefix_hash      = nd.prefix_hash;
++                    desc.lora_hash        = nd.lora_hash;
++                    desc.was_l2_published = nd.l2_published;
++                    desc.tokens           = nd.tokens;
++                    desc.saved_pos        = pages[nd.page_id].saved_pos;
++                    desc.saved_ext        = pages[nd.page_id].saved_ext;
++                    desc.partial_ckpt     = nd.partial_ckpt;
++                    desc.aux_ckpt         = nd.aux_ckpt;
+                     out_l2_commits->push_back(std::move(desc));
+                 }
+             }
+@@ -538,6 +546,46 @@ public:
+         return committed_blocks * LLAMA_KV_PAGE_SIZE;
+     }
+ 
++    void mark_node_l2_published(
++            int32_t node_id,
++            uint64_t expected_prefix_hash,
++            bool has_partial_ckpt,
++            bool has_aux_ckpt,
++            bool overwrite_ckpt_flags = false) {
++        std::lock_guard<std::mutex> lock(mu);
++        if (node_id <= 0 || (size_t) node_id >= nodes.size()) {
++            return;
++        }
++        auto & nd = nodes[node_id];
++        if (!nd.alive || nd.prefix_hash != expected_prefix_hash) {
++            return;
++        }
++        nd.l2_published = true;
++        if (overwrite_ckpt_flags) {
++            nd.l2_has_partial_ckpt = has_partial_ckpt;
++            nd.l2_has_aux_ckpt     = has_aux_ckpt;
++        } else {
++            nd.l2_has_partial_ckpt = nd.l2_has_partial_ckpt || has_partial_ckpt;
++            nd.l2_has_aux_ckpt     = nd.l2_has_aux_ckpt     || has_aux_ckpt;
++        }
++    }
++
++    void clear_node_l2_published(
++            int32_t node_id,
++            uint64_t expected_prefix_hash) {
++        std::lock_guard<std::mutex> lock(mu);
++        if (node_id <= 0 || (size_t) node_id >= nodes.size()) {
++            return;
++        }
++        auto & nd = nodes[node_id];
++        if (!nd.alive || nd.prefix_hash != expected_prefix_hash) {
++            return;
++        }
++        nd.l2_published        = false;
++        nd.l2_has_partial_ckpt = false;
++        nd.l2_has_aux_ckpt     = false;
++    }
++
+     uint32_t radix_peek_match_tokens(
+             const llama_token * tokens,
+             size_t n_tokens,
+@@ -714,14 +762,25 @@ public:
              }
  
              if (!cands.empty()) {
@@ -1772,7 +3126,7 @@ index e61d28e1a..f107ee58b 100644
                  const size_t max_restorable = total_avail > 1 ? (size_t) (total_avail - 1) : 0;
                  if (cands.size() > max_restorable) {
                      cands.resize(max_restorable);
-@@ -771,7 +791,7 @@ public:
+@@ -771,7 +830,7 @@ public:
                          if ((require_partial_ckpt && !c.has_partial) || (require_aux_ckpt && !c.has_aux)) {
                              const uint32_t drop_p = items.back().dst_page_id;
                              pages[drop_p] = kv_phys_page{};
@@ -1781,7 +3135,7 @@ index e61d28e1a..f107ee58b 100644
                              items.pop_back();
                          } else {
                              break;
-@@ -781,11 +801,11 @@ public:
+@@ -781,11 +840,11 @@ public:
  
                  if (!items.empty()) {
                      const size_t n_ok = l2_restore_batch(items);
@@ -1795,7 +3149,7 @@ index e61d28e1a..f107ee58b 100644
                      }
  
                      for (size_t idx = 0; idx < n_ok; ++idx) {
-@@ -928,6 +948,10 @@ public:
+@@ -928,6 +987,10 @@ public:
      void get_stats(llama_kv_paged_stats & st) const {
          std::lock_guard<std::mutex> lock(mu);
  
@@ -1806,7 +3160,7 @@ index e61d28e1a..f107ee58b 100644
          uint32_t pinned    = 0;
          uint32_t evictable = 0;
          for (uint32_t p = 0; p < n_pages; ++p) {
-@@ -936,16 +960,27 @@ public:
+@@ -936,16 +999,27 @@ public:
              }
              if (pages[p].active_seq_refs > 0) {
                  pinned++;
@@ -1838,7 +3192,7 @@ index e61d28e1a..f107ee58b 100644
          st.pinned_pages          = pinned;
          st.evictable_radix_pages = evictable;
          st.radix_cached_pages    = radix_cached_pages;
-@@ -953,6 +988,30 @@ public:
+@@ -953,6 +1027,30 @@ public:
          st.recurrent_checkpoints = recurrent_ckpt_count;
      }
  
@@ -1869,7 +3223,7 @@ index e61d28e1a..f107ee58b 100644
  private:
      static uint64_t hash_block(const llama_token * toks, uint64_t seed) {
          // 64-bit FNV-1a + SplitMix64 finalizer over 16 int32 token IDs + LoRA hash
-@@ -984,6 +1043,14 @@ private:
+@@ -984,6 +1082,14 @@ private:
          return snap;
      }
  
@@ -1884,7 +3238,7 @@ index e61d28e1a..f107ee58b 100644
      void remove_from_free_list_locked(uint32_t page_id) {
          for (auto it = free_list.rbegin(); it != free_list.rend(); ++it) {
              if (*it == page_id) {
-@@ -1066,7 +1133,7 @@ private:
+@@ -1066,7 +1172,7 @@ private:
                  }
                  if (pg.active_seq_refs == 0 && !pg.in_radix) {
                      pg = kv_phys_page{};
@@ -1893,17 +3247,16 @@ index e61d28e1a..f107ee58b 100644
                  }
              } else {
                  // If an exclusively-pinned Radix leaf page was partially truncated (max_p1 < 16),
-@@ -1269,18 +1336,35 @@ private:
+@@ -1269,18 +1375,35 @@ private:
      }
  
      int32_t alloc_phys_page_locked(llama_kv_cells & cells) {
 -        if (!free_list.empty()) {
 +        if (!free_list.empty() && (vmm_max_affordable_pages == 0 || free_list.back() < vmm_max_affordable_pages)) {
-             const uint32_t p = free_list.back();
-             free_list.pop_back();
-             return (int32_t) p;
-         }
--        return evict_one_lru_radix_leaf_locked(cells);
++            const uint32_t p = free_list.back();
++            free_list.pop_back();
++            return (int32_t) p;
++        }
 +        while (true) {
 +            const int32_t reclaimed = evict_one_lru_radix_leaf_locked(cells);
 +            if (reclaimed < 0) {
@@ -1915,10 +3268,11 @@ index e61d28e1a..f107ee58b 100644
 +            return_free_page_locked((uint32_t) reclaimed);
 +        }
 +        if (!free_list.empty() && (!vmm_hard_cap || free_list.back() < vmm_max_affordable_pages)) {
-+            const uint32_t p = free_list.back();
-+            free_list.pop_back();
-+            return (int32_t) p;
-+        }
+             const uint32_t p = free_list.back();
+             free_list.pop_back();
+             return (int32_t) p;
+         }
+-        return evict_one_lru_radix_leaf_locked(cells);
 +        return -1;
      }
  
@@ -2436,7 +3790,7 @@ index 09cae0ad8..1f97fe809 100644
  MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
      const char * mmproj_fname,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index f4d8113a4..4a6c094db 100644
+index f4d8113a4..6a5882152 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -26,6 +26,7 @@
@@ -2614,7 +3968,7 @@ index f4d8113a4..4a6c094db 100644
          if (!is_resume) {
              return init();
          }
-@@ -2081,8 +2145,200 @@ public:
+@@ -2081,9 +2145,201 @@ public:
          };
      }
  
@@ -2773,6 +4127,7 @@ index f4d8113a4..4a6c094db 100644
 +
  private:
  
+-    void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX, bool flush_l2 = true, bool save_ckpt = true) {
 +    bool query_clamped_paged_kv_stats(llama_kv_paged_stats & kv_st) const {
 +        if (!ctx_tgt || !llama_kv_cache_get_paged_stats(ctx_tgt, &kv_st) || kv_st.page_size == 0) {
 +            return false;
@@ -2812,10 +4167,44 @@ index f4d8113a4..4a6c094db 100644
 +            : 0;
 +    }
 +
-     void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX, bool flush_l2 = true, bool save_ckpt = true) {
++    void slot_radix_commit(server_slot & slot, size_t n_limit = SIZE_MAX, bool flush_l2 = true, bool save_ckpt = true, bool must_persist_l2 = false) {
          if (!is_paged_kv_active()) {
              return;
-@@ -2247,7 +2503,7 @@ private:
+         }
+@@ -2136,7 +2392,7 @@ private:
+         const bool has_spec_aux = save_ckpt && at_exact_end && spec && common_speculative_get_state(spec.get(), slot.id, data_spec) && !data_spec.empty();
+ 
+         const llama_token * raw_toks = &stoks[0];
+-        const uint32_t committed_tgt = llama_kv_radix_commit_seq_v2(
++        const uint32_t committed_tgt = llama_kv_radix_commit_seq_v3(
+             ctx_tgt,
+             slot.id,
+             raw_toks,
+@@ -2145,10 +2401,11 @@ private:
+             /* save_partial_checkpoint = */ save_ckpt,
+             has_spec_aux ? data_spec.data() : nullptr,
+             has_spec_aux ? data_spec.size() : 0,
+-            flush_l2);
++            flush_l2,
++            must_persist_l2);
+ 
+         if (sep_dft && committed_tgt >= LLAMA_KV_PAGE_SIZE) {
+-            llama_kv_radix_commit_seq_v2(
++            llama_kv_radix_commit_seq_v3(
+                 ctx_dft,
+                 slot.id,
+                 raw_toks,
+@@ -2157,7 +2414,8 @@ private:
+                 /* save_partial_checkpoint = */ save_ckpt,
+                 nullptr,
+                 0,
+-                flush_l2);
++                flush_l2,
++                must_persist_l2);
+         }
+     }
+ 
+@@ -2247,7 +2505,7 @@ private:
          }
  
          slot.prompt.clear();
@@ -2824,7 +4213,7 @@ index f4d8113a4..4a6c094db 100644
          slot.prompt.lora = slot.lora;
          for (uint32_t i = 0; i < matched_tgt; ++i) {
              slot.prompt.tokens.push_back(raw_toks[i]);
-@@ -2275,17 +2531,9 @@ private:
+@@ -2275,17 +2533,9 @@ private:
  
          if (can_commit) {
              slot_radix_commit(slot, (size_t) slot.prompt.n_tokens(), /* flush_l2 = */ true, /* save_ckpt = */ true);
@@ -2845,7 +4234,7 @@ index f4d8113a4..4a6c094db 100644
              slot.prompt_clear();
          }
      }
-@@ -3447,21 +3695,23 @@ private:
+@@ -3447,21 +3697,23 @@ private:
                      // this candidate's unpinned prompt & decode reserve) exceeds total reclaimable KV pages,
                      // defer cleanly in queue_tasks until an active slot finishes and releases KV pages.
                      if (is_paged_kv_active() && !task.tokens.empty()) {
@@ -2881,7 +4270,7 @@ index f4d8113a4..4a6c094db 100644
  
                          if (have_st) {
                              for (const auto & s : slots) {
-@@ -3469,7 +3719,9 @@ private:
+@@ -3469,7 +3721,9 @@ private:
                                      continue;
                                  }
                                  n_active_slots++;
@@ -2892,7 +4281,7 @@ index f4d8113a4..4a6c094db 100644
                                  const int32_t s_done_prompt  = std::min<int32_t>(s.prompt.n_tokens(), s_total_prompt);
                                  const uint32_t s_rem_prompt  = (uint32_t) std::max<int32_t>(0, s_total_prompt - s_done_prompt);
  
-@@ -3495,14 +3747,6 @@ private:
+@@ -3495,14 +3749,6 @@ private:
                                  const size_t probe_len = text_prefix < task.tokens.size() ? text_prefix + 1 : task.tokens.size();
                                  const llama_token * probe_ptr = &static_cast<const server_tokens &>(task.tokens)[0];
  
@@ -2907,7 +4296,7 @@ index f4d8113a4..4a6c094db 100644
                                  uint32_t cand_gen_reserve = 0;
                                  if (task.need_sampling()) {
                                      const int32_t c_max_gen = std::max<int32_t>(0, slot->n_ctx - (int32_t) task.n_tokens());
-@@ -3514,14 +3758,107 @@ private:
+@@ -3514,14 +3760,107 @@ private:
                                      }
                                  }
  
@@ -3017,7 +4406,7 @@ index f4d8113a4..4a6c094db 100644
                              }
                          }
                      }
-@@ -3864,6 +4201,88 @@ private:
+@@ -3864,6 +4203,88 @@ private:
                      res->id = task.id;
                      queue_results.send(std::move(res));
                  } break;
@@ -3106,7 +4495,7 @@ index f4d8113a4..4a6c094db 100644
          }
  
          return true;
-@@ -4020,14 +4439,20 @@ private:
+@@ -4020,14 +4441,20 @@ private:
          // check if all slots are idle
          // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
          {
@@ -3130,7 +4519,7 @@ index f4d8113a4..4a6c094db 100644
  
              if (all_idle) {
                  SRV_TRC("%s", "all slots are idle\n");
-@@ -4042,6 +4467,17 @@ private:
+@@ -4042,6 +4469,17 @@ private:
                  server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
                  task.id = queue_tasks.get_new_id();
                  queue_tasks.post(std::move(task));
@@ -3148,7 +4537,7 @@ index f4d8113a4..4a6c094db 100644
              }
          }
  
-@@ -4096,7 +4532,11 @@ private:
+@@ -4096,7 +4534,11 @@ private:
          int32_t off_next = 0;
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
@@ -3161,7 +4550,7 @@ index f4d8113a4..4a6c094db 100644
              try {
                  scoped_timer t(t_decode, n_decode);
                  // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
-@@ -4321,6 +4761,19 @@ private:
+@@ -4321,6 +4763,19 @@ private:
  
              generating.push_back(&slot);
  
@@ -3181,7 +4570,7 @@ index f4d8113a4..4a6c094db 100644
              if (spec) {
                  common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
  
-@@ -4471,6 +4924,31 @@ private:
+@@ -4471,6 +4926,31 @@ private:
                      return;
                  }
  
@@ -3213,7 +4602,7 @@ index f4d8113a4..4a6c094db 100644
                  // this slot still has a prompt to be processed
                  if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                      const auto & input_tokens = slot.task->tokens;
-@@ -4480,7 +4958,9 @@ private:
+@@ -4480,7 +4960,9 @@ private:
  
                      // TODO: maybe move branch to outside of this loop in the future
                      if (slot.state == SLOT_STATE_STARTED) {
@@ -3224,7 +4613,7 @@ index f4d8113a4..4a6c094db 100644
  
                          slot.state = SLOT_STATE_PROCESSING_PROMPT;
  
-@@ -4570,7 +5050,7 @@ private:
+@@ -4570,7 +5052,7 @@ private:
                              // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
                              bool radix_attached = false;
                              if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
@@ -3233,7 +4622,7 @@ index f4d8113a4..4a6c094db 100644
                                      int32_t max_radix_past = std::min<int32_t>(slot.task->n_tokens() - 1, (int32_t) leading_text_prefix_len(input_tokens));
                                      if (slot.task->n_tokens_shared > 0) {
                                          max_radix_past = std::min(max_radix_past, slot.task->n_tokens_shared);
-@@ -4582,8 +5062,32 @@ private:
+@@ -4582,8 +5064,32 @@ private:
                                          max_radix_past = std::min(max_radix_past, slot.alora_invocation_start - 1);
                                      }
                                      if (max_radix_past >= LLAMA_KV_PAGE_SIZE) {
@@ -3268,7 +4657,7 @@ index f4d8113a4..4a6c094db 100644
                                      }
                                  }
  
-@@ -4753,8 +5257,32 @@ private:
+@@ -4753,8 +5259,32 @@ private:
                                  }
  
                                  if (reuse.n_past == 0 && !reuse.ckpt) {
@@ -3303,7 +4692,7 @@ index f4d8113a4..4a6c094db 100644
                                  }
  
                                  pos_next = reuse.pos_next;
-@@ -4782,15 +5310,19 @@ private:
+@@ -4782,15 +5312,19 @@ private:
                              SLT_WRN(slot, "n_past was set to %d\n", n_past);
                          }
  
@@ -3329,7 +4718,7 @@ index f4d8113a4..4a6c094db 100644
                              if (slot.task->params.return_progress) {
                                  // send initial 0% progress update if needed
                                  send_partial_response(slot, {}, true);
-@@ -4799,6 +5331,7 @@ private:
+@@ -4799,6 +5333,7 @@ private:
                                  send_partial_response(slot, {}, false, true);
                              }
                          }
@@ -3337,7 +4726,7 @@ index f4d8113a4..4a6c094db 100644
                      } // end of SLOT_STATE_STARTED
  
                      if (!slot.can_split()) {
-@@ -4833,12 +5366,28 @@ private:
+@@ -4833,12 +5368,28 @@ private:
                      // If previous prefill iteration stopped cleanly on a strategic 16-token page boundary,
                      // commit decoded blocks into the in-VRAM GPU RadixTree ONLY (flush_l2 = false so prefill
                      // never stalls on PCIe D2H KV reads or Host-RAM /dev/shm writes; L2 flushes on slot release).
@@ -3368,7 +4757,7 @@ index f4d8113a4..4a6c094db 100644
                      }
  
                      // shared prompt prefix: once it is processed, the children continue from it with their own prompt
-@@ -4961,15 +5510,7 @@ private:
+@@ -4961,15 +5512,7 @@ private:
                      const int32_t radix_pre_suffix_stop = (need_radix_ckpt && radix_user_stop == 0 && slot.task->n_tokens() >= 2 * LLAMA_KV_PAGE_SIZE + 16 && slot.task->n_tokens() <= 4096)
                          ? ((slot.task->n_tokens() - 28) / LLAMA_KV_PAGE_SIZE) * LLAMA_KV_PAGE_SIZE
                          : 0;
@@ -3385,7 +4774,7 @@ index f4d8113a4..4a6c094db 100644
  
                      // add prompt tokens for processing in the current batch
                      while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
-@@ -5018,7 +5559,7 @@ private:
+@@ -5018,7 +5561,7 @@ private:
                                  const bool is_end_ckpt        = (cur_n == radix_align_stop);
                                  const bool is_user_ckpt       = (radix_user_stop > 0 && cur_n == radix_user_stop);
                                  const bool is_pre_suffix_ckpt = (radix_pre_suffix_stop > 0 && cur_n == radix_pre_suffix_stop);
@@ -3394,7 +4783,7 @@ index f4d8113a4..4a6c094db 100644
                                  if (is_end_ckpt || is_user_ckpt || is_pre_suffix_ckpt || is_coarse_ckpt) {
                                      break;
                                  }
-@@ -5182,6 +5723,338 @@ private:
+@@ -5182,6 +5725,345 @@ private:
          return true;
      }
  
@@ -3611,7 +5000,7 @@ index f4d8113a4..4a6c094db 100644
 +        const size_t n_decoded = (size_t) std::max<int32_t>(0, victim->prompt.n_tokens());
 +        const size_t n_aligned = (n_decoded / LLAMA_KV_PAGE_SIZE) * LLAMA_KV_PAGE_SIZE;
 +        if (n_aligned >= LLAMA_KV_PAGE_SIZE && !victim->task->is_stateless() && !is_enc_dec) {
-+            slot_radix_commit(*victim, n_aligned, /* flush_l2 = */ true, /* save_ckpt = */ true);
++            slot_radix_commit(*victim, n_aligned, /* flush_l2 = */ true, /* save_ckpt = */ true, /* must_persist_l2 = */ true);
 +        }
 +
 +        const size_t total_saved = was_gen ? victim->paused_tokens.size() : (size_t) victim->task->n_tokens();
@@ -3701,6 +5090,13 @@ index f4d8113a4..4a6c094db 100644
 +            }
 +        }
 +
++        if (ctx_tgt) {
++            llama_kv_l2_flush_pending(ctx_tgt);
++        }
++        if (has_separate_paged_dft() && ctx_dft) {
++            llama_kv_l2_flush_pending(ctx_dft);
++        }
++
 +        if (!oldest_paused->paused_was_generating) {
 +            oldest_paused->paused_tokens.clear();
 +            oldest_paused->state = SLOT_STATE_STARTED;
@@ -3733,7 +5129,7 @@ index f4d8113a4..4a6c094db 100644
      // returns true = success ; false = retry with smaller batch size
      // throw std::runtime_error on fatal error
      bool decode(int32_t & n_batch, int32_t off) {
-@@ -5226,12 +6099,55 @@ private:
+@@ -5226,12 +6108,55 @@ private:
          });
  
          if (ret != 0) {
@@ -3791,7 +5187,7 @@ index f4d8113a4..4a6c094db 100644
                      err = "Context size has been exceeded.";
                  }
  
-@@ -5240,35 +6156,36 @@ private:
+@@ -5240,35 +6165,36 @@ private:
                  }
  
                  if (ret < -1) {
@@ -3840,7 +5236,7 @@ index f4d8113a4..4a6c094db 100644
  
              SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
  
-@@ -5332,6 +6249,13 @@ private:
+@@ -5332,6 +6258,13 @@ private:
          // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
          // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840
          iterate(slots, [&](server_slot & slot) {
@@ -3854,7 +5250,7 @@ index f4d8113a4..4a6c094db 100644
              for (auto & i : slot.spec_i_batch) {
                  if (!is_inside_view(i)) {
                      throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
-@@ -5357,6 +6281,21 @@ private:
+@@ -5357,6 +6290,21 @@ private:
                  return;
              }
  
@@ -3876,7 +5272,7 @@ index f4d8113a4..4a6c094db 100644
              if (slot.state == SLOT_STATE_DONE_PROMPT) {
                  if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                      // prompt evaluated for embedding
-@@ -5449,14 +6388,20 @@ private:
+@@ -5449,14 +6397,20 @@ private:
                      slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
                  return;
              }
@@ -3898,7 +5294,7 @@ index f4d8113a4..4a6c094db 100644
  
              // verify and try to accept the draft
              {
-@@ -5769,7 +6714,7 @@ server_context_meta server_context::get_meta() const {
+@@ -5769,7 +6723,7 @@ server_context_meta server_context::get_meta() const {
          /* model_tags              */ impl->model_tags,
          /* model_path              */ impl->params_base.model.path,
          /* model_output_modalities */ server_model_output_modalities(impl->model_tgt, impl->has_cap_chat(), impl->has_cap_tts()),
@@ -3907,7 +5303,7 @@ index f4d8113a4..4a6c094db 100644
          /* has_inp_image           */ impl->chat_params.allow_image,
          /* has_inp_audio           */ impl->chat_params.allow_audio,
          /* has_inp_video           */ impl->chat_params.allow_video,
-@@ -5888,16 +6833,62 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5888,16 +6842,62 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
  
          // process prompt
          std::vector<server_tokens> inputs;
@@ -3974,7 +5370,7 @@ index f4d8113a4..4a6c094db 100644
          }
  
          // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
-@@ -7227,6 +8218,62 @@ void server_routes::init_routes() {
+@@ -7227,6 +8227,62 @@ void server_routes::init_routes() {
          res->ok(result->to_json());
          return res;
      };

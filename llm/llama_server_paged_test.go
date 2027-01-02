@@ -1243,3 +1243,243 @@ func TestLlamaServerPausedVRAMSwapToL2AndNoThrash(t *testing.T) {
 		t.Fatalf("streaming paused-prefill request missing final stop:true SSE event:\n%s", sseText)
 	}
 }
+
+func TestLlamaServerL2NearFullNoRequestStall(t *testing.T) {
+	serverBin := filepath.Join("..", "build", "lib", "ollama", "llama-server")
+	if _, err := os.Stat(serverBin); err != nil {
+		t.Skip("compiled build/lib/ollama/llama-server not present")
+	}
+
+	ggufPath := writeMinimalExecutableLlamaGGUF(t)
+	// Pre-populate L2 directory at ~92.2% of maxBytes (295 MiB / 320 MiB) with 5,000 .l2kv files
+	// (using one sparse file so test setup uses ~0 physical RAM) to exercise the >90% near-full
+	// steady state where production consolidation commits stalled slot.release() in enqueue_write.
+	const maxBytes = uint64(320 << 20)
+	var l2Dir string
+	if st, err := os.Stat("/dev/shm"); err == nil && st.IsDir() && filesystemHasCapacity("/dev/shm", 2*maxBytes) {
+		if shmDir, mkErr := os.MkdirTemp("/dev/shm", "ollama-l2-stall-repro-*"); mkErr == nil {
+			l2Dir = shmDir
+			t.Cleanup(func() {
+				_ = os.RemoveAll(shmDir)
+			})
+		}
+	}
+	if l2Dir == "" {
+		l2Dir = t.TempDir()
+	}
+
+	const seedFiles = 5000
+	oldTime := time.Now().Add(-10 * time.Minute)
+	for i := range seedFiles {
+		p := filepath.Join(l2Dir, fmt.Sprintf("blk_%016x_r0of1_p%016x.l2kv", uint64(i+1), uint64(i+1)))
+		f, fErr := os.Create(p)
+		if fErr != nil {
+			t.Fatalf("create seed l2 file: %v", fErr)
+		}
+		if i == 0 {
+			if tErr := f.Truncate(295 << 20); tErr != nil {
+				_ = f.Close()
+				t.Fatalf("truncate sparse seed file: %v", tErr)
+			}
+		} else {
+			if _, wErr := f.Write([]byte{1}); wErr != nil {
+				_ = f.Close()
+				t.Fatalf("write seed l2 file: %v", wErr)
+			}
+		}
+		if cErr := f.Close(); cErr != nil {
+			t.Fatalf("close seed l2 file: %v", cErr)
+		}
+		_ = os.Chtimes(p, oldTime, oldTime)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+
+	var logBuf lockedTestBuffer
+	cmd := exec.CommandContext(ctx, serverBin,
+		"--model", ggufPath,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--no-webui",
+		"--offline",
+		"-t", "2",
+		"--fit", "off",
+		"-c", "8192",
+		"-np", "2",
+		"-b", "2048",
+		"-ub", "512",
+		"--kv-unified",
+	)
+	baseDir := filepath.Dir(serverBin)
+	cmd.Env = append(os.Environ(),
+		"LD_LIBRARY_PATH="+baseDir,
+		"OLLAMA_HOST_KV_CACHE_DIR="+l2Dir,
+		"OLLAMA_HOST_KV_CACHE_BYTES="+strconv.FormatUint(maxBytes, 10),
+	)
+	cmd.Stdout = &logBuf
+	cmd.Stderr = &logBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start llama-server: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	ready := false
+	for range 150 {
+		resp, hErr := http.Get(fmt.Sprintf("http://127.0.0.1:%d/health", port))
+		if hErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("llama-server failed to become ready:\n%s", logBuf.String())
+	}
+
+	httpCli := &http.Client{Timeout: 4 * time.Second}
+	sendReq := func(prompt []int, nPred int) (time.Duration, error) {
+		body, _ := json.Marshal(map[string]any{
+			"prompt":       prompt,
+			"n_predict":    nPred,
+			"ignore_eos":   true,
+			"cache_prompt": true,
+			"temperature":  0,
+			"seed":         42,
+		})
+		t0 := time.Now()
+		resp, rErr := httpCli.Post(fmt.Sprintf("http://127.0.0.1:%d/completion", port), "application/json", bytes.NewReader(body))
+		if rErr != nil {
+			return time.Since(t0), rErr
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			return time.Since(t0), fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(raw))
+		}
+		return time.Since(t0), nil
+	}
+
+	shortPrompt := []int{2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3}
+	// Warm up one short forward pass so one-time GPU BLAS library initialization is excluded from per-request stall timing.
+	if _, wErr := sendReq(shortPrompt, 1); wErr != nil {
+		t.Fatalf("warmup request failed: %v\nlogs:\n%s", wErr, logBuf.String())
+	}
+
+	// Commit 32 distinct 2304-token sequences (32 * 144 = 4608 16-token blocks > 4096 L2 queue depth),
+	// crossing 92.2% -> >100% L2 budget and immediately following each with the next request so any
+	// main-thread block inside slot.release() -> slot_radix_commit -> enqueue_write stalls the next request.
+	for reqIdx := range 32 {
+		prompt := make([]int, 2304)
+		// Encode reqIdx in leading tokens (< nVocab=16) so every 16-token prefix hash chain is distinct.
+		prompt[0] = (reqIdx % 10) + 2
+		prompt[1] = ((reqIdx / 10) % 10) + 2
+		for i := 2; i < len(prompt); i++ {
+			prompt[i] = ((i + reqIdx) % 10) + 2
+		}
+		dur, rErr := sendReq(prompt, 1)
+		if rErr != nil {
+			t.Fatalf("request %d stalled or failed after %v (main thread blocked in L2 commit): %v", reqIdx, dur, rErr)
+		}
+		if dur > 1500*time.Millisecond {
+			t.Fatalf("request %d took %v (want <= 1.5s without L2 directory-scan / queue-full stall)", reqIdx, dur)
+		}
+	}
+
+	shortDur, shortErr := sendReq(shortPrompt, 2)
+	if shortErr != nil || shortDur > 1*time.Second {
+		t.Fatalf("follow-up short request stalled: dur=%v err=%v", shortDur, shortErr)
+	}
+
+	runner := &llamaServerRunner{port: port}
+	var kvStats KVPagedStats
+	for range 100 {
+		st, ok := runner.FetchKVPagedStats(ctx)
+		if ok {
+			kvStats = st
+			if kvStats.L2WriteBlocks >= 4000 && kvStats.L2CachedBytes <= maxBytes {
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !kvStats.L2Enabled {
+		t.Fatalf("expected Host-RAM L2 store enabled, got %+v", kvStats)
+	}
+	if kvStats.L2WriteBlocks < 4000 {
+		t.Fatalf("expected >= 4000 Host-RAM L2 blocks persisted without stall, got %+v", kvStats)
+	}
+	if kvStats.L2CachedBytes > maxBytes {
+		t.Fatalf("expected L2 LRU budget <= %d bytes after near-full commits, got %d", maxBytes, kvStats.L2CachedBytes)
+	}
+
+	// Verify evicted/unlinked .l2kv blocks are NOT poisoned by stale dedup signatures:
+	// clear L2 files on disk (simulating sibling-replica LRU eviction), re-run an older sequence
+	// already evicted from GPU Radix so it re-commits to L2, overflow GPU Radix, and verify L2HitTokens advances.
+	entries, dErr := os.ReadDir(l2Dir)
+	if dErr != nil {
+		t.Fatalf("readdir l2Dir: %v", dErr)
+	}
+	for _, ent := range entries {
+		if strings.HasSuffix(ent.Name(), ".l2kv") {
+			_ = os.Remove(filepath.Join(l2Dir, ent.Name()))
+		}
+	}
+	// reqIdx == 0 was evicted from the 8192-token GPU Radix cache by requests 1..31, AND its .l2kv files
+	// were just unlinked above. Re-running its 256-token prefix must NOT be suppressed by stale written_sigs.
+	recommitPrompt := make([]int, 256)
+	recommitPrompt[0] = 2
+	recommitPrompt[1] = 2
+	for i := 2; i < len(recommitPrompt); i++ {
+		recommitPrompt[i] = (i % 10) + 2
+	}
+	if _, rErr := sendReq(recommitPrompt, 1); rErr != nil {
+		t.Fatalf("recommit request failed: %v", rErr)
+	}
+	prevWrites := kvStats.L2WriteBlocks
+	prevHits := kvStats.L2HitTokens
+	for range 100 {
+		st, ok := runner.FetchKVPagedStats(ctx)
+		if ok && st.L2WriteBlocks > prevWrites {
+			kvStats = st
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if kvStats.L2WriteBlocks <= prevWrites {
+		t.Fatalf("expected evicted L2 blocks to be re-persisted (prevWrites=%d, now=%d)", prevWrites, kvStats.L2WriteBlocks)
+	}
+	// Overflow the 8192-token GPU Radix pool with 4 x 2304 = 9216 distinct tokens so recommitPrompt
+	// is evicted from GPU VRAM and must be restored from Host-RAM L2 on the next call.
+	for evIdx := 40; evIdx < 44; evIdx++ {
+		evPrompt := make([]int, 2304)
+		evPrompt[0] = (evIdx % 10) + 2
+		evPrompt[1] = ((evIdx / 10) % 10) + 2
+		for i := 2; i < len(evPrompt); i++ {
+			evPrompt[i] = ((i + evIdx) % 10) + 2
+		}
+		if _, rErr := sendReq(evPrompt, 1); rErr != nil {
+			t.Fatalf("eviction request %d failed: %v", evIdx, rErr)
+		}
+	}
+	if _, rErr := sendReq(recommitPrompt, 1); rErr != nil {
+		t.Fatalf("restore-after-recommit request failed: %v", rErr)
+	}
+	stAfter, okAfter := runner.FetchKVPagedStats(ctx)
+	if !okAfter || stAfter.L2HitTokens <= prevHits {
+		t.Fatalf("expected L2HitTokens > %d after re-persisting evicted blocks, got %+v", prevHits, stAfter)
+	}
+}
